@@ -8,7 +8,7 @@ from aniterm.cells import split_cells
 
 CANNY_LOW, CANNY_HIGH = 50, 150
 STATIC_SOURCE_CHANGE = 1.0  # mean abs change (0-255) below which a source cell counts as unchanged
-VISIBLE_CHANGE = 8.0  # mean abs change (0-255) above which a rendered cell change counts as visible
+VISIBLE_CHANGE = 8.0  # mean abs change (0-255) above which a cell change counts as visible
 
 
 def edges(image):
@@ -39,12 +39,14 @@ def cell_change(prev, cur):
     return split_cells(diff).mean(axis=(2, 3, 4))
 
 
-def flicker_sums(prev_src, src, prev_out, out, ignore):
-    """(summed rendered change, visibly changed cells, static cells) over static source cells."""
+def temporal_sums(prev_src, src, prev_out, out, ignore):
+    """(source change, rendered change, visible rendered pops, cell count) summed over subtly changing source cells."""
     ignored_cells = split_cells(np.repeat(ignore[..., None], 3, axis=2)).any(axis=(2, 3, 4))
-    static = (cell_change(prev_src, src) < STATIC_SOURCE_CHANGE) & ~ignored_cells
-    change = cell_change(prev_out, out)[static]
-    return np.array([change.sum(), (change > VISIBLE_CHANGE).sum(), static.sum()])
+    src_change = cell_change(prev_src, src)
+    # Real motion is visible anyway; only small source changes reveal a renderer that amplifies them into shimmer.
+    subtle = (src_change >= STATIC_SOURCE_CHANGE) & (src_change < VISIBLE_CHANGE) & ~ignored_cells
+    out_change = cell_change(prev_out, out)[subtle]
+    return np.array([src_change[subtle].sum(), out_change.sum(), (out_change > VISIBLE_CHANGE).sum(), subtle.sum()])
 
 
 def ignore_mask(boxes, height, width):

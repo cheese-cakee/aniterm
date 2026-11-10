@@ -13,7 +13,7 @@ import numpy as np
 from aniterm.baselines import chafa_cells, exact_cells, halfblock_cells
 from aniterm.cells import render
 from aniterm.glyphs import CELL_H, CELL_W
-from aniterm.metrics import Lpips, edge_counts, edge_f1, flicker_sums, ignore_mask
+from aniterm.metrics import Lpips, edge_counts, edge_f1, ignore_mask, temporal_sums
 from aniterm.video import VideoWriter, read_frames
 
 ROWS, COLS = 45, 160
@@ -26,15 +26,15 @@ class MethodScore:
 
     def __init__(self):
         self.edges = np.zeros(4)
-        self.flicker = np.zeros(3)
+        self.temporal = np.zeros(4)
         self.lpips = []
 
     def summary(self):
-        total_change, visible, static = self.flicker
+        src_change, out_change, pops, cells = self.temporal
         return {
             "edge_f1": round(float(edge_f1(self.edges)), 4),
-            "flicker": round(float(total_change / max(static, 1)), 3),
-            "flicker_visible_pct": round(float(100 * visible / max(static, 1)), 3),
+            "amplification": round(float(out_change / max(src_change, 1e-9)), 3),
+            "pop_pct": round(float(100 * pops / max(cells, 1)), 3),
             "lpips": round(float(np.mean(self.lpips)), 4),
         }
 
@@ -64,7 +64,7 @@ def evaluate(name, clip, out_dir, lpips):
             scores[m].edges += edge_counts(source, out, ignore)
             scores[m].lpips.append(lpips(source, np.where(ignore[..., None], source, out)))
             if prev_src is not None:
-                scores[m].flicker += flicker_sums(prev_src, source, prev_out[m], out, ignore)
+                scores[m].temporal += temporal_sums(prev_src, source, prev_out[m], out, ignore)
         writer.write(side_by_side(source, rendered))
         prev_src, prev_out, n_frames = source, rendered, n_frames + 1
     writer.close()
