@@ -13,6 +13,7 @@ import torch.nn.functional as F
 
 from aniterm.baselines import HysteresisRenderer, exact_cells
 from aniterm.cells import render
+from aniterm.glyphs import CELL_H, CELL_W
 from aniterm.harness import HYSTERESIS_TOL
 from aniterm.metrics import VISIBLE_CHANGE, edge_counts, edge_f1, temporal_sums
 from aniterm.net import GlyphNet, NetRenderer, to_tensor
@@ -77,10 +78,23 @@ def sobel(images):
     return F.conv2d(F.pad(luma, (1, 1, 1, 1), mode="replicate"), kernels)
 
 
+def sharpness_map(rendered, source):
+    """Per-pixel blurred squared error plus edge error of (B, H, W, 3) images in [0, 1], shape (B, H, W)."""
+    r, s = rendered.permute(0, 3, 1, 2), source.permute(0, 3, 1, 2)
+    blurred = ((blur(r) - blur(s)) ** 2).mean(1)
+    edge = (sobel(r) - sobel(s)).abs().mean(1)
+    return BLUR_WEIGHT * blurred + EDGE_WEIGHT * edge
+
+
 def sharpness_loss(rendered, source):
     """(B, H, W, 3) images in [0, 1] -> scalar loss."""
-    r, s = rendered.permute(0, 3, 1, 2), source.permute(0, 3, 1, 2)
-    return BLUR_WEIGHT * F.mse_loss(blur(r), blur(s)) + EDGE_WEIGHT * F.l1_loss(sobel(r), sobel(s))
+    return sharpness_map(rendered, source).mean()
+
+
+def cell_mean(pixel_map):
+    """(B, H, W) map -> (B, rows, cols) mean over each cell."""
+    b, h, w = pixel_map.shape
+    return pixel_map.reshape(b, h // CELL_H, CELL_H, w // CELL_W, CELL_W).mean((2, 4))
 
 
 def cell_change(prev, cur):
@@ -105,6 +119,61 @@ def straight_through(logits, tau, noise):
     soft = torch.softmax(perturbed / tau, -1)
     hard = F.one_hot(perturbed.argmax(-1), logits.shape[-1]).float()
     return hard - soft.detach() + soft
+
+
+def straight_through_loss(net, seq, masks, args, tau):
+    """Sharpness and pop losses with glyphs trained through straight-through gradients."""
+    prev_shown, loss = seq[:, 0], 0.0
+    for t in range(args.unroll):
+        prev_src = seq[:, max(t - 1, 0)]
+        logits, fg, bg = net(seq[:, t], prev_src, prev_shown)
+        shown = draw(straight_through(logits, tau, args.noise), fg, bg, masks)
+        loss = loss + sharpness_loss(shown, seq[:, t]) / args.unroll
+        if t > 0:
+            loss = loss + args.pop_weight * pop_penalty(prev_src, seq[:, t], prev_shown, shown) / (args.unroll - 1)
+        prev_shown = shown
+    return loss
+
+
+def discounted_returns(rewards, gamma):
+    """(T, ...) per-step rewards -> (T, ...) returns, each step also credited with discounted later rewards."""
+    returns, running = torch.empty_like(rewards), torch.zeros_like(rewards[0])
+    for t in reversed(range(len(rewards))):
+        running = rewards[t] + gamma * running
+        returns[t] = running
+    return returns
+
+
+def group_advantages(returns, group):
+    """(T, B*G, rows, cols) returns -> advantages relative to the mean of each cell's G rollouts, unit scale."""
+    grouped = returns.reshape(returns.shape[0], -1, group, *returns.shape[2:])
+    advantages = (grouped - grouped.mean(2, keepdim=True)).reshape(returns.shape)
+    return advantages / (advantages.std() + 1e-8)
+
+
+def grpo_loss(net, seq, masks, args):
+    """Policy-gradient loss on sampled glyphs from per-cell rewards, plus ordinary losses for the colours."""
+    seq = seq.repeat_interleave(args.group, 0)
+    prev_shown, colour_loss, log_probs, rewards = seq[:, 0], 0.0, [], []
+    for t in range(args.unroll):
+        prev_src = seq[:, max(t - 1, 0)]
+        logits, fg, bg = net(seq[:, t], prev_src, prev_shown)
+        policy = torch.distributions.Categorical(logits=logits)
+        glyph = policy.sample()
+        shown = draw(F.one_hot(glyph, logits.shape[-1]).float(), fg, bg, masks)
+        sharpness = cell_mean(sharpness_map(shown, seq[:, t]))
+        colour_loss = colour_loss + sharpness.mean() / args.unroll
+        reward = -sharpness.detach()
+        if t > 0:
+            calm = cell_change(prev_src, seq[:, t]) < VISIBLE_CHANGE / 255
+            popped = calm & (cell_change(prev_shown, shown).detach() > VISIBLE_CHANGE / 255)
+            reward = reward - args.pop_reward * popped.float()
+            colour_loss = colour_loss + args.pop_weight * pop_penalty(prev_src, seq[:, t], prev_shown, shown) / (args.unroll - 1)
+        log_probs.append(policy.log_prob(glyph))
+        rewards.append(reward)
+        prev_shown = shown
+    advantages = group_advantages(discounted_returns(torch.stack(rewards), args.gamma), args.group)
+    return -(advantages * torch.stack(log_probs)).mean() + colour_loss
 
 
 class Tally:
@@ -153,6 +222,9 @@ def main():
     parser.add_argument("--pop-weight", type=float, default=1.0)
     parser.add_argument("--unroll", type=int, default=8, help="frames the net renders in sequence per sample")
     parser.add_argument("--noise", type=float, default=1.0, help="Gumbel noise scale; 0 is plain straight-through")
+    parser.add_argument("--group", type=int, default=0, help="glyph rollouts per sequence for GRPO; 0 = straight-through")
+    parser.add_argument("--pop-reward", type=float, default=0.05, help="GRPO reward lost per visible pop")
+    parser.add_argument("--gamma", type=float, default=0.5, help="GRPO discount on later rewards")
     args = parser.parse_args()
 
     device = "cuda"
@@ -176,18 +248,12 @@ def main():
             torch.save(net.state_dict(), args.out / "net.pt")
         if step == args.steps:
             break
-        seq = to_tensor(random_sequences(train_segments, args.batch, args.unroll, rng), device)
-        tau = tau_at(step, args.steps)
         # Rendered as at playback: the first frame is its own history, then each output feeds the next frame.
-        prev_shown, loss = seq[:, 0], 0.0
-        for t in range(args.unroll):
-            prev_src = seq[:, max(t - 1, 0)]
-            logits, fg, bg = net(seq[:, t], prev_src, prev_shown)
-            shown = draw(straight_through(logits, tau, args.noise), fg, bg, masks)
-            loss = loss + sharpness_loss(shown, seq[:, t]) / args.unroll
-            if t > 0:
-                loss = loss + args.pop_weight * pop_penalty(prev_src, seq[:, t], prev_shown, shown) / (args.unroll - 1)
-            prev_shown = shown
+        seq = to_tensor(random_sequences(train_segments, args.batch, args.unroll, rng), device)
+        if args.group:
+            loss = grpo_loss(net, seq, masks, args)
+        else:
+            loss = straight_through_loss(net, seq, masks, args, tau_at(step, args.steps))
         opt.zero_grad()
         loss.backward()
         opt.step()
