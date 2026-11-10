@@ -11,8 +11,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from aniterm.baselines import exact_cells
+from aniterm.baselines import HysteresisRenderer, exact_cells
 from aniterm.cells import render
+from aniterm.harness import HYSTERESIS_TOL
 from aniterm.metrics import VISIBLE_CHANGE, edge_counts, edge_f1, temporal_sums
 from aniterm.net import GlyphNet, NetRenderer, to_tensor
 from aniterm.soft_render import draw, glyph_masks, to_blocks
@@ -97,10 +98,13 @@ def tau_at(step, steps):
     return 1.0 * (0.3 / 1.0) ** (step / steps)
 
 
-def shown_by(net, images, prev_images, prev_shown):
-    """What the net shows for a frame, as the terminal would draw it."""
-    logits, fg, bg = net(images, prev_images, prev_shown)
-    return draw(F.one_hot(logits.argmax(-1), logits.shape[-1]).float(), fg, bg, glyph_masks(images.device))
+def straight_through(logits, tau, noise):
+    """One-hot glyph weights forward, softmax gradients backward; noise scales the Gumbel perturbation."""
+    gumbel = -torch.log(-torch.log(torch.rand_like(logits).clamp(1e-10, 1 - 1e-10)))
+    perturbed = logits + noise * gumbel
+    soft = torch.softmax(perturbed / tau, -1)
+    hard = F.one_hot(perturbed.argmax(-1), logits.shape[-1]).float()
+    return hard - soft.detach() + soft
 
 
 class Tally:
@@ -125,11 +129,11 @@ class Tally:
 
 @torch.no_grad()
 def validate(net, clips, device):
-    """Sharpness and pop rate of the net, run recurrently, and of the exact solver on held-out clips."""
+    """Sharpness and pop rate of the net, run recurrently, and of the exact and hysteresis baselines."""
     net.eval()
-    tallies = {"net": Tally(), "exact": Tally()}
+    tallies = {"net": Tally(), "exact": Tally(), "hysteresis": Tally()}
     for clip in clips:
-        renderers = {"net": NetRenderer(net), "exact": exact_cells}
+        renderers = {"net": NetRenderer(net), "exact": exact_cells, "hysteresis": HysteresisRenderer(HYSTERESIS_TOL)}
         prev = {name: None for name in renderers}
         for i, frame in enumerate(clip):
             for name, fn in renderers.items():
@@ -147,6 +151,8 @@ def main():
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--pop-weight", type=float, default=1.0)
+    parser.add_argument("--unroll", type=int, default=8, help="frames the net renders in sequence per sample")
+    parser.add_argument("--noise", type=float, default=1.0, help="Gumbel noise scale; 0 is plain straight-through")
     args = parser.parse_args()
 
     device = "cuda"
@@ -170,14 +176,18 @@ def main():
             torch.save(net.state_dict(), args.out / "net.pt")
         if step == args.steps:
             break
-        seq = to_tensor(random_sequences(train_segments, args.batch, 3, rng), device)
-        # Frame t-1 is shown by the current net, as at playback; frame t-2 seeds it as its own output.
-        with torch.no_grad():
-            prev_shown = shown_by(net, seq[:, 1], seq[:, 0], seq[:, 0])
-        logits, fg, bg = net(seq[:, 2], seq[:, 1], prev_shown)
-        weights = F.gumbel_softmax(logits, tau=tau_at(step, args.steps), hard=True)
-        shown = draw(weights, fg, bg, masks)
-        loss = sharpness_loss(shown, seq[:, 2]) + args.pop_weight * pop_penalty(seq[:, 1], seq[:, 2], prev_shown, shown)
+        seq = to_tensor(random_sequences(train_segments, args.batch, args.unroll, rng), device)
+        tau = tau_at(step, args.steps)
+        # Rendered as at playback: the first frame is its own history, then each output feeds the next frame.
+        prev_shown, loss = seq[:, 0], 0.0
+        for t in range(args.unroll):
+            prev_src = seq[:, max(t - 1, 0)]
+            logits, fg, bg = net(seq[:, t], prev_src, prev_shown)
+            shown = draw(straight_through(logits, tau, args.noise), fg, bg, masks)
+            loss = loss + sharpness_loss(shown, seq[:, t]) / args.unroll
+            if t > 0:
+                loss = loss + args.pop_weight * pop_penalty(prev_src, seq[:, t], prev_shown, shown) / (args.unroll - 1)
+            prev_shown = shown
         opt.zero_grad()
         loss.backward()
         opt.step()
