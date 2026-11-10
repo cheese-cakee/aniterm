@@ -8,6 +8,7 @@ from aniterm.cells import split_cells
 
 CANNY_LOW, CANNY_HIGH = 50, 150
 STATIC_SOURCE_CHANGE = 1.0  # mean abs change (0-255) below which a source cell counts as unchanged
+VISIBLE_CHANGE = 8.0  # mean abs change (0-255) above which a rendered cell change counts as visible
 
 
 def edges(image):
@@ -15,10 +16,10 @@ def edges(image):
     return cv2.Canny(gray, CANNY_LOW, CANNY_HIGH) > 0
 
 
-def edge_counts(source, rendered, tolerance=1):
-    """Edge-matching counts (matched_rendered, rendered, matched_source, source) for one frame."""
+def edge_counts(source, rendered, ignore, tolerance=1):
+    """Edge-matching counts (matched_rendered, rendered, matched_source, source) outside ignore."""
     kernel = np.ones((2 * tolerance + 1, 2 * tolerance + 1), np.uint8)
-    src, out = edges(source), edges(rendered)
+    src, out = edges(source) & ~ignore, edges(rendered) & ~ignore
     src_near = cv2.dilate(src.astype(np.uint8), kernel) > 0
     out_near = cv2.dilate(out.astype(np.uint8), kernel) > 0
     return np.array([(out & src_near).sum(), out.sum(), (src & out_near).sum(), src.sum()])
@@ -38,10 +39,20 @@ def cell_change(prev, cur):
     return split_cells(diff).mean(axis=(2, 3, 4))
 
 
-def flicker_sums(prev_src, src, prev_out, out):
-    """(rendered change summed over static source cells, number of static cells) for one frame pair."""
-    static = cell_change(prev_src, src) < STATIC_SOURCE_CHANGE
-    return np.array([cell_change(prev_out, out)[static].sum(), static.sum()])
+def flicker_sums(prev_src, src, prev_out, out, ignore):
+    """(summed rendered change, visibly changed cells, static cells) over static source cells."""
+    ignored_cells = split_cells(np.repeat(ignore[..., None], 3, axis=2)).any(axis=(2, 3, 4))
+    static = (cell_change(prev_src, src) < STATIC_SOURCE_CHANGE) & ~ignored_cells
+    change = cell_change(prev_out, out)[static]
+    return np.array([change.sum(), (change > VISIBLE_CHANGE).sum(), static.sum()])
+
+
+def ignore_mask(boxes, height, width):
+    """Boolean (height, width) mask that is True inside any (x0, y0, x1, y1) box."""
+    mask = np.zeros((height, width), dtype=bool)
+    for x0, y0, x1, y1 in boxes:
+        mask[y0:y1, x0:x1] = True
+    return mask
 
 
 class Lpips:

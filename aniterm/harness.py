@@ -1,6 +1,6 @@
-"""Evaluate renderers on a clip: metrics JSON plus a side-by-side comparison video.
+"""Evaluate renderers on clips from a manifest: metrics JSON plus a side-by-side video per clip.
 
-Usage: python -m aniterm.harness CLIP --start S --duration D --out runs/NAME
+Usage: python -m aniterm.harness clips.json --out runs/NAME [--only CLIP ...]
 """
 
 import argparse
@@ -13,7 +13,7 @@ import numpy as np
 from aniterm.baselines import chafa_cells, exact_cells, halfblock_cells
 from aniterm.cells import render
 from aniterm.glyphs import CELL_H, CELL_W
-from aniterm.metrics import Lpips, edge_counts, edge_f1, flicker_sums
+from aniterm.metrics import Lpips, edge_counts, edge_f1, flicker_sums, ignore_mask
 from aniterm.video import VideoWriter, read_frames
 
 ROWS, COLS = 45, 160
@@ -26,13 +26,15 @@ class MethodScore:
 
     def __init__(self):
         self.edges = np.zeros(4)
-        self.flicker = np.zeros(2)
+        self.flicker = np.zeros(3)
         self.lpips = []
 
     def summary(self):
+        total_change, visible, static = self.flicker
         return {
             "edge_f1": round(float(edge_f1(self.edges)), 4),
-            "flicker": round(float(self.flicker[0] / max(self.flicker[1], 1)), 3),
+            "flicker": round(float(total_change / max(static, 1)), 3),
+            "flicker_visible_pct": round(float(100 * visible / max(static, 1)), 3),
             "lpips": round(float(np.mean(self.lpips)), 4),
         }
 
@@ -49,37 +51,42 @@ def side_by_side(source, rendered):
     return np.vstack([np.hstack(tiles[:2]), np.hstack(tiles[2:])])
 
 
-def evaluate(clip, start, duration, out_dir, fps):
-    out_dir.mkdir(parents=True, exist_ok=True)
-    lpips = Lpips()
+def evaluate(name, clip, out_dir, lpips):
+    """Score every method on one manifest clip; overlays in clip['ignore'] are left out of all metrics."""
+    ignore = ignore_mask(clip.get("ignore", []), HEIGHT, WIDTH)
     scores = {m: MethodScore() for m in METHODS}
-    writer = VideoWriter(out_dir / "side_by_side.mp4", 2 * WIDTH, 2 * HEIGHT, fps)
+    writer = VideoWriter(out_dir / f"{name}.mp4", 2 * WIDTH, 2 * HEIGHT, clip["fps"])
     prev_src, prev_out, n_frames = None, {}, 0
-    for source in read_frames(clip, start, duration, WIDTH, HEIGHT):
+    path = Path(clip["path"]).expanduser()
+    for source in read_frames(path, clip["start"], clip["duration"], WIDTH, HEIGHT):
         rendered = {m: render(fn(source)) for m, fn in METHODS.items()}
         for m, out in rendered.items():
-            scores[m].edges += edge_counts(source, out)
-            scores[m].lpips.append(lpips(source, out))
+            scores[m].edges += edge_counts(source, out, ignore)
+            scores[m].lpips.append(lpips(source, np.where(ignore[..., None], source, out)))
             if prev_src is not None:
-                scores[m].flicker += flicker_sums(prev_src, source, prev_out[m], out)
+                scores[m].flicker += flicker_sums(prev_src, source, prev_out[m], out, ignore)
         writer.write(side_by_side(source, rendered))
         prev_src, prev_out, n_frames = source, rendered, n_frames + 1
     writer.close()
-    result = {"clip": str(clip), "start": start, "duration": duration, "frames": n_frames,
-              "grid": f"{COLS}x{ROWS}", "methods": {m: s.summary() for m, s in scores.items()}}
-    (out_dir / "results.json").write_text(json.dumps(result, indent=2))
-    return result
+    return {"frames": n_frames, **{m: s.summary() for m, s in scores.items()}}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("clip", type=Path)
-    parser.add_argument("--start", type=float, default=0)
-    parser.add_argument("--duration", type=float, default=10)
-    parser.add_argument("--fps", type=float, default=24)
+    parser.add_argument("manifest", type=Path)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--only", nargs="*", help="clip names to run (default: all)")
     args = parser.parse_args()
-    print(json.dumps(evaluate(args.clip, args.start, args.duration, args.out, args.fps), indent=2))
+
+    clips = json.loads(args.manifest.read_text())
+    names = args.only or list(clips)
+    args.out.mkdir(parents=True, exist_ok=True)
+    lpips = Lpips()
+    results = {"grid": f"{COLS}x{ROWS}", "clips": {}}
+    for name in names:
+        results["clips"][name] = evaluate(name, clips[name], args.out, lpips)
+        print(name, json.dumps(results["clips"][name]))
+    (args.out / "results.json").write_text(json.dumps(results, indent=2))
 
 
 if __name__ == "__main__":
