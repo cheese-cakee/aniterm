@@ -14,6 +14,21 @@ CELL_PIXELS = 3 * CELL_H * CELL_W
 COLOUR_RANGE = 32 / 255  # largest shift the net may apply to a least-squares colour
 
 
+PRIOR_SCALE = 4.0  # initial logit gap per unit of relative error
+
+
+def relative_errors(errors):
+    """Glyph errors measured from the cell's best, in units of the cell's error spread."""
+    # Keeps the prior's logit gaps moderate, so the softmax is not saturated.
+    return (errors - errors.amin(-1, keepdim=True)) / (errors.std(-1, keepdim=True) + 1e-4)
+
+
+def reference_logits(images):
+    """Logits of the untrained net: the exact solver's preference, used as the RL anchor."""
+    masks = glyph_masks(images.device)
+    return -PRIOR_SCALE * relative_errors(glyph_errors(to_blocks(images), masks))
+
+
 class Residual(nn.Module):
     def __init__(self, width):
         super().__init__()
@@ -37,16 +52,14 @@ class GlyphNet(nn.Module):
         for head in (self.glyph_head, self.colour_head):
             nn.init.zeros_(head.weight)
             nn.init.zeros_(head.bias)
-        self.prior_scale = nn.Parameter(torch.tensor(4.0))
+        self.prior_scale = nn.Parameter(torch.tensor(PRIOR_SCALE))
 
     def forward(self, images, prev_images, prev_shown):
         """(B, H, W, 3) images in [0, 1] -> glyph logits (B, rows, cols, G) and fg, bg (B, rows, cols, G, 3)."""
         masks = glyph_masks(images.device)
         blocks = to_blocks(images)
         fg, bg = glyph_colours(blocks, masks)
-        errors = glyph_errors(blocks, masks)
-        # Errors relative to the cell's spread keep the prior's logit gaps moderate, so the softmax is not saturated.
-        relative = (errors - errors.amin(-1, keepdim=True)) / (errors.std(-1, keepdim=True) + 1e-4)
+        relative = relative_errors(glyph_errors(blocks, masks))
         features = torch.cat([
             blocks.flatten(3) * 2 - 1,
             to_blocks(prev_images).flatten(3) * 2 - 1,

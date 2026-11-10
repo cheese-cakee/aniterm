@@ -16,7 +16,7 @@ from aniterm.cells import render
 from aniterm.glyphs import CELL_H, CELL_W
 from aniterm.harness import HYSTERESIS_TOL
 from aniterm.metrics import VISIBLE_CHANGE, edge_counts, edge_f1, temporal_sums
-from aniterm.net import GlyphNet, NetRenderer, to_tensor
+from aniterm.net import GlyphNet, NetRenderer, reference_logits, to_tensor
 from aniterm.soft_render import draw, glyph_masks, to_blocks
 
 FRAMES = Path("~/datasets/aniterm/frames/sol_levante_960x540.rgb").expanduser()
@@ -154,11 +154,13 @@ def group_advantages(returns, group):
 def grpo_loss(net, seq, masks, args):
     """Policy-gradient loss on sampled glyphs from per-cell rewards, plus ordinary losses for the colours."""
     seq = seq.repeat_interleave(args.group, 0)
-    prev_shown, colour_loss, log_probs, rewards = seq[:, 0], 0.0, [], []
+    prev_shown, colour_loss, kl, log_probs, rewards = seq[:, 0], 0.0, 0.0, [], []
     for t in range(args.unroll):
         prev_src = seq[:, max(t - 1, 0)]
         logits, fg, bg = net(seq[:, t], prev_src, prev_shown)
         policy = torch.distributions.Categorical(logits=logits)
+        reference = torch.distributions.Categorical(logits=reference_logits(seq[:, t]))
+        kl = kl + torch.distributions.kl_divergence(policy, reference).mean() / args.unroll
         glyph = policy.sample()
         shown = draw(F.one_hot(glyph, logits.shape[-1]).float(), fg, bg, masks)
         sharpness = cell_mean(sharpness_map(shown, seq[:, t]))
@@ -173,7 +175,7 @@ def grpo_loss(net, seq, masks, args):
         rewards.append(reward)
         prev_shown = shown
     advantages = group_advantages(discounted_returns(torch.stack(rewards), args.gamma), args.group)
-    return -(advantages * torch.stack(log_probs)).mean() + colour_loss
+    return -(advantages * torch.stack(log_probs)).mean() + args.kl * kl + colour_loss
 
 
 class Tally:
@@ -225,6 +227,7 @@ def main():
     parser.add_argument("--group", type=int, default=0, help="glyph rollouts per sequence for GRPO; 0 = straight-through")
     parser.add_argument("--pop-reward", type=float, default=0.05, help="GRPO reward lost per visible pop")
     parser.add_argument("--gamma", type=float, default=0.5, help="GRPO discount on later rewards")
+    parser.add_argument("--kl", type=float, default=0.0, help="GRPO penalty on KL from the exact-solver policy")
     args = parser.parse_args()
 
     device = "cuda"
@@ -245,7 +248,7 @@ def main():
             entry = {"step": step, **validate(net, val_clips, device)}
             log.append(entry)
             print(json.dumps(entry), flush=True)
-            torch.save(net.state_dict(), args.out / "net.pt")
+            torch.save(net.state_dict(), args.out / f"net_{step}.pt")
         if step == args.steps:
             break
         # Rendered as at playback: the first frame is its own history, then each output feeds the next frame.
