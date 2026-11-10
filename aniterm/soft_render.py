@@ -37,6 +37,17 @@ def glyph_colours(blocks, masks):
     return torch.where(n_in == 0, bg, fg), torch.where(n_out == 0, fg, bg)
 
 
+def glyph_errors(blocks, masks):
+    """Squared error per pixel of every glyph at its optimal colours, (B, rows, cols, G)."""
+    fg, bg = glyph_colours(blocks, masks)
+    n_in = masks.sum(1)
+    n_out = masks.shape[1] - n_in
+    energy = (blocks**2).sum((3, 4))[..., None]
+    # With mean colours, a region's squared error is its energy minus count * mean^2.
+    explained = n_in * (fg**2).sum(-1) + n_out * (bg**2).sum(-1)
+    return (energy - explained).clamp(min=0) / masks.shape[1]
+
+
 def render_weighted(images, weights):
     """Render images with glyph weights (B, rows, cols, G); one-hot weights give exactly what a terminal shows."""
     masks = glyph_masks(images.device)

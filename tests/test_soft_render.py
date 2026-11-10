@@ -6,7 +6,8 @@ import torch.nn.functional as F
 from aniterm.baselines import exact_cells
 from aniterm.cells import render
 from aniterm.glyphs import MASKS
-from aniterm.soft_render import render_weighted
+from aniterm.soft_render import glyph_errors, glyph_masks, render_weighted, to_blocks
+from tests.test_baselines import random_cells
 
 
 def noise_image(seed=0):
@@ -28,3 +29,11 @@ def test_straight_through_weights_pass_gradients_to_every_cell():
     weights = F.gumbel_softmax(logits, tau=1.0, hard=True)
     ((render_weighted(image, weights) - image) ** 2).mean().backward()
     assert (logits.grad.abs().sum(-1) > 0).all()
+
+
+def test_glyph_errors_are_zero_for_the_glyphs_an_image_was_drawn_with():
+    cells = random_cells()
+    blocks = to_blocks(torch.from_numpy(render(cells)).float()[None] / 255)
+    errors = glyph_errors(blocks, glyph_masks("cpu"))[0]
+    drawn = torch.from_numpy(cells.glyph)[..., None]
+    assert errors.gather(-1, drawn).max() < 1e-6

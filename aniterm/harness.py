@@ -5,6 +5,7 @@ Usage: python -m aniterm.harness clips.json --out runs/NAME [--only CLIP ...]
 
 import argparse
 import json
+from functools import partial
 from pathlib import Path
 
 import cv2
@@ -14,6 +15,7 @@ from aniterm.baselines import chafa_cells, exact_cells, halfblock_cells
 from aniterm.cells import render
 from aniterm.glyphs import CELL_H, CELL_W
 from aniterm.metrics import Lpips, edge_counts, edge_f1, ignore_mask, temporal_sums
+from aniterm.net import load_net, net_cells
 from aniterm.video import VideoWriter, read_frames
 
 ROWS, COLS = 45, 160
@@ -46,20 +48,23 @@ def label(image, text):
 
 
 def side_by_side(source, rendered):
-    """2x2 grid: source, half-block / chafa, exact."""
-    tiles = [label(source, "source")] + [label(rendered[m], m) for m in METHODS]
-    return np.vstack([np.hstack(tiles[:2]), np.hstack(tiles[2:])])
+    """Two-row grid of the source followed by each method, padded with black."""
+    tiles = [label(source, "source")] + [label(out, m) for m, out in rendered.items()]
+    per_row = (len(tiles) + 1) // 2
+    tiles += [np.zeros_like(source)] * (2 * per_row - len(tiles))
+    return np.vstack([np.hstack(tiles[:per_row]), np.hstack(tiles[per_row:])])
 
 
-def evaluate(name, clip, out_dir, lpips):
+def evaluate(name, clip, out_dir, lpips, methods):
     """Score every method on one manifest clip; overlays in clip['ignore'] are left out of all metrics."""
     ignore = ignore_mask(clip.get("ignore", []), HEIGHT, WIDTH)
-    scores = {m: MethodScore() for m in METHODS}
-    writer = VideoWriter(out_dir / f"{name}.mp4", 2 * WIDTH, 2 * HEIGHT, clip["fps"])
+    scores = {m: MethodScore() for m in methods}
+    per_row = (len(methods) + 2) // 2
+    writer = VideoWriter(out_dir / f"{name}.mp4", per_row * WIDTH, 2 * HEIGHT, clip["fps"])
     prev_src, prev_out, n_frames = None, {}, 0
     path = Path(clip["path"]).expanduser()
     for source in read_frames(path, clip["start"], clip["duration"], WIDTH, HEIGHT):
-        rendered = {m: render(fn(source)) for m, fn in METHODS.items()}
+        rendered = {m: render(fn(source)) for m, fn in methods.items()}
         for m, out in rendered.items():
             scores[m].edges += edge_counts(source, out, ignore)
             scores[m].lpips.append(lpips(source, np.where(ignore[..., None], source, out)))
@@ -76,15 +81,20 @@ def main():
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--only", nargs="*", help="clip names to run (default: all)")
+    parser.add_argument("--net", type=Path, help="GlyphNet checkpoint to score alongside the baselines")
     args = parser.parse_args()
 
+    methods = dict(METHODS)
+    if args.net:
+        net = load_net(args.net)
+        methods["net"] = partial(net_cells, net)
     clips = json.loads(args.manifest.read_text())
     names = args.only or list(clips)
     args.out.mkdir(parents=True, exist_ok=True)
     lpips = Lpips()
     results = {"grid": f"{COLS}x{ROWS}", "clips": {}}
     for name in names:
-        results["clips"][name] = evaluate(name, clips[name], args.out, lpips)
+        results["clips"][name] = evaluate(name, clips[name], args.out, lpips, methods)
         print(name, json.dumps(results["clips"][name]))
     (args.out / "results.json").write_text(json.dumps(results, indent=2))
 
