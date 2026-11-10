@@ -14,6 +14,7 @@ from aniterm.baselines import HysteresisRenderer, chafa_cells, exact_cells, half
 from aniterm.cells import render
 from aniterm.glyphs import CELL_H, CELL_W
 from aniterm.metrics import Lpips, edge_counts, edge_f1, ignore_mask, temporal_sums
+from aniterm.fast import FastRenderer
 from aniterm.net import NetRenderer, load_net
 from aniterm.video import VideoWriter, read_frames
 
@@ -95,6 +96,7 @@ def main():
         methods = {**METHODS, "hysteresis": HysteresisRenderer(HYSTERESIS_TOL)}
         if net:
             methods["net"] = NetRenderer(net)
+            methods["net_fast"] = FastRenderer(load_net(args.net))
         results["clips"][name] = evaluate(name, clips[name], args.out, lpips, methods)
         print(name, json.dumps(results["clips"][name]))
     (args.out / "results.json").write_text(json.dumps(results, indent=2))
