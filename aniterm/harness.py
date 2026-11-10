@@ -5,7 +5,6 @@ Usage: python -m aniterm.harness clips.json --out runs/NAME [--only CLIP ...]
 
 import argparse
 import json
-from functools import partial
 from pathlib import Path
 
 import cv2
@@ -15,7 +14,7 @@ from aniterm.baselines import chafa_cells, exact_cells, halfblock_cells
 from aniterm.cells import render
 from aniterm.glyphs import CELL_H, CELL_W
 from aniterm.metrics import Lpips, edge_counts, edge_f1, ignore_mask, temporal_sums
-from aniterm.net import load_net, net_cells
+from aniterm.net import NetRenderer, load_net
 from aniterm.video import VideoWriter, read_frames
 
 ROWS, COLS = 45, 160
@@ -84,16 +83,15 @@ def main():
     parser.add_argument("--net", type=Path, help="GlyphNet checkpoint to score alongside the baselines")
     args = parser.parse_args()
 
-    methods = dict(METHODS)
-    if args.net:
-        net = load_net(args.net)
-        methods["net"] = partial(net_cells, net)
+    net = load_net(args.net) if args.net else None
     clips = json.loads(args.manifest.read_text())
     names = args.only or list(clips)
     args.out.mkdir(parents=True, exist_ok=True)
     lpips = Lpips()
     results = {"grid": f"{COLS}x{ROWS}", "clips": {}}
     for name in names:
+        # The net carries state from frame to frame, so each clip gets a fresh renderer.
+        methods = {**METHODS, "net": NetRenderer(net)} if net else METHODS
         results["clips"][name] = evaluate(name, clips[name], args.out, lpips, methods)
         print(name, json.dumps(results["clips"][name]))
     (args.out / "results.json").write_text(json.dumps(results, indent=2))

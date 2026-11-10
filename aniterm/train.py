@@ -1,6 +1,6 @@
-"""Train GlyphNet on Sol Levante crops with a blurred-MSE + edge loss through the straight-through renderer.
+"""Train GlyphNet on Sol Levante: blurred-MSE + edge loss for sharpness, plus a pop penalty for stability.
 
-Usage: python -m aniterm.train --out runs/NAME [--steps N]
+Usage: python -m aniterm.train --out runs/NAME [--steps N] [--pop-weight L]
 """
 
 import argparse
@@ -13,13 +13,15 @@ import torch.nn.functional as F
 
 from aniterm.baselines import exact_cells
 from aniterm.cells import render
-from aniterm.metrics import edge_counts, edge_f1
-from aniterm.net import GlyphNet, net_cells
-from aniterm.soft_render import render_weighted
+from aniterm.metrics import VISIBLE_CHANGE, edge_counts, edge_f1, temporal_sums
+from aniterm.net import GlyphNet, NetRenderer, to_tensor
+from aniterm.soft_render import draw, glyph_masks, to_blocks
 
 FRAMES = Path("~/datasets/aniterm/frames/sol_levante_960x540.rgb").expanduser()
 HEIGHT, WIDTH = 540, 960
-VAL_FRACTION = 0.1
+ANIMATION = (312, 4416)  # frames 13-184 s; the rest of the film is black or scrolling credits
+HELD_OUT = (2054, 2466)  # 85.6-102.7 s, a mix of fast and medium motion
+VAL_CLIPS, VAL_CLIP_FRAMES = 4, 24
 CROP_H, CROP_W = 240, 240
 BLUR_SIGMA = (6.0, 3.0)  # (y, x) pixels: half a 12x6 cell, so neighbouring cells blend as at viewing distance
 EDGE_WEIGHT = 1.0
@@ -31,18 +33,21 @@ def load_frames(path=FRAMES):
 
 
 def split(frames):
-    """Training frames and the held-out tail of the film."""
-    cut = int(len(frames) * (1 - VAL_FRACTION))
-    return frames[:cut], frames[cut:]
+    """Training segments of the animation on either side of the held-out block, and the block itself."""
+    (start, end), (val_start, val_end) = ANIMATION, HELD_OUT
+    return [frames[start:val_start], frames[val_end:end]], frames[val_start:val_end]
 
 
-def random_crops(frames, batch, rng):
-    out = np.empty((batch, CROP_H, CROP_W, 3), np.uint8)
+def random_sequences(segments, batch, length, rng):
+    """(batch, length, CROP_H, CROP_W, 3) crops of consecutive frames, the same window in each."""
+    sizes = np.array([len(s) - length + 1 for s in segments])
+    out = np.empty((batch, length, CROP_H, CROP_W, 3), np.uint8)
     for i in range(batch):
-        f = rng.integers(len(frames))
+        frames = segments[rng.choice(len(segments), p=sizes / sizes.sum())]
+        f = rng.integers(len(frames) - length + 1)
         y, x = rng.integers(HEIGHT - CROP_H + 1), rng.integers(WIDTH - CROP_W + 1)
-        crop = frames[f, y:y + CROP_H, x:x + CROP_W]
-        out[i] = crop[:, ::-1] if rng.random() < 0.5 else crop
+        crop = frames[f:f + length, y:y + CROP_H, x:x + CROP_W]
+        out[i] = crop[:, :, ::-1] if rng.random() < 0.5 else crop
     return out
 
 
@@ -71,33 +76,68 @@ def sobel(images):
     return F.conv2d(F.pad(luma, (1, 1, 1, 1), mode="replicate"), kernels)
 
 
-def loss_fn(rendered, source):
+def sharpness_loss(rendered, source):
     """(B, H, W, 3) images in [0, 1] -> scalar loss."""
     r, s = rendered.permute(0, 3, 1, 2), source.permute(0, 3, 1, 2)
     return BLUR_WEIGHT * F.mse_loss(blur(r), blur(s)) + EDGE_WEIGHT * F.l1_loss(sobel(r), sobel(s))
+
+
+def cell_change(prev, cur):
+    """Mean absolute change per cell of (B, H, W, 3) images, shape (B, rows, cols)."""
+    return to_blocks((cur - prev).abs()).mean((3, 4))
+
+
+def pop_penalty(prev_src, src, prev_shown, shown):
+    """Mean rendered change on cells whose source moved less than a visible amount."""
+    calm = (cell_change(prev_src, src) < VISIBLE_CHANGE / 255).float()
+    return (calm * cell_change(prev_shown, shown)).sum() / calm.sum().clamp(min=1)
 
 
 def tau_at(step, steps):
     return 1.0 * (0.3 / 1.0) ** (step / steps)
 
 
-def to_tensor(images, device):
-    return torch.from_numpy(np.ascontiguousarray(images)).to(device, torch.float32) / 255
+def shown_by(net, images, prev_images, prev_shown):
+    """What the net shows for a frame, as the terminal would draw it."""
+    logits, fg, bg = net(images, prev_images, prev_shown)
+    return draw(F.one_hot(logits.argmax(-1), logits.shape[-1]).float(), fg, bg, glyph_masks(images.device))
+
+
+class Tally:
+    """Running sharpness and stability totals for one renderer on validation clips."""
+
+    def __init__(self):
+        self.loss, self.frames = 0.0, 0
+        self.edges, self.temporal = np.zeros(4), np.zeros(4)
+
+    def add(self, source, out, prev_source, prev_out, device):
+        no_ignore = np.zeros(source.shape[:2], bool)
+        self.loss += sharpness_loss(to_tensor(out[None], device), to_tensor(source[None], device)).item()
+        self.frames += 1
+        self.edges += edge_counts(source, out, no_ignore)
+        if prev_source is not None:
+            self.temporal += temporal_sums(prev_source, source, prev_out, out, no_ignore)
+
+    def summary(self):
+        return {"loss": round(self.loss / self.frames, 5), "edge_f1": round(float(edge_f1(self.edges)), 4),
+                "pop_pct": round(float(100 * self.temporal[2] / max(self.temporal[3], 1)), 3)}
 
 
 @torch.no_grad()
-def validate(net, frames, device):
-    """Loss and edge F1 of the net and of the exact solver on held-out frames."""
+def validate(net, clips, device):
+    """Sharpness and pop rate of the net, run recurrently, and of the exact solver on held-out clips."""
     net.eval()
-    result = {"net": [0.0, np.zeros(4)], "exact": [0.0, np.zeros(4)]}
-    for frame in frames:
-        source = to_tensor(frame[None], device)
-        for name, cells in (("net", net_cells(net, frame)), ("exact", exact_cells(frame))):
-            out = render(cells)
-            result[name][0] += loss_fn(to_tensor(out[None], device), source).item() / len(frames)
-            result[name][1] += edge_counts(frame, out, np.zeros(frame.shape[:2], bool))
+    tallies = {"net": Tally(), "exact": Tally()}
+    for clip in clips:
+        renderers = {"net": NetRenderer(net), "exact": exact_cells}
+        prev = {name: None for name in renderers}
+        for i, frame in enumerate(clip):
+            for name, fn in renderers.items():
+                out = render(fn(frame))
+                tallies[name].add(frame, out, clip[i - 1] if i else None, prev[name], device)
+                prev[name] = out
     net.train()
-    return {name: {"loss": round(loss, 5), "edge_f1": round(float(edge_f1(e)), 4)} for name, (loss, e) in result.items()}
+    return {name: t.summary() for name, t in tallies.items()}
 
 
 def main():
@@ -106,30 +146,38 @@ def main():
     parser.add_argument("--steps", type=int, default=6000)
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--pop-weight", type=float, default=1.0)
     args = parser.parse_args()
 
     device = "cuda"
     torch.manual_seed(0)
     rng = np.random.default_rng(0)
-    train_frames, val_frames = split(load_frames())
-    val_sample = val_frames[np.linspace(0, len(val_frames) - 1, 12).astype(int)]
+    train_segments, val_frames = split(load_frames())
+    starts = np.linspace(0, len(val_frames) - VAL_CLIP_FRAMES, VAL_CLIPS).astype(int)
+    val_clips = [val_frames[s:s + VAL_CLIP_FRAMES] for s in starts]
     net = GlyphNet().to(device)
+    masks = glyph_masks(device)
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, args.steps)
     args.out.mkdir(parents=True, exist_ok=True)
     log = []
 
     for step in range(args.steps + 1):
-        if step % 500 == 0 or step == args.steps:
-            entry = {"step": step, **validate(net, val_sample, device)}
+        if step % 1000 == 0 or step == args.steps:
+            entry = {"step": step, **validate(net, val_clips, device)}
             log.append(entry)
             print(json.dumps(entry), flush=True)
             torch.save(net.state_dict(), args.out / "net.pt")
         if step == args.steps:
             break
-        source = to_tensor(random_crops(train_frames, args.batch, rng), device)
-        weights = F.gumbel_softmax(net(source), tau=tau_at(step, args.steps), hard=True)
-        loss = loss_fn(render_weighted(source, weights), source)
+        seq = to_tensor(random_sequences(train_segments, args.batch, 3, rng), device)
+        # Frame t-1 is shown by the current net, as at playback; frame t-2 seeds it as its own output.
+        with torch.no_grad():
+            prev_shown = shown_by(net, seq[:, 1], seq[:, 0], seq[:, 0])
+        logits, fg, bg = net(seq[:, 2], seq[:, 1], prev_shown)
+        weights = F.gumbel_softmax(logits, tau=tau_at(step, args.steps), hard=True)
+        shown = draw(weights, fg, bg, masks)
+        loss = sharpness_loss(shown, seq[:, 2]) + args.pop_weight * pop_penalty(seq[:, 1], seq[:, 2], prev_shown, shown)
         opt.zero_grad()
         loss.backward()
         opt.step()

@@ -1,17 +1,17 @@
-"""Glyph network: sees the whole frame and picks a glyph per cell, starting from the exact per-cell solver."""
-
-import math
+"""Glyph network: picks each cell's glyph and a colour shift from the frame, the previous frame and what was shown."""
 
 import numpy as np
 import torch
 from torch import nn
 
 from aniterm.baselines import to_uint8
-from aniterm.cells import Cells
+from aniterm.cells import Cells, render
 from aniterm.glyphs import CELL_H, CELL_W, MASKS
 from aniterm.soft_render import glyph_colours, glyph_errors, glyph_masks, to_blocks
 
 N_GLYPHS = len(MASKS)
+CELL_PIXELS = 3 * CELL_H * CELL_W
+COLOUR_RANGE = 32 / 255  # largest shift the net may apply to a least-squares colour
 
 
 class Residual(nn.Module):
@@ -26,25 +26,37 @@ class Residual(nn.Module):
 
 
 class GlyphNet(nn.Module):
-    """Logits = -k * per-glyph error (the exact solver) + a learned correction from cell context."""
+    """Logits = exact-solver prior + learned correction; colours = least-squares + bounded learned shift."""
 
     def __init__(self, width=96, depth=6):
         super().__init__()
-        self.stem = nn.Conv2d(3 * CELL_H * CELL_W + N_GLYPHS, width, 1)
+        self.stem = nn.Conv2d(3 * CELL_PIXELS + N_GLYPHS, width, 1)
         self.blocks = nn.Sequential(*[Residual(width) for _ in range(depth)])
-        self.head = nn.Conv2d(width, N_GLYPHS, 1)
-        nn.init.zeros_(self.head.weight)
-        nn.init.zeros_(self.head.bias)
-        # Large enough that the untrained net's argmax is the exact solver's choice.
-        self.log_k = nn.Parameter(torch.tensor(math.log(2000.0)))
+        self.glyph_head = nn.Conv2d(width, N_GLYPHS, 1)
+        self.colour_head = nn.Conv2d(width, 6, 1)
+        for head in (self.glyph_head, self.colour_head):
+            nn.init.zeros_(head.weight)
+            nn.init.zeros_(head.bias)
+        self.prior_scale = nn.Parameter(torch.tensor(4.0))
 
-    def forward(self, images):
-        """images (B, H, W, 3) in [0, 1] -> glyph logits (B, rows, cols, G)."""
+    def forward(self, images, prev_images, prev_shown):
+        """(B, H, W, 3) images in [0, 1] -> glyph logits (B, rows, cols, G) and fg, bg (B, rows, cols, G, 3)."""
+        masks = glyph_masks(images.device)
         blocks = to_blocks(images)
-        errors = glyph_errors(blocks, glyph_masks(images.device))
-        features = torch.cat([blocks.flatten(3) * 2 - 1, errors.sqrt() * 10], -1).permute(0, 3, 1, 2)
-        correction = self.head(self.blocks(self.stem(features))).permute(0, 2, 3, 1)
-        return correction - self.log_k.exp() * errors
+        fg, bg = glyph_colours(blocks, masks)
+        errors = glyph_errors(blocks, masks)
+        # Errors relative to the cell's spread keep the prior's logit gaps moderate, so the softmax is not saturated.
+        relative = (errors - errors.amin(-1, keepdim=True)) / (errors.std(-1, keepdim=True) + 1e-4)
+        features = torch.cat([
+            blocks.flatten(3) * 2 - 1,
+            to_blocks(prev_images).flatten(3) * 2 - 1,
+            to_blocks(prev_shown).flatten(3) * 2 - 1,
+            relative.clamp(max=10) / 5,
+        ], -1).permute(0, 3, 1, 2)
+        hidden = self.blocks(self.stem(features))
+        logits = self.glyph_head(hidden).permute(0, 2, 3, 1) - self.prior_scale * relative
+        shift = (torch.tanh(self.colour_head(hidden)) * COLOUR_RANGE).permute(0, 2, 3, 1)[..., None, :]
+        return logits, (fg + shift[..., :3]).clamp(0, 1), (bg + shift[..., 3:]).clamp(0, 1)
 
 
 def load_net(path, device="cuda"):
@@ -53,16 +65,28 @@ def load_net(path, device="cuda"):
     return net.eval()
 
 
-@torch.no_grad()
-def net_cells(net, image):
-    """Cells for one uint8 frame: the net's glyph with its least-squares colours."""
-    device = next(net.parameters()).device
-    images = torch.from_numpy(np.ascontiguousarray(image)).to(device, torch.float32)[None] / 255
-    glyph = net(images).argmax(-1)
-    fg, bg = glyph_colours(to_blocks(images), glyph_masks(device))
-    index = glyph[..., None, None].expand(*glyph.shape, 1, 3)
+def to_tensor(images, device):
+    return torch.from_numpy(np.ascontiguousarray(images)).to(device, torch.float32) / 255
 
-    def chosen(colours):
-        return to_uint8((colours.gather(3, index)[0, :, :, 0] * 255).cpu().numpy())
 
-    return Cells(glyph[0].cpu().numpy(), chosen(fg), chosen(bg))
+class NetRenderer:
+    """Renders a frame sequence with the net, feeding each frame's output into the next."""
+
+    def __init__(self, net):
+        self.net = net
+        self.prev = None
+
+    @torch.no_grad()
+    def __call__(self, image):
+        images = to_tensor(image[None], next(self.net.parameters()).device)
+        # The first frame has no history, so it stands in as its own previous frame and output.
+        logits, fg, bg = self.net(images, *(self.prev or (images, images)))
+        glyph = logits.argmax(-1)
+        index = glyph[..., None, None].expand(*glyph.shape, 1, 3)
+
+        def chosen(colours):
+            return to_uint8((colours.gather(3, index)[0, :, :, 0] * 255).cpu().numpy())
+
+        cells = Cells(glyph[0].cpu().numpy(), chosen(fg), chosen(bg))
+        self.prev = (images, to_tensor(render(cells)[None], images.device))
+        return cells

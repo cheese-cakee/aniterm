@@ -52,6 +52,11 @@ def render_weighted(images, weights):
     """Render images with glyph weights (B, rows, cols, G); one-hot weights give exactly what a terminal shows."""
     masks = glyph_masks(images.device)
     fg, bg = glyph_colours(to_blocks(images), masks)
+    return draw(weights, fg, bg, masks)
+
+
+def draw(weights, fg, bg, masks):
+    """Blend glyphs by weights (B, rows, cols, G), each drawn in its own fg and bg (B, rows, cols, G, 3)."""
     shown = torch.einsum("brcg,brcgk,gp->brcpk", weights, fg, masks)
     shown = shown + torch.einsum("brcg,brcgk,gp->brcpk", weights, bg, 1 - masks)
     return from_blocks(shown)
