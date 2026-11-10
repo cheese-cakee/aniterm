@@ -11,6 +11,7 @@ from PIL import Image
 from aniterm.ansi import parse_ansi
 from aniterm.cells import Cells, split_cells
 from aniterm.glyphs import CELL_H, HALF_BLOCK, MASKS
+from aniterm.soft_render import glyph_colours, glyph_errors, glyph_masks, to_blocks
 
 CHAFA_SYMBOLS = "space+solid+quad+half+sextant"
 
@@ -70,3 +71,25 @@ def chafa_cells(image, workdir=None):
 
 def to_uint8(values):
     return np.clip(np.rint(values), 0, 255).astype(np.uint8)
+
+
+class HysteresisRenderer:
+    """Exact solver that keeps a cell's previous glyph while it stays within tol RMS (0-255) of the best glyph."""
+
+    def __init__(self, tol, device="cuda"):
+        self.tol, self.device, self.prev_glyph = tol, device, None
+
+    def __call__(self, image):
+        blocks = to_blocks(torch.from_numpy(np.ascontiguousarray(image)).to(self.device, torch.float32)[None])
+        masks = glyph_masks(self.device)
+        fg, bg = (c[0] for c in glyph_colours(blocks, masks))
+        rms = (glyph_errors(blocks, masks)[0] / 3).sqrt()
+        glyph = rms.argmin(-1)
+        if self.prev_glyph is not None:
+            # Colours always follow the frame: holding them builds up drift that later lands as one visible jump.
+            keep = rms.gather(-1, self.prev_glyph[..., None])[..., 0] <= rms.amin(-1) + self.tol
+            glyph = torch.where(keep, self.prev_glyph, glyph)
+        self.prev_glyph = glyph
+        index = glyph[..., None, None].expand(*glyph.shape, 1, 3)
+        fg, bg = fg.gather(2, index)[:, :, 0], bg.gather(2, index)[:, :, 0]
+        return Cells(glyph.cpu().numpy(), to_uint8(fg.cpu().numpy()), to_uint8(bg.cpu().numpy()))

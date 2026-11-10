@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 import torch
 
-from aniterm.baselines import chafa_cells, exact_cells, halfblock_cells
+from aniterm.baselines import HysteresisRenderer, chafa_cells, exact_cells, halfblock_cells
 from aniterm.cells import Cells, render
 from aniterm.glyphs import MASKS
 
@@ -33,3 +33,18 @@ def test_chafa_returns_a_full_grid():
     image = render(random_cells(rows=4, cols=8))
     cells = chafa_cells(image)
     assert cells.glyph.shape == (4, 8)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_hysteresis_with_no_tolerance_follows_each_new_frame():
+    renderer = HysteresisRenderer(tol=0)
+    for seed in (0, 1):
+        image = render(random_cells(seed=seed))
+        assert np.array_equal(render(renderer(image)), image)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_hysteresis_keeps_the_previous_glyphs_within_tolerance():
+    renderer = HysteresisRenderer(tol=255)
+    first = renderer(render(random_cells(seed=0))).glyph
+    assert np.array_equal(renderer(render(random_cells(seed=1))).glyph, first)

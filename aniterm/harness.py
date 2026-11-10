@@ -10,7 +10,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from aniterm.baselines import chafa_cells, exact_cells, halfblock_cells
+from aniterm.baselines import HysteresisRenderer, chafa_cells, exact_cells, halfblock_cells
 from aniterm.cells import render
 from aniterm.glyphs import CELL_H, CELL_W
 from aniterm.metrics import Lpips, edge_counts, edge_f1, ignore_mask, temporal_sums
@@ -20,6 +20,7 @@ from aniterm.video import VideoWriter, read_frames
 ROWS, COLS = 45, 160
 WIDTH, HEIGHT = COLS * CELL_W, ROWS * CELL_H
 METHODS = {"halfblock": halfblock_cells, "chafa": chafa_cells, "exact": exact_cells}
+HYSTERESIS_TOL = 1.0  # RMS (0-255); matches chafa sharpness on held-out Sol Levante with fewer pops
 
 
 class MethodScore:
@@ -90,8 +91,10 @@ def main():
     lpips = Lpips()
     results = {"grid": f"{COLS}x{ROWS}", "clips": {}}
     for name in names:
-        # The net carries state from frame to frame, so each clip gets a fresh renderer.
-        methods = {**METHODS, "net": NetRenderer(net)} if net else METHODS
+        # Stateful renderers carry frame-to-frame history, so each clip gets fresh ones.
+        methods = {**METHODS, "hysteresis": HysteresisRenderer(HYSTERESIS_TOL)}
+        if net:
+            methods["net"] = NetRenderer(net)
         results["clips"][name] = evaluate(name, clips[name], args.out, lpips, methods)
         print(name, json.dumps(results["clips"][name]))
     (args.out / "results.json").write_text(json.dumps(results, indent=2))
