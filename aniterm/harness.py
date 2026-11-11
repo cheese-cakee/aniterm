@@ -83,6 +83,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--only", nargs="*", help="clip names to run (default: all)")
     parser.add_argument("--net", type=Path, help="GlyphNet checkpoint to score alongside the baselines")
+    parser.add_argument("--with-fast", action="store_true",
+                        help="also score the fused-kernel renderer, to check it matches the reference net")
     args = parser.parse_args()
 
     net = load_net(args.net) if args.net else None
@@ -96,7 +98,8 @@ def main():
         methods = {**METHODS, "hysteresis": HysteresisRenderer(HYSTERESIS_TOL)}
         if net:
             methods["net"] = NetRenderer(net)
-            methods["net_fast"] = FastRenderer(load_net(args.net))
+            if args.with_fast:
+                methods["net_fast"] = FastRenderer(load_net(args.net))
         results["clips"][name] = evaluate(name, clips[name], args.out, lpips, methods)
         print(name, json.dumps(results["clips"][name]))
     (args.out / "results.json").write_text(json.dumps(results, indent=2))
