@@ -11,6 +11,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from aniterm.ansi import GLYPH_LEN, to_ansi_diff_bytes
 from aniterm.baselines import HysteresisRenderer, exact_cells
 from aniterm.cells import render
 from aniterm.glyphs import CELL_H, CELL_W
@@ -28,6 +29,8 @@ CROP_H, CROP_W = 240, 240
 BLUR_SIGMA = (6.0, 3.0)  # (y, x) pixels: half a 12x6 cell, so neighbouring cells blend as at viewing distance
 EDGE_WEIGHT = 1.0
 BLUR_WEIGHT = 100.0
+RATE_TOLERANCE = 2  # the player's default --tolerance
+FULL_COLOUR_CODE_BYTES = 36  # \x1b[38;2;R;G;B;48;2;R;G;Bm with three-digit channels, the bulk of a sent cell
 
 
 def load_frames(path=FRAMES):
@@ -108,6 +111,59 @@ def pop_penalty(prev_src, src, prev_shown, shown):
     return (calm * cell_change(prev_shown, shown)).sum() / calm.sum().clamp(min=1)
 
 
+def chosen_levels(glyph, fg, bg):
+    """The sampled glyph's fg and bg (B, rows, cols, G, 3) as 0-255 levels (B, rows, cols, 3), rounded as rendered."""
+    index = glyph[..., None, None].expand(*glyph.shape, 1, 3)
+    return tuple((c.detach().gather(3, index)[..., 0, :] * 255).round().clamp(0, 255) for c in (fg, bg))
+
+
+def digit_count(levels):
+    """Decimal digits of each integer-valued entry below 1000."""
+    return 1 + (levels >= 10).float() + (levels >= 100).float()
+
+
+def terminal_colours(sent, fg, bg):
+    """The fg and bg the terminal holds as each cell (B, rows, cols) is reached: those of the last earlier sent cell
+    in raster order, and a mask of the cells that have one."""
+    order = torch.arange(sent[0].numel(), device=sent.device).expand(len(sent), -1)
+    last = torch.where(sent.flatten(1), order, -1).cummax(1).values
+    before = torch.cat([torch.full_like(last[:, :1], -1), last[:, :-1]], 1)
+    index = before.clamp(min=0)[..., None].expand(-1, -1, 3)
+
+    def at_index(colours):
+        return colours.flatten(1, 2).gather(1, index).view_as(colours)
+
+    return at_index(fg), at_index(bg), (before >= 0).view_as(sent)
+
+
+def cell_bytes(glyph, fg, bg, prev_glyph, prev_fg, prev_bg, tolerance=RATE_TOLERANCE):
+    """Estimated bytes per cell (B, rows, cols) that ansi.to_ansi_diff sends to turn the screen prev_* into
+    glyph, fg, bg (0-255 levels), and which cells it sends.
+
+    Exact except for snapping: the encoder sends a colour within tolerance of the terminal's as the terminal's,
+    so its current colour can drift from the last sent cell's own colour, which this compares against.
+    """
+    def differs(a, b):
+        return ((a - b).abs() > tolerance).any(-1)
+
+    sent = (glyph != prev_glyph) | differs(fg, prev_fg) | differs(bg, prev_bg)
+    current_fg, current_bg, has_current = terminal_colours(sent, fg, bg)
+    fg_sent = differs(fg, current_fg) | ~has_current
+    bg_sent = differs(bg, current_bg) | ~has_current
+    fg_digits, bg_digits = digit_count(fg).sum(-1) + 2, digit_count(bg).sum(-1) + 2
+    colour = torch.where(fg_sent & bg_sent, 14 + fg_digits + bg_digits,
+                         torch.where(fg_sent, 8 + fg_digits, torch.where(bg_sent, 8 + bg_digits, 0.0)))
+    rows, cols = glyph.shape[1:]
+    row = torch.arange(1, rows + 1, device=glyph.device)[:, None]
+    col = torch.arange(1, cols + 1, device=glyph.device)
+    # The cursor stays put only after the cell to the left was sent; a row's last cell leaves it pending-wrap.
+    moved = torch.ones_like(sent)
+    moved[:, :, 1:] = ~sent[:, :, :-1]
+    move = moved * (4 + digit_count(row) + digit_count(col))
+    glyph_bytes = torch.tensor(list(GLYPH_LEN), device=glyph.device, dtype=torch.float32)[glyph]
+    return sent * (move + colour + glyph_bytes), sent
+
+
 def tau_at(step, steps):
     return 1.0 * (0.3 / 1.0) ** (step / steps)
 
@@ -175,6 +231,14 @@ def grpo_loss(net, seq, masks, args):
             popped = calm & (cell_change(prev_shown, shown).detach() > VISIBLE_CHANGE / 255)
             reward = reward - args.pop_reward * popped.float()
             colour_loss = colour_loss + args.pop_weight * pop_penalty(prev_src, seq[:, t], prev_shown, shown) / (args.unroll - 1)
+        if args.rate_reward:
+            levels = chosen_levels(glyph, fg, bg)
+            # Like pops, bytes are charged from the second frame: streaming cost is the diff against what is shown.
+            if t > 0:
+                sent_bytes, sent = cell_bytes(glyph, *levels, prev_glyph, *prev_levels)
+                reward = reward - args.rate_reward * sent_bytes / FULL_COLOUR_CODE_BYTES
+                levels = tuple(torch.where(sent[..., None], new, old) for new, old in zip(levels, prev_levels))
+            prev_levels = levels
         log_probs.append(policy.log_prob(glyph))
         rewards.append(reward)
         prev_shown, prev_glyph = shown, glyph
@@ -207,20 +271,26 @@ def validate(net, clips, device):
     """Sharpness and pop rate of the net, run recurrently, and of the exact and hysteresis baselines."""
     net.eval()
     tallies = {"net": Tally(), "exact": Tally(), "hysteresis": Tally()}
-    keep_sum, held, cells = 0.0, 0, 0
+    keep_sum, held, cells, sent_bytes = 0.0, 0, 0, 0
     for clip in clips:
         renderers = {"net": NetRenderer(net), "exact": exact_cells, "hysteresis": HysteresisRenderer(HYSTERESIS_TOL)}
-        prev = {name: None for name in renderers}
+        prev, screen = {name: None for name in renderers}, None
         for i, frame in enumerate(clip):
             for name, fn in renderers.items():
-                out = render(fn(frame))
+                frame_cells = fn(frame)
+                out = render(frame_cells)
                 tallies[name].add(frame, out, clip[i - 1] if i else None, prev[name], device)
                 prev[name] = out
+                if name == "net":
+                    text, screen = to_ansi_diff_bytes(frame_cells, screen, tolerance=RATE_TOLERANCE)
+                    # The first frame is a full repaint; later ones are the streaming cost, counted like held_pct.
+                    sent_bytes += len(text) if i else 0
         keep_sum, held, cells = (keep_sum + renderers["net"].keep_sum, held + renderers["net"].held,
                                  cells + renderers["net"].cells)
     net.train()
     summary = {name: t.summary() for name, t in tallies.items()}
-    summary["net"].update(keep_mean=round(keep_sum / max(cells, 1), 4), held_pct=round(100 * held / max(cells, 1), 2))
+    summary["net"].update(keep_mean=round(keep_sum / max(cells, 1), 4), held_pct=round(100 * held / max(cells, 1), 2),
+                          bytes_per_cell=round(sent_bytes / max(cells, 1), 3))
     return summary
 
 
@@ -236,6 +306,8 @@ def main():
     parser.add_argument("--group", type=int, default=0, help="glyph rollouts per sequence for GRPO; 0 = straight-through")
     parser.add_argument("--pop-reward", type=float, default=0.05, help="GRPO reward lost per visible pop")
     parser.add_argument("--gamma", type=float, default=0.5, help="GRPO discount on later rewards")
+    parser.add_argument("--rate-reward", type=float, default=0.0,
+                        help="GRPO reward lost per 36 estimated bytes sent (one full colour code)")
     parser.add_argument("--kl", type=float, default=0.0, help="GRPO penalty on KL from the exact-solver policy")
     args = parser.parse_args()
 
