@@ -1,25 +1,27 @@
-// Fused playback kernels: per-cell glyph features for GlyphNet, and glyph pick + colours + feedback draw.
-// One CUDA block per terminal cell; images are uint8 (N, H, W, 3), cells are 12x6 pixels.
+/* Fused playback kernels: per-cell glyph features for GlyphNet, and glyph pick + colours + feedback draw.
+ * C-style CUDA behind a C ABI (extern "C"), loaded with ctypes. One block per terminal cell; images are
+ * uint8 (N, H, W, 3), cells are 12x6 pixels. Callers validate shapes; these functions trust their pointers. */
 
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAException.h>
-#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
 
-namespace {
+#define CELL_H 12
+#define CELL_W 6
+#define PIXELS (CELL_H * CELL_W)
+#define GLYPHS 76
+#define THREADS 96
+#define CELL_VALUES (PIXELS * 3)
+#define FEATURES (3 * CELL_VALUES + GLYPHS) /* current, previous source, previous shown, relative errors */
 
-constexpr int CELL_H = 12, CELL_W = 6, PIXELS = CELL_H * CELL_W, GLYPHS = 76, THREADS = 96;
-constexpr int CELL_VALUES = PIXELS * 3;
-constexpr int FEATURES = 3 * CELL_VALUES + GLYPHS;  // current, previous source, previous shown, relative errors
+static __device__ int in_mask(const int *bits, int g, int p) { return (bits[g * 3 + p / 32] >> (p % 32)) & 1; }
 
-__device__ bool in_mask(const int *bits, int g, int p) { return (bits[g * 3 + p / 32] >> (p % 32)) & 1; }
-
-__device__ int pixel_offset(int n, int row, int col, int p, int H, int W) {
+static __device__ int pixel_offset(int n, int row, int col, int p, int H, int W) {
     int y = row * CELL_H + p / CELL_W, x = col * CELL_W + p % CELL_W;
     return ((n * H + y) * W + x) * 3;
 }
 
 // Squared error per pixel ([0, 1] units) of glyph g drawn with its mean colours, from exact integer sums.
-__device__ float glyph_error(const int (*px)[3], const int *bits, int g, const long long *total, long long energy) {
+static __device__ float glyph_error(const int (*px)[3], const int *bits, int g, const long long *total, long long energy) {
     long long in[3] = {0, 0, 0};
     int n_in = 0;
     for (int p = 0; p < PIXELS; p++) {
@@ -45,7 +47,7 @@ __device__ float glyph_error(const int (*px)[3], const int *bits, int g, const l
     return (float)(sse / (255.0 * 255.0) / PIXELS);
 }
 
-__global__ void features_kernel(const uint8_t *cur, const uint8_t *prev, const uint8_t *shown, const int *bits,
+static __global__ void features_kernel(const uint8_t *cur, const uint8_t *prev, const uint8_t *shown, const int *bits,
                                 float *features, float *relative, int H, int W) {
     int rows = H / CELL_H, cols = W / CELL_W;
     int cell = blockIdx.x, n = cell / (rows * cols), row = cell / cols % rows, col = cell % cols;
@@ -97,7 +99,7 @@ __global__ void features_kernel(const uint8_t *cur, const uint8_t *prev, const u
     }
 }
 
-__global__ void pick_kernel(const uint8_t *cur, const float *head, const float *colour_head, const float *relative,
+static __global__ void pick_kernel(const uint8_t *cur, const float *head, const float *colour_head, const float *relative,
                             const int *bits, float prior_scale, float colour_range, int64_t *glyph_out,
                             uint8_t *fg_out, uint8_t *bg_out, uint8_t *shown, int H, int W) {
     int rows = H / CELL_H, cols = W / CELL_W;
@@ -119,7 +121,7 @@ __global__ void pick_kernel(const uint8_t *cur, const float *head, const float *
         int n_in = 0;
         for (int p = 0; p < PIXELS; p++) {
             int at = pixel_offset(n, row, col, p, H, W);
-            bool inside = in_mask(bits, best, p);
+            int inside = in_mask(bits, best, p);
             n_in += inside;
             for (int k = 0; k < 3; k++) (inside ? in : out)[k] += (float)cur[at + k] / 255.0f;
         }
@@ -145,51 +147,20 @@ __global__ void pick_kernel(const uint8_t *cur, const float *head, const float *
     }
 }
 
-void check_image(const torch::Tensor &t) {
-    TORCH_CHECK(t.is_cuda() && t.scalar_type() == torch::kUInt8 && t.is_contiguous() && t.dim() == 4 && t.size(3) == 3,
-                "expected a contiguous uint8 CUDA image (N, H, W, 3)");
-    TORCH_CHECK(t.size(1) % CELL_H == 0 && t.size(2) % CELL_W == 0, "image size must be a whole number of cells");
+/* Writes features (N, rows, cols, 724) channels-last and relative errors (N, rows, cols, 76); returns a cudaError_t. */
+extern "C" int aniterm_features(const uint8_t *cur, const uint8_t *prev, const uint8_t *shown, const int *bits,
+                                float *features, float *relative, int N, int H, int W, cudaStream_t stream) {
+    int cells = N * (H / CELL_H) * (W / CELL_W);
+    features_kernel<<<cells, THREADS, 0, stream>>>(cur, prev, shown, bits, features, relative, H, W);
+    return (int)cudaGetLastError();
 }
 
-std::vector<torch::Tensor> features(torch::Tensor cur, torch::Tensor prev, torch::Tensor shown, torch::Tensor bits) {
-    for (auto *t : {&cur, &prev, &shown}) check_image(*t);
-    TORCH_CHECK(prev.sizes() == cur.sizes() && shown.sizes() == cur.sizes(), "images must have the same shape");
-    TORCH_CHECK(bits.is_cuda() && bits.scalar_type() == torch::kInt32 && bits.numel() == GLYPHS * 3, "bad glyph bits");
-    int N = cur.size(0), H = cur.size(1), W = cur.size(2), rows = H / CELL_H, cols = W / CELL_W;
-    auto opts = cur.options().dtype(torch::kFloat32);
-    // Channels-last storage: each cell's 724 features are contiguous, so a block's writes coalesce.
-    auto feats = torch::empty({N, rows, cols, FEATURES}, opts);
-    auto relative = torch::empty({N, rows, cols, GLYPHS}, opts);
-    features_kernel<<<N * rows * cols, THREADS, 0, at::cuda::getCurrentCUDAStream()>>>(cur.data_ptr<uint8_t>(), prev.data_ptr<uint8_t>(),
-                                                   shown.data_ptr<uint8_t>(), bits.data_ptr<int>(),
-                                                   feats.data_ptr<float>(), relative.data_ptr<float>(), H, W);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return {feats.permute({0, 3, 1, 2}), relative};
-}
-
-std::vector<torch::Tensor> pick(torch::Tensor cur, torch::Tensor head, torch::Tensor colour_head, torch::Tensor relative,
-                                torch::Tensor bits, double prior_scale, double colour_range) {
-    check_image(cur);
-    int N = cur.size(0), H = cur.size(1), W = cur.size(2), rows = H / CELL_H, cols = W / CELL_W;
-    TORCH_CHECK(head.is_contiguous() && head.numel() == (int64_t)N * rows * cols * GLYPHS, "head must be (N, rows, cols, 76)");
-    TORCH_CHECK(colour_head.is_contiguous() && colour_head.numel() == (int64_t)N * rows * cols * 6, "colour head must be (N, rows, cols, 6)");
-    TORCH_CHECK(relative.is_contiguous() && relative.numel() == head.numel(), "relative must match head");
-    auto glyph = torch::empty({N, rows, cols}, cur.options().dtype(torch::kInt64));
-    auto fg = torch::empty({N, rows, cols, 3}, cur.options());
-    auto bg = torch::empty({N, rows, cols, 3}, cur.options());
-    auto shown = torch::empty_like(cur);
-    pick_kernel<<<N * rows * cols, THREADS, 0, at::cuda::getCurrentCUDAStream()>>>(cur.data_ptr<uint8_t>(), head.data_ptr<float>(),
-                                               colour_head.data_ptr<float>(), relative.data_ptr<float>(),
-                                               bits.data_ptr<int>(), (float)prior_scale, (float)colour_range,
-                                               glyph.data_ptr<int64_t>(), fg.data_ptr<uint8_t>(),
-                                               bg.data_ptr<uint8_t>(), shown.data_ptr<uint8_t>(), H, W);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return {glyph, fg, bg, shown};
-}
-
-}  // namespace
-
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("features", &features, "GlyphNet input features and relative glyph errors per cell");
-    m.def("pick", &pick, "Glyph argmax, shifted least-squares colours, and the drawn frame per cell");
+/* Writes the glyph (int64), fg and bg (uint8 x3) per cell and the drawn frame; returns a cudaError_t. */
+extern "C" int aniterm_pick(const uint8_t *cur, const float *head, const float *colour_head, const float *relative,
+                            const int *bits, float prior_scale, float colour_range, int64_t *glyph, uint8_t *fg,
+                            uint8_t *bg, uint8_t *shown, int N, int H, int W, cudaStream_t stream) {
+    int cells = N * (H / CELL_H) * (W / CELL_W);
+    pick_kernel<<<cells, THREADS, 0, stream>>>(cur, head, colour_head, relative, bits, prior_scale, colour_range,
+                                               glyph, fg, bg, shown, H, W);
+    return (int)cudaGetLastError();
 }
