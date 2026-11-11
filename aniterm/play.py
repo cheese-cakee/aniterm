@@ -123,7 +123,7 @@ class LatestFrameWriter(threading.Thread):
 
 def play(args, rows, cols, top, left, fps):
     width, height = cols * CELL_W, rows * CELL_H
-    renderer = GraphRenderer(load_net(args.net))
+    renderer = GraphRenderer(load_net(args.net), half=True)
     staging = renderer.staging_buffer((height, width, 3))
     # The first render pays for CUDA and cuDNN setup; do it before the clock starts, then forget it.
     renderer.render_staged()
