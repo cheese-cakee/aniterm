@@ -19,9 +19,11 @@ N_GLYPHS, FEATURES = len(MASKS), 3 * MASKS[0].size * 3 + len(MASKS)
 def library():
     """The C-ABI kernels from csrc/glyph_kernels.cu; build them with `make`."""
     lib = ctypes.CDLL(str(KERNEL_LIBRARY))
-    pointer, integer = ctypes.c_void_p, ctypes.c_int
-    lib.aniterm_features.argtypes = [pointer] * 6 + [integer] * 3 + [pointer]
-    lib.aniterm_pick.argtypes = [pointer] * 5 + [ctypes.c_float] * 2 + [pointer] * 4 + [integer] * 3 + [pointer]
+    pointer, integer, real = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
+    lib.aniterm_features.argtypes = [pointer] * 4 + [integer] + [pointer] * 2 + [integer] * 3 + [pointer]
+    lib.aniterm_pick.argtypes = [pointer] * 7 + [integer, real, real] + [pointer] * 4 + [integer] * 3 + [pointer]
+    if N_GLYPHS > lib.aniterm_max_glyphs():
+        raise ValueError(f"{N_GLYPHS} glyphs exceed the kernels' limit of {lib.aniterm_max_glyphs()}")
     return lib
 
 
@@ -42,7 +44,7 @@ def stream():
 
 
 def features(cur, prev, shown, bits):
-    """Net input (N, 724, rows, cols) in channels-last storage and relative glyph errors (N, rows, cols, 76)."""
+    """Net input (N, 648 + glyphs, rows, cols) in channels-last storage and relative glyph errors (N, rows, cols, glyphs)."""
     for t in (cur, prev, shown):
         check_image(t)
     if prev.shape != cur.shape or shown.shape != cur.shape:
@@ -50,25 +52,28 @@ def features(cur, prev, shown, bits):
     n, h, w, _ = cur.shape
     feats = torch.empty(n, h // CELL_H, w // CELL_W, FEATURES, device=cur.device)
     relative = torch.empty(n, h // CELL_H, w // CELL_W, N_GLYPHS, device=cur.device)
-    check(library().aniterm_features(cur.data_ptr(), prev.data_ptr(), shown.data_ptr(), bits.data_ptr(),
+    check(library().aniterm_features(cur.data_ptr(), prev.data_ptr(), shown.data_ptr(), bits.data_ptr(), N_GLYPHS,
                                      feats.data_ptr(), relative.data_ptr(), n, h, w, stream()))
     return feats.permute(0, 3, 1, 2), relative
 
 
-def pick(cur, head, colour_head, relative, bits, prior_scale, colour_range):
-    """Per cell: the argmax glyph, its shifted least-squares fg and bg, and the frame drawn from them."""
+def pick(cur, head, colour_head, relative, keep, prev_glyph, bits, prior_scale, colour_range):
+    """Per cell: the argmax glyph (prev_glyph's logit raised by keep; -1 for none), its shifted least-squares
+    fg and bg, and the frame drawn from them."""
     check_image(cur)
     n, h, w, _ = cur.shape
     cells = (n, h // CELL_H, w // CELL_W)
-    for t, channels in ((head, N_GLYPHS), (colour_head, 6), (relative, N_GLYPHS)):
+    for t, channels in ((head, N_GLYPHS), (colour_head, 6), (relative, N_GLYPHS), (keep[..., None], 1)):
         if not (t.is_contiguous() and t.dtype == torch.float32 and t.shape == (*cells, channels)):
             raise ValueError(f"expected contiguous float32 {(*cells, channels)}, got {tuple(t.shape)}")
+    if not (prev_glyph.is_contiguous() and prev_glyph.dtype == torch.int64 and prev_glyph.shape == cells):
+        raise ValueError(f"expected contiguous int64 previous glyphs {cells}")
     glyph = torch.empty(cells, dtype=torch.int64, device=cur.device)
     fg = torch.empty(*cells, 3, dtype=torch.uint8, device=cur.device)
     bg = torch.empty_like(fg)
     shown = torch.empty_like(cur)
     check(library().aniterm_pick(cur.data_ptr(), head.data_ptr(), colour_head.data_ptr(), relative.data_ptr(),
-                                 bits.data_ptr(), prior_scale, colour_range, glyph.data_ptr(), fg.data_ptr(),
+                                 keep.data_ptr(), prev_glyph.data_ptr(), bits.data_ptr(), N_GLYPHS, prior_scale, colour_range, glyph.data_ptr(), fg.data_ptr(),
                                  bg.data_ptr(), shown.data_ptr(), n, h, w, stream()))
     return glyph, fg, bg, shown
 
@@ -92,6 +97,14 @@ class FastRenderer:
         self.prior_scale = net.prior_scale.item()
         self.staging, self.prev = None, None
 
+    def heads(self, feats):
+        """The net's glyph, colour and keep heads, laid out per cell as the pick kernel reads them."""
+        hidden = self.net.blocks(self.net.stem(feats))
+        head = self.net.glyph_head(hidden).permute(0, 2, 3, 1).contiguous()
+        colour = self.net.colour_head(hidden).permute(0, 2, 3, 1).contiguous()
+        keep = torch.nn.functional.softplus(self.net.keep_head(hidden))[:, 0].contiguous()
+        return head, colour, keep
+
     def staging_buffer(self, shape):
         """The pinned host buffer the next frame is uploaded from; a reader can fill it in place."""
         if self.staging is None or tuple(self.staging.shape) != tuple(shape):
@@ -110,14 +123,16 @@ class FastRenderer:
     def render_staged(self):
         """Render the frame currently in the staging buffer."""
         cur = self.staging.to(self.device, non_blocking=True)[None]
-        # The first frame has no history, so it stands in as its own previous frame and output.
-        prev_src, prev_shown = self.prev or (cur, cur)
+        if self.prev is None:
+            # The first frame has no history, so it stands in as its own previous frame and output, with no glyph.
+            no_glyph = torch.full((1, cur.shape[1] // CELL_H, cur.shape[2] // CELL_W), -1, device=self.device)
+            self.prev = (cur, cur, no_glyph)
+        prev_src, prev_shown, prev_glyph = self.prev
         feats, relative = features(cur, prev_src, prev_shown, self.bits)
-        hidden = self.net.blocks(self.net.stem(feats))
-        head = self.net.glyph_head(hidden).permute(0, 2, 3, 1).contiguous()
-        colour = self.net.colour_head(hidden).permute(0, 2, 3, 1).contiguous()
-        glyph, fg, bg, shown = pick(cur, head, colour, relative, self.bits, self.prior_scale, COLOUR_RANGE)
-        self.prev = (cur, shown)
+        head, colour, keep = self.heads(feats)
+        glyph, fg, bg, shown = pick(cur, head, colour, relative, keep, prev_glyph, self.bits, self.prior_scale,
+                                    COLOUR_RANGE)
+        self.prev = (cur, shown, glyph)
         return Cells(glyph[0].cpu().numpy(), fg[0].cpu().numpy(), bg[0].cpu().numpy())
 
 
@@ -137,6 +152,7 @@ class GraphRenderer(FastRenderer):
         rows, cols = h // CELL_H, w // CELL_W
         self.cur, self.prev_src, self.prev_shown = (
             torch.empty(1, h, w, 3, dtype=torch.uint8, device=self.device) for _ in range(3))
+        self.prev_glyph = torch.full((1, rows, cols), -1, dtype=torch.int64, device=self.device)
         self.glyph_host = torch.empty(rows, cols, dtype=torch.int64).pin_memory()
         self.fg_host = torch.empty(rows, cols, 3, dtype=torch.uint8).pin_memory()
         self.bg_host = torch.empty(rows, cols, 3, dtype=torch.uint8).pin_memory()
@@ -156,12 +172,12 @@ class GraphRenderer(FastRenderer):
         """Upload, render and download one frame using only the fixed buffers."""
         self.cur.copy_(self.staging[None], non_blocking=True)
         feats, relative = features(self.cur, self.prev_src, self.prev_shown, self.bits)
-        hidden = self.net.blocks(self.net.stem(feats))
-        head = self.net.glyph_head(hidden).permute(0, 2, 3, 1).contiguous()
-        colour = self.net.colour_head(hidden).permute(0, 2, 3, 1).contiguous()
-        glyph, fg, bg, shown = pick(self.cur, head, colour, relative, self.bits, self.prior_scale, COLOUR_RANGE)
+        head, colour, keep = self.heads(feats)
+        glyph, fg, bg, shown = pick(self.cur, head, colour, relative, keep, self.prev_glyph, self.bits,
+                                    self.prior_scale, COLOUR_RANGE)
         self.prev_src.copy_(self.cur)
         self.prev_shown.copy_(shown)
+        self.prev_glyph.copy_(glyph)
         self.glyph_host.copy_(glyph[0], non_blocking=True)
         self.fg_host.copy_(fg[0], non_blocking=True)
         self.bg_host.copy_(bg[0], non_blocking=True)
@@ -174,6 +190,7 @@ class GraphRenderer(FastRenderer):
             # The first frame has no history, so it stands in as its own previous frame and output.
             self.prev_src.copy_(self.staging[None])
             self.prev_shown.copy_(self.staging[None])
+            self.prev_glyph.fill_(-1)
             self.fresh = False
         self.graph.replay()
         torch.cuda.current_stream().synchronize()

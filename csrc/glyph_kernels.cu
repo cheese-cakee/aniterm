@@ -8,16 +8,40 @@
 #define CELL_H 12
 #define CELL_W 6
 #define PIXELS (CELL_H * CELL_W)
-#define GLYPHS 76
-#define THREADS 96
+#define MAX_GLYPHS 512
+#define THREADS 128 /* a power of two, for the tree reductions */
 #define CELL_VALUES (PIXELS * 3)
-#define FEATURES (3 * CELL_VALUES + GLYPHS) /* current, previous source, previous shown, relative errors */
 
 static __device__ int in_mask(const int *bits, int g, int p) { return (bits[g * 3 + p / 32] >> (p % 32)) & 1; }
 
 static __device__ int pixel_offset(int n, int row, int col, int p, int H, int W) {
     int y = row * CELL_H + p / CELL_W, x = col * CELL_W + p % CELL_W;
     return ((n * H + y) * W + x) * 3;
+}
+
+/* Sum of v over the block's threads, via scratch[THREADS]; every thread gets the result. */
+static __device__ float block_sum(float v, float *scratch) {
+    scratch[threadIdx.x] = v;
+    __syncthreads();
+    for (int step = THREADS / 2; step > 0; step /= 2) {
+        if (threadIdx.x < step) scratch[threadIdx.x] += scratch[threadIdx.x + step];
+        __syncthreads();
+    }
+    float total = scratch[0];
+    __syncthreads();
+    return total;
+}
+
+static __device__ float block_min(float v, float *scratch) {
+    scratch[threadIdx.x] = v;
+    __syncthreads();
+    for (int step = THREADS / 2; step > 0; step /= 2) {
+        if (threadIdx.x < step) scratch[threadIdx.x] = fminf(scratch[threadIdx.x], scratch[threadIdx.x + step]);
+        __syncthreads();
+    }
+    float lowest = scratch[0];
+    __syncthreads();
+    return lowest;
 }
 
 // Squared error per pixel ([0, 1] units) of glyph g drawn with its mean colours, from exact integer sums.
@@ -48,14 +72,16 @@ static __device__ float glyph_error(const int (*px)[3], const int *bits, int g, 
 }
 
 static __global__ void features_kernel(const uint8_t *cur, const uint8_t *prev, const uint8_t *shown, const int *bits,
-                                float *features, float *relative, int H, int W) {
-    int rows = H / CELL_H, cols = W / CELL_W;
+                                       int glyphs, float *features, float *relative, int H, int W) {
+    int rows = H / CELL_H, cols = W / CELL_W, features_per_cell = 3 * CELL_VALUES + glyphs;
     int cell = blockIdx.x, n = cell / (rows * cols), row = cell / cols % rows, col = cell % cols;
     __shared__ int px[PIXELS][3];
-    __shared__ float err[GLYPHS];
-    __shared__ float stats[2];
-    float *out = features + (size_t)cell * FEATURES;
+    __shared__ float err[MAX_GLYPHS];
+    __shared__ float scratch[THREADS];
+    __shared__ long long totals[4]; /* channel sums, then total energy */
+    float *out = features + (size_t)cell * features_per_cell;
 
+    if (threadIdx.x < 4) totals[threadIdx.x] = 0;
     for (int i = threadIdx.x; i < CELL_VALUES; i += THREADS) {
         int at = pixel_offset(n, row, col, i / 3, H, W) + i % 3;
         px[i / 3][i % 3] = cur[at];
@@ -64,64 +90,83 @@ static __global__ void features_kernel(const uint8_t *cur, const uint8_t *prev, 
         out[2 * CELL_VALUES + i] = (float)shown[at] / 255.0f * 2.0f - 1.0f;
     }
     __syncthreads();
-
-    int g = threadIdx.x;
-    if (g < GLYPHS) {
-        long long total[3] = {0, 0, 0}, energy = 0;
-        for (int p = 0; p < PIXELS; p++) {
-            for (int k = 0; k < 3; k++) {
-                total[k] += px[p][k];
-                energy += px[p][k] * px[p][k];
-            }
-        }
-        err[g] = glyph_error(px, bits, g, total, energy);
+    if (threadIdx.x < 3) {
+        for (int p = 0; p < PIXELS; p++) totals[threadIdx.x] += px[p][threadIdx.x];
+    } else if (threadIdx.x == 3) {
+        for (int p = 0; p < PIXELS; p++)
+            for (int k = 0; k < 3; k++) totals[3] += px[p][k] * px[p][k];
     }
     __syncthreads();
 
-    if (threadIdx.x == 0) {
-        float lo = err[0], mean = 0.0f;
-        for (int i = 0; i < GLYPHS; i++) {
-            lo = fminf(lo, err[i]);
-            mean += err[i];
-        }
-        mean /= GLYPHS;
-        float var = 0.0f;
-        for (int i = 0; i < GLYPHS; i++) var += (err[i] - mean) * (err[i] - mean);
-        stats[0] = lo;
-        stats[1] = sqrtf(var / (GLYPHS - 1));  // unbiased, as torch.std
+    float lowest = 3.4e38f, sum = 0.0f;
+    for (int g = threadIdx.x; g < glyphs; g += THREADS) {
+        err[g] = glyph_error(px, bits, g, totals, totals[3]);
+        lowest = fminf(lowest, err[g]);
+        sum += err[g];
     }
-    __syncthreads();
+    lowest = block_min(lowest, scratch);
+    float mean = block_sum(sum, scratch) / glyphs;
+    float squares = 0.0f;
+    for (int g = threadIdx.x; g < glyphs; g += THREADS) squares += (err[g] - mean) * (err[g] - mean);
+    float spread = sqrtf(block_sum(squares, scratch) / (glyphs - 1)); /* unbiased, as torch.std */
 
-    if (g < GLYPHS) {
-        float rel = (err[g] - stats[0]) / (stats[1] + 1e-4f);
-        relative[(size_t)cell * GLYPHS + g] = rel;
+    for (int g = threadIdx.x; g < glyphs; g += THREADS) {
+        float rel = (err[g] - lowest) / (spread + 1e-4f);
+        relative[(size_t)cell * glyphs + g] = rel;
         out[3 * CELL_VALUES + g] = fminf(rel, 10.0f) / 5.0f;
     }
 }
 
+/* Whether candidate (value, glyph) beats the current best under torch.argmax's rule: NaN counts as the maximum,
+ * and among equals (or NaNs) the lower glyph index wins. glyph MAX_GLYPHS marks "no candidate yet". */
+static __device__ int beats(float value, int glyph, float best, int best_glyph) {
+    if (glyph >= MAX_GLYPHS) return 0;
+    if (best_glyph >= MAX_GLYPHS) return 1;
+    int value_nan = isnan(value), best_nan = isnan(best);
+    if (value_nan || best_nan) return value_nan && (!best_nan || glyph < best_glyph);
+    return value > best || (value == best && glyph < best_glyph);
+}
+
 static __global__ void pick_kernel(const uint8_t *cur, const float *head, const float *colour_head, const float *relative,
-                            const int *bits, float prior_scale, float colour_range, int64_t *glyph_out,
-                            uint8_t *fg_out, uint8_t *bg_out, uint8_t *shown, int H, int W) {
+                                   const float *keep, const int64_t *prev_glyph, const int *bits, int glyphs,
+                                   float prior_scale, float colour_range, int64_t *glyph_out, uint8_t *fg_out,
+                                   uint8_t *bg_out, uint8_t *shown, int H, int W) {
     int rows = H / CELL_H, cols = W / CELL_W;
     int cell = blockIdx.x, n = cell / (rows * cols), row = cell / cols % rows, col = cell % cols;
-    __shared__ int chosen;
+    __shared__ float best_logit[THREADS];
+    __shared__ int best_glyph[THREADS];
     __shared__ uint8_t colours[2][3];
 
-    if (threadIdx.x == 0) {
-        int best = 0;
-        float best_logit = 0.0f;
-        for (int g = 0; g < GLYPHS; g++) {
-            float logit = head[(size_t)cell * GLYPHS + g] - prior_scale * relative[(size_t)cell * GLYPHS + g];
-            if (g == 0 || logit > best_logit) best = g, best_logit = logit;  // first maximum, as torch.argmax
+    /* Each thread finds the best of its share, then a tree keeps the better of each pair, so the result is
+     * torch.argmax over the whole cell, even when every logit is -inf or NaN. */
+    float top = 0.0f;
+    int top_glyph = MAX_GLYPHS;
+    int64_t kept = prev_glyph[cell]; /* -1 on a sequence's first frame */
+    for (int g = threadIdx.x; g < glyphs; g += THREADS) {
+        float logit = head[(size_t)cell * glyphs + g] - prior_scale * relative[(size_t)cell * glyphs + g];
+        if (g == kept) logit += keep[cell]; /* the keep bonus, added after the base logit as net.with_keep does */
+        if (beats(logit, g, top, top_glyph)) top = logit, top_glyph = g;
+    }
+    best_logit[threadIdx.x] = top;
+    best_glyph[threadIdx.x] = top_glyph;
+    __syncthreads();
+    for (int step = THREADS / 2; step > 0; step /= 2) {
+        int i = threadIdx.x, j = threadIdx.x + step;
+        if (i < step && beats(best_logit[j], best_glyph[j], best_logit[i], best_glyph[i])) {
+            best_logit[i] = best_logit[j];
+            best_glyph[i] = best_glyph[j];
         }
-        chosen = best;
-        glyph_out[cell] = best;
+        __syncthreads();
+    }
+    int chosen = best_glyph[0];
 
+    if (threadIdx.x == 0) {
+        glyph_out[cell] = chosen;
         float in[3] = {0, 0, 0}, out[3] = {0, 0, 0};
         int n_in = 0;
         for (int p = 0; p < PIXELS; p++) {
             int at = pixel_offset(n, row, col, p, H, W);
-            int inside = in_mask(bits, best, p);
+            int inside = in_mask(bits, chosen, p);
             n_in += inside;
             for (int k = 0; k < 3; k++) (inside ? in : out)[k] += (float)cur[at + k] / 255.0f;
         }
@@ -147,20 +192,27 @@ static __global__ void pick_kernel(const uint8_t *cur, const float *head, const 
     }
 }
 
-/* Writes features (N, rows, cols, 724) channels-last and relative errors (N, rows, cols, 76); returns a cudaError_t. */
+extern "C" int aniterm_max_glyphs(void) { return MAX_GLYPHS; }
+
+/* Writes features (N, rows, cols, 648 + glyphs) channels-last and relative errors (N, rows, cols, glyphs);
+ * returns a cudaError_t. */
 extern "C" int aniterm_features(const uint8_t *cur, const uint8_t *prev, const uint8_t *shown, const int *bits,
-                                float *features, float *relative, int N, int H, int W, cudaStream_t stream) {
+                                int glyphs, float *features, float *relative, int N, int H, int W, cudaStream_t stream) {
+    if (glyphs < 2 || glyphs > MAX_GLYPHS) return (int)cudaErrorInvalidValue; /* err[] size; std needs 2 */
     int cells = N * (H / CELL_H) * (W / CELL_W);
-    features_kernel<<<cells, THREADS, 0, stream>>>(cur, prev, shown, bits, features, relative, H, W);
+    features_kernel<<<cells, THREADS, 0, stream>>>(cur, prev, shown, bits, glyphs, features, relative, H, W);
     return (int)cudaGetLastError();
 }
 
-/* Writes the glyph (int64), fg and bg (uint8 x3) per cell and the drawn frame; returns a cudaError_t. */
+/* Writes the glyph (int64), fg and bg (uint8 x3) per cell and the drawn frame; prev_glyph is last frame's glyph
+ * per cell (-1 for none), whose logit gets that cell's keep bonus. Returns a cudaError_t. */
 extern "C" int aniterm_pick(const uint8_t *cur, const float *head, const float *colour_head, const float *relative,
-                            const int *bits, float prior_scale, float colour_range, int64_t *glyph, uint8_t *fg,
-                            uint8_t *bg, uint8_t *shown, int N, int H, int W, cudaStream_t stream) {
+                            const float *keep, const int64_t *prev_glyph, const int *bits, int glyphs,
+                            float prior_scale, float colour_range, int64_t *glyph, uint8_t *fg, uint8_t *bg,
+                            uint8_t *shown, int N, int H, int W, cudaStream_t stream) {
+    if (glyphs < 1 || glyphs > MAX_GLYPHS) return (int)cudaErrorInvalidValue;
     int cells = N * (H / CELL_H) * (W / CELL_W);
-    pick_kernel<<<cells, THREADS, 0, stream>>>(cur, head, colour_head, relative, bits, prior_scale, colour_range,
-                                               glyph, fg, bg, shown, H, W);
+    pick_kernel<<<cells, THREADS, 0, stream>>>(cur, head, colour_head, relative, keep, prev_glyph, bits, glyphs,
+                                               prior_scale, colour_range, glyph, fg, bg, shown, H, W);
     return (int)cudaGetLastError();
 }

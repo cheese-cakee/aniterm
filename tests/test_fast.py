@@ -3,9 +3,9 @@ import pytest
 import torch
 
 from aniterm.cells import render
-from aniterm.fast import FastRenderer, GraphRenderer, features, glyph_bits
+from aniterm.fast import N_GLYPHS, FastRenderer, GraphRenderer, features, glyph_bits, pick
 from aniterm.glyphs import MASKS
-from aniterm.net import GlyphNet, relative_errors, to_tensor
+from aniterm.net import GlyphNet, NetRenderer, relative_errors, to_tensor, with_keep
 from aniterm.soft_render import glyph_errors, glyph_masks, to_blocks
 from tests.test_baselines import random_cells
 
@@ -48,6 +48,7 @@ def test_feature_kernel_matches_the_pytorch_features():
 def test_graph_renderer_matches_the_eager_renderer_bit_for_bit_and_after_reset():
     net = GlyphNet().cuda().eval()
     torch.nn.init.normal_(net.glyph_head.weight, std=0.1)
+    torch.nn.init.normal_(net.keep_head.weight, std=0.5)
     eager, graph = FastRenderer(net), GraphRenderer(net)
     frames = [render(random_cells(seed=s)) for s in range(4)]
     for frame in frames + frames[:2]:
@@ -56,3 +57,66 @@ def test_graph_renderer_matches_the_eager_renderer_bit_for_bit_and_after_reset()
             graph.reset()
         a, b = eager(frame), graph(frame)
         assert np.array_equal(a.glyph, b.glyph) and np.array_equal(a.fg, b.fg) and np.array_equal(a.bg, b.bg)
+
+
+@needs_cuda
+def test_a_large_keep_bonus_holds_last_frames_glyphs_in_every_renderer():
+    net = GlyphNet().cuda().eval()
+    torch.nn.init.constant_(net.keep_head.bias, 100.0)
+    first, second = render(random_cells(seed=0)), render(random_cells(seed=1))
+    for make in (NetRenderer, FastRenderer, GraphRenderer):
+        renderer = make(net)
+        held = renderer(first).glyph
+        assert np.array_equal(renderer(second).glyph, held), make.__name__
+
+
+@needs_cuda
+def test_pick_matches_torch_argmax_on_ties_infinities_and_nans():
+    cells = 6
+    head = torch.randn(1, 1, cells, N_GLYPHS, device="cuda")
+    head[0, 0, 0, [5, 133, 261]] = 50.0  # a three-way tie spread over thread strides
+    head[0, 0, 1, [300, 44]] = 50.0
+    head[0, 0, 2] = float("-inf")
+    head[0, 0, 3] = float("nan")
+    head[0, 0, 4, 100] = float("nan")
+    head[0, 0, 5] = -3.4028e38
+    zeros = torch.zeros(1, 1, cells, N_GLYPHS, device="cuda")
+    image = torch.zeros(1, 12, 6 * cells, 3, dtype=torch.uint8, device="cuda")
+    glyph = pick(image, head.contiguous(), torch.zeros(1, 1, cells, 6, device="cuda"), zeros,
+                 torch.zeros(1, 1, cells, device="cuda"), torch.full((1, 1, cells), -1, device="cuda"),
+                 glyph_bits("cuda"), 0.0, 0.0)[0]
+    assert torch.equal(glyph, head.argmax(-1))
+
+
+@needs_cuda
+def test_feature_kernel_gives_exact_zero_relative_error_on_a_flat_cell():
+    flat = torch.full((1, 12, 6, 3), 77, dtype=torch.uint8, device="cuda")
+    _, relative = features(flat, flat, flat, glyph_bits("cuda"))
+    assert torch.equal(relative, torch.zeros_like(relative))
+
+
+@needs_cuda
+def test_graph_renderer_reset_forgets_the_kept_glyphs():
+    net = GlyphNet().cuda().eval()
+    torch.nn.init.constant_(net.keep_head.bias, 100.0)
+    first, second = render(random_cells(seed=2)), render(random_cells(seed=3))
+    reused = GraphRenderer(net)
+    reused(first)
+    reused.reset()
+    assert np.array_equal(reused(second).glyph, GraphRenderer(net)(second).glyph)
+
+
+@needs_cuda
+def test_pick_matches_with_keep_argmax_with_prior_relative_errors_and_previous_glyphs():
+    rng = torch.Generator(device="cuda").manual_seed(0)
+    cells = 64
+    head = torch.randn(1, 1, cells, N_GLYPHS, device="cuda", generator=rng)
+    relative = torch.rand(1, 1, cells, N_GLYPHS, device="cuda", generator=rng) * 3
+    keep = torch.rand(1, 1, cells, device="cuda", generator=rng) * 3
+    prev = torch.randint(-1, N_GLYPHS, (1, 1, cells), device="cuda", generator=rng)
+    image = torch.zeros(1, 12, 6 * cells, 3, dtype=torch.uint8, device="cuda")
+    glyph = pick(image, head, torch.zeros(1, 1, cells, 6, device="cuda"), relative, keep, prev, glyph_bits("cuda"),
+                 4.0, 0.0)[0]
+    base = head - 4.0 * relative
+    expected = torch.where(prev >= 0, with_keep(base, keep, prev.clamp(min=0)).argmax(-1), base.argmax(-1))
+    assert torch.equal(glyph, expected)
