@@ -1,19 +1,20 @@
 import ctypes
+import errno
 import os
 import re
 
 import numpy as np
 import pytest
 
-from aniterm.ansi import c_encoder, parse_ansi, to_ansi, to_ansi_bytes, to_ansi_diff, to_ansi_diff_bytes
+from aniterm.ansi import DiffWriter, c_encoder, parse_ansi, to_ansi, to_ansi_bytes, to_ansi_diff, to_ansi_diff_bytes
 from aniterm.cells import Cells
-from aniterm.glyphs import INDEX
+from aniterm.glyphs import CHARS, INDEX
 from tests.test_baselines import random_cells
 
 
 def test_to_ansi_then_parse_returns_the_same_cells():
     rng = np.random.default_rng(1)
-    cells = Cells(rng.integers(0, 76, (3, 4)), rng.integers(0, 256, (3, 4, 3), dtype=np.uint8),
+    cells = Cells(rng.integers(0, len(CHARS), (3, 4)), rng.integers(0, 256, (3, 4, 3), dtype=np.uint8),
                   rng.integers(0, 256, (3, 4, 3), dtype=np.uint8))
     back = parse_ansi(to_ansi(cells), 3, 4)
     assert np.array_equal(back.glyph, cells.glyph)
@@ -31,13 +32,13 @@ def test_c_encoder_matches_the_python_encoder_byte_for_byte():
     rng = np.random.default_rng(2)
     # Few colour levels, so neighbouring cells often repeat a colour; digit-boundary values test formatting.
     levels = np.array([0, 9, 10, 99, 100, 255], np.uint8)
-    cells = Cells(rng.integers(0, 76, (45, 160)), levels[rng.integers(0, 6, (45, 160, 3))],
+    cells = Cells(rng.integers(0, len(CHARS), (45, 160)), levels[rng.integers(0, 6, (45, 160, 3))],
                   levels[rng.integers(0, 6, (45, 160, 3))])
     assert to_ansi_bytes(cells) == to_ansi(cells).encode()
 
 
 def test_c_encoder_rejects_glyph_indices_outside_the_table():
-    cells = Cells(np.full((1, 1), 76), np.zeros((1, 1, 3), np.uint8), np.zeros((1, 1, 3), np.uint8))
+    cells = Cells(np.full((1, 1), len(CHARS)), np.zeros((1, 1, 3), np.uint8), np.zeros((1, 1, 3), np.uint8))
     with pytest.raises(ValueError):
         to_ansi_bytes(cells)
 
@@ -46,7 +47,7 @@ def changed_copy(cells, rng, fraction):
     """cells with a random fraction of cells given new glyphs and colours."""
     out = Cells(cells.glyph.copy(), cells.fg.copy(), cells.bg.copy())
     mask = rng.random(cells.glyph.shape) < fraction
-    out.glyph[mask] = rng.integers(0, 76, mask.sum())
+    out.glyph[mask] = rng.integers(0, len(CHARS), mask.sum())
     out.fg[mask] = rng.integers(0, 256, (mask.sum(), 3))
     return out
 
@@ -162,3 +163,37 @@ def test_tolerant_diffs_put_exactly_the_shown_cells_on_screen():
         screen = screen_after(screen, data.decode())
         assert all(np.array_equal(a, b) for a, b in zip(screen, (shown.glyph, shown.fg, shown.bg)))
         cells = nudged(changed_copy(cells, rng, 0.3), rng, 6)
+
+
+def test_diff_writer_refuses_cells_of_another_shape_instead_of_overflowing():
+    writer = DiffWriter(-1, 2, 2)
+    with pytest.raises(ValueError):
+        writer.encode(random_cells(rows=30, cols=30, seed=13))
+
+
+def test_write_frame_wraps_the_frame_in_synchronized_update_codes():
+    read_fd, write_fd = os.pipe()
+    assert c_encoder().aniterm_write_frame(write_fd, b"abc", 3) == 0
+    os.close(write_fd)
+    assert os.read(read_fd, 100) == b"\x1b[?2026habc\x1b[?2026l"
+    os.close(read_fd)
+
+
+def test_read_exact_reports_a_truncated_frame_as_an_error():
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, b"xyz")
+    os.close(write_fd)
+    assert c_encoder().aniterm_read_exact(read_fd, ctypes.create_string_buffer(4), 4) == -1
+    assert ctypes.get_errno() == errno.EIO
+    os.close(read_fd)
+
+
+def test_worst_case_diff_fits_its_buffer_and_matches_python_at_three_digit_coordinates():
+    rows, top, left = 30, 969, 998
+    rng = np.random.default_rng(14)
+    octant = next(i for i, c in enumerate(CHARS) if ord(c) >= 0x1CD00)
+    cells = Cells(np.full((rows, 1), octant), rng.integers(0, 256, (rows, 1, 3), dtype=np.uint8),
+                  rng.integers(0, 256, (rows, 1, 3), dtype=np.uint8))
+    data = to_ansi_diff_bytes(cells, top=top, left=left)[0]
+    assert len(data) <= c_encoder().aniterm_ansi_diff_capacity(rows, 1)
+    assert data == to_ansi_diff(cells, top=top, left=left)[0].encode()

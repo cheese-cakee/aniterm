@@ -42,12 +42,20 @@ def c_encoder():
     return lib
 
 
-def c_arrays(cells):
-    """Contiguous int64 glyphs and uint8 colours, checked so the C side cannot index past its glyph table."""
+def c_arrays(cells, shape=None):
+    """Contiguous int64 glyphs and uint8 colours, checked so the C side cannot read or write past any array:
+    glyph indices inside the table, colours (rows, cols, 3), and the grid equal to shape when given."""
     glyph = np.ascontiguousarray(cells.glyph, dtype=np.int64)
+    fg = np.ascontiguousarray(cells.fg, dtype=np.uint8)
+    bg = np.ascontiguousarray(cells.bg, dtype=np.uint8)
+    if glyph.ndim != 2 or fg.shape != glyph.shape + (3,) or bg.shape != fg.shape:
+        raise ValueError(f"cells must be (rows, cols) glyphs with (rows, cols, 3) colours, got {glyph.shape}, "
+                         f"{fg.shape}, {bg.shape}")
+    if shape is not None and glyph.shape != tuple(shape):
+        raise ValueError(f"expected a {tuple(shape)} grid, got {glyph.shape}")
     if glyph.size and not 0 <= glyph.min() <= glyph.max() < len(CHARS):
         raise ValueError("glyph index out of range")
-    return glyph, np.ascontiguousarray(cells.fg, dtype=np.uint8), np.ascontiguousarray(cells.bg, dtype=np.uint8)
+    return glyph, fg, bg
 
 
 class DiffWriter:
@@ -57,12 +65,13 @@ class DiffWriter:
         if not (0 < rows and 0 < cols and 0 <= top and 0 <= left and top + rows < 1000 and left + cols < 1000):
             raise ValueError("picture must fit inside a 999x999-cell screen")
         self.fd, self.lib, self.prev = fd, c_encoder(), None
-        self.top, self.left, self.tolerance = top, left, tolerance
+        self.shape, self.top, self.left, self.tolerance = (rows, cols), top, left, tolerance
         self.buffer = ctypes.create_string_buffer(self.lib.aniterm_ansi_diff_capacity(rows, cols))
 
     def encode(self, cells):
         """Encode cells against what the screen shows into the buffer; returns the byte count."""
-        glyph, fg, bg = c_arrays(cells)
+        # The buffer was sized for this writer's grid, so any other shape would overflow it in C.
+        glyph, fg, bg = c_arrays(cells, self.shape)
         shown_fg, shown_bg = np.empty_like(fg), np.empty_like(bg)
         prev = self.prev or (None, None, None)
         size = self.lib.aniterm_ansi_diff(glyph.ctypes.data, fg.ctypes.data, bg.ctypes.data,
@@ -71,6 +80,10 @@ class DiffWriter:
                                           self.buffer, shown_fg.ctypes.data, shown_bg.ctypes.data)
         self.prev = (glyph.copy(), shown_fg, shown_bg)
         return size
+
+    def repaint(self):
+        """Forget what the screen shows, so the next frame is sent in full (after a resize or clear)."""
+        self.prev = None
 
     def write(self, cells):
         """Write the diff for cells to fd as one synchronized update; returns the byte count."""
@@ -84,7 +97,7 @@ def to_ansi_diff_bytes(cells, prev=None, top=0, left=0, tolerance=0):
     """The same as to_ansi_diff, with the text as UTF-8 bytes from the C encoder."""
     writer = DiffWriter(-1, *cells.glyph.shape, top, left, tolerance)
     if prev is not None:
-        writer.prev = c_arrays(prev)
+        writer.prev = c_arrays(prev, cells.glyph.shape)
     size = writer.encode(cells)
     return writer.buffer.raw[:size], Cells(*writer.prev)
 

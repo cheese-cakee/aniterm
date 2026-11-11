@@ -69,7 +69,9 @@ static int within(const uint8_t *a, const uint8_t *b, int tolerance) {
 /* Changed cells only, with cursor moves, for a picture whose top-left cell is at screen (top, left), zero-based.
  * prev_* is what the screen already shows (prev_glyph NULL: nothing yet). A colour within `tolerance` per channel
  * of what the screen or the terminal already holds is reused instead of sent; shown_fg and shown_bg receive the
- * colours actually displayed, the next frame's prev. Mirrors ansi.to_ansi_diff. */
+ * colours actually displayed, the next frame's prev. Mirrors ansi.to_ansi_diff.
+ * Precondition (checked by ansi.DiffWriter): top, left >= 0 and top + rows, left + cols < 1000, so each cursor move
+ * fits MAX_MOVE_BYTES; out must hold aniterm_ansi_diff_capacity(rows, cols) bytes. */
 size_t aniterm_ansi_diff(const int64_t *glyph, const uint8_t *fg, const uint8_t *bg, const int64_t *prev_glyph,
                          const uint8_t *prev_fg, const uint8_t *prev_bg, int rows, int cols, int top, int left,
                          int tolerance, const char *glyph_utf8, const uint8_t *glyph_len, char *out,
@@ -133,6 +135,10 @@ int aniterm_write_frame(int fd, const char *buf, size_t n) {
             if (errno == EINTR) continue;
             return -1;
         }
+        if (w == 0) { /* no progress and no error would loop forever */
+            errno = EIO;
+            return -1;
+        }
         while (count && (size_t)w >= iov->iov_len) {
             w -= (ssize_t)iov->iov_len;
             iov++;
@@ -152,6 +158,10 @@ int aniterm_write_all(int fd, const char *buf, size_t n) {
         ssize_t w = write(fd, buf, n);
         if (w < 0) {
             if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) { /* no progress and no error would loop forever */
+            errno = EIO;
             return -1;
         }
         buf += w;
