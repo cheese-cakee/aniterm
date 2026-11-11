@@ -15,6 +15,15 @@ COLOUR_RANGE = 32 / 255  # largest shift the net may apply to a least-squares co
 
 
 PRIOR_SCALE = 4.0  # initial logit gap per unit of relative error
+KEEP_INIT = -4.0  # keep-head bias: softplus(-4) is about 0.02, so training starts with almost no stickiness
+
+
+def with_keep(base, keep, prev_glyph):
+    """Policy logits: base logits plus each cell's keep bonus on the glyph it showed last frame."""
+    if prev_glyph is None:
+        return base
+    # Only the kept glyph's logit changes, as in the CUDA pick kernel; this also stays exact for a non-finite keep.
+    return base.scatter_add(-1, prev_glyph[..., None], keep[..., None])
 
 
 def relative_errors(errors):
@@ -41,7 +50,8 @@ class Residual(nn.Module):
 
 
 class GlyphNet(nn.Module):
-    """Logits = exact-solver prior + learned correction; colours = least-squares + bounded learned shift."""
+    """Logits = exact-solver prior + learned correction, plus a learned bonus for keeping last frame's glyph;
+    colours = least-squares + bounded learned shift."""
 
     def __init__(self, width=96, depth=6):
         super().__init__()
@@ -49,13 +59,16 @@ class GlyphNet(nn.Module):
         self.blocks = nn.Sequential(*[Residual(width) for _ in range(depth)])
         self.glyph_head = nn.Conv2d(width, N_GLYPHS, 1)
         self.colour_head = nn.Conv2d(width, 6, 1)
-        for head in (self.glyph_head, self.colour_head):
+        self.keep_head = nn.Conv2d(width, 1, 1)
+        for head in (self.glyph_head, self.colour_head, self.keep_head):
             nn.init.zeros_(head.weight)
             nn.init.zeros_(head.bias)
+        nn.init.constant_(self.keep_head.bias, KEEP_INIT)
         self.prior_scale = nn.Parameter(torch.tensor(PRIOR_SCALE))
 
     def forward(self, images, prev_images, prev_shown):
-        """(B, H, W, 3) images in [0, 1] -> glyph logits (B, rows, cols, G) and fg, bg (B, rows, cols, G, 3)."""
+        """(B, H, W, 3) images in [0, 1] -> base glyph logits (B, rows, cols, G), keep bonus (B, rows, cols),
+        and fg, bg (B, rows, cols, G, 3). with_keep combines the first two into the policy."""
         masks = glyph_masks(images.device)
         blocks = to_blocks(images)
         fg, bg = glyph_colours(blocks, masks)
@@ -67,9 +80,10 @@ class GlyphNet(nn.Module):
             relative.clamp(max=10) / 5,
         ], -1).permute(0, 3, 1, 2)
         hidden = self.blocks(self.stem(features))
-        logits = self.glyph_head(hidden).permute(0, 2, 3, 1) - self.prior_scale * relative
+        base = self.glyph_head(hidden).permute(0, 2, 3, 1) - self.prior_scale * relative
+        keep = nn.functional.softplus(self.keep_head(hidden))[:, 0]
         shift = (torch.tanh(self.colour_head(hidden)) * COLOUR_RANGE).permute(0, 2, 3, 1)[..., None, :]
-        return logits, (fg + shift[..., :3]).clamp(0, 1), (bg + shift[..., 3:]).clamp(0, 1)
+        return base, keep, (fg + shift[..., :3]).clamp(0, 1), (bg + shift[..., 3:]).clamp(0, 1)
 
 
 def load_net(path, device="cuda"):
@@ -88,18 +102,25 @@ class NetRenderer:
     def __init__(self, net):
         self.net = net
         self.prev = None
+        self.keep_sum, self.held, self.cells = 0.0, 0, 0
 
     @torch.no_grad()
     def __call__(self, image):
         images = to_tensor(image[None], next(self.net.parameters()).device)
-        # The first frame has no history, so it stands in as its own previous frame and output.
-        logits, fg, bg = self.net(images, *(self.prev or (images, images)))
-        glyph = logits.argmax(-1)
+        # The first frame has no history, so it stands in as its own previous frame and output, with no glyph.
+        prev_images, prev_shown, prev_glyph = self.prev or (images, images, None)
+        base, keep, fg, bg = self.net(images, prev_images, prev_shown)
+        glyph = with_keep(base, keep, prev_glyph).argmax(-1)
+        # How sticky the policy is: a freeze would show here first, as keep rising and most glyphs held.
+        if prev_glyph is not None:
+            self.keep_sum += keep.sum().item()
+            self.held += (glyph == prev_glyph).sum().item()
+            self.cells += glyph.numel()
         index = glyph[..., None, None].expand(*glyph.shape, 1, 3)
 
         def chosen(colours):
             return to_uint8((colours.gather(3, index)[0, :, :, 0] * 255).cpu().numpy())
 
         cells = Cells(glyph[0].cpu().numpy(), chosen(fg), chosen(bg))
-        self.prev = (images, to_tensor(render(cells)[None], images.device))
+        self.prev = (images, to_tensor(render(cells)[None], images.device), glyph)
         return cells

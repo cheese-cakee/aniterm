@@ -1,6 +1,10 @@
+from types import SimpleNamespace
+
 import torch
 
-from aniterm.train import cell_mean, discounted_returns, group_advantages, straight_through
+from aniterm.net import GlyphNet
+from aniterm.soft_render import glyph_masks
+from aniterm.train import cell_mean, discounted_returns, grpo_loss, group_advantages, straight_through
 
 
 def test_straight_through_without_noise_picks_the_argmax_and_passes_gradients():
@@ -32,3 +36,18 @@ def test_cell_mean_averages_each_12x6_cell():
     pixel_map = torch.zeros(1, 24, 12)
     pixel_map[0, :12, :6] = 4.0
     assert torch.equal(cell_mean(pixel_map), torch.tensor([[[4.0, 0.0], [0.0, 0.0]]]))
+
+
+def grpo_keep_grad(kl):
+    torch.manual_seed(0)
+    net = GlyphNet()
+    seq = torch.rand(1, 3, 24, 12, 3)
+    args = SimpleNamespace(group=2, unroll=3, pop_reward=0.3, pop_weight=1.0, gamma=0.5, kl=kl)
+    grpo_loss(net, seq, glyph_masks("cpu"), args).backward()
+    return net.keep_head.bias.grad.clone()
+
+
+def test_grpo_gives_the_keep_head_policy_gradient_that_the_kl_term_leaves_alone():
+    without_kl, with_kl = grpo_keep_grad(0.0), grpo_keep_grad(0.5)
+    assert without_kl.abs().sum() > 0
+    assert torch.allclose(without_kl, with_kl)

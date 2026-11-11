@@ -16,7 +16,7 @@ from aniterm.cells import render
 from aniterm.glyphs import CELL_H, CELL_W
 from aniterm.harness import HYSTERESIS_TOL
 from aniterm.metrics import VISIBLE_CHANGE, edge_counts, edge_f1, temporal_sums
-from aniterm.net import GlyphNet, NetRenderer, reference_logits, to_tensor
+from aniterm.net import GlyphNet, NetRenderer, reference_logits, to_tensor, with_keep
 from aniterm.soft_render import draw, glyph_masks, to_blocks
 
 FRAMES = Path("~/datasets/aniterm/frames/sol_levante_960x540.rgb").expanduser()
@@ -123,15 +123,16 @@ def straight_through(logits, tau, noise):
 
 def straight_through_loss(net, seq, masks, args, tau):
     """Sharpness and pop losses with glyphs trained through straight-through gradients."""
-    prev_shown, loss = seq[:, 0], 0.0
+    prev_shown, prev_glyph, loss = seq[:, 0], None, 0.0
     for t in range(args.unroll):
         prev_src = seq[:, max(t - 1, 0)]
-        logits, fg, bg = net(seq[:, t], prev_src, prev_shown)
-        shown = draw(straight_through(logits, tau, args.noise), fg, bg, masks)
+        base, keep, fg, bg = net(seq[:, t], prev_src, prev_shown)
+        weights = straight_through(with_keep(base, keep, prev_glyph), tau, args.noise)
+        shown = draw(weights, fg, bg, masks)
         loss = loss + sharpness_loss(shown, seq[:, t]) / args.unroll
         if t > 0:
             loss = loss + args.pop_weight * pop_penalty(prev_src, seq[:, t], prev_shown, shown) / (args.unroll - 1)
-        prev_shown = shown
+        prev_shown, prev_glyph = shown, weights.detach().argmax(-1)
     return loss
 
 
@@ -154,15 +155,18 @@ def group_advantages(returns, group):
 def grpo_loss(net, seq, masks, args):
     """Policy-gradient loss on sampled glyphs from per-cell rewards, plus ordinary losses for the colours."""
     seq = seq.repeat_interleave(args.group, 0)
-    prev_shown, colour_loss, kl, log_probs, rewards = seq[:, 0], 0.0, 0.0, [], []
+    prev_shown, prev_glyph, colour_loss, kl, log_probs, rewards = seq[:, 0], None, 0.0, 0.0, [], []
     for t in range(args.unroll):
         prev_src = seq[:, max(t - 1, 0)]
-        logits, fg, bg = net(seq[:, t], prev_src, prev_shown)
-        policy = torch.distributions.Categorical(logits=logits)
+        base, keep, fg, bg = net(seq[:, t], prev_src, prev_shown)
+        policy = torch.distributions.Categorical(logits=with_keep(base, keep, prev_glyph))
+        # The anchor holds only the base logits to the exact solver; the keep bonus is shaped by reward alone,
+        # since anchoring it too would penalise the very stickiness it exists to learn.
         reference = torch.distributions.Categorical(logits=reference_logits(seq[:, t]))
-        kl = kl + torch.distributions.kl_divergence(policy, reference).mean() / args.unroll
+        anchored = torch.distributions.Categorical(logits=base)
+        kl = kl + torch.distributions.kl_divergence(anchored, reference).mean() / args.unroll
         glyph = policy.sample()
-        shown = draw(F.one_hot(glyph, logits.shape[-1]).float(), fg, bg, masks)
+        shown = draw(F.one_hot(glyph, base.shape[-1]).float(), fg, bg, masks)
         sharpness = cell_mean(sharpness_map(shown, seq[:, t]))
         colour_loss = colour_loss + sharpness.mean() / args.unroll
         reward = -sharpness.detach()
@@ -173,7 +177,7 @@ def grpo_loss(net, seq, masks, args):
             colour_loss = colour_loss + args.pop_weight * pop_penalty(prev_src, seq[:, t], prev_shown, shown) / (args.unroll - 1)
         log_probs.append(policy.log_prob(glyph))
         rewards.append(reward)
-        prev_shown = shown
+        prev_shown, prev_glyph = shown, glyph
     advantages = group_advantages(discounted_returns(torch.stack(rewards), args.gamma), args.group)
     return -(advantages * torch.stack(log_probs)).mean() + args.kl * kl + colour_loss
 
@@ -203,6 +207,7 @@ def validate(net, clips, device):
     """Sharpness and pop rate of the net, run recurrently, and of the exact and hysteresis baselines."""
     net.eval()
     tallies = {"net": Tally(), "exact": Tally(), "hysteresis": Tally()}
+    keep_sum, held, cells = 0.0, 0, 0
     for clip in clips:
         renderers = {"net": NetRenderer(net), "exact": exact_cells, "hysteresis": HysteresisRenderer(HYSTERESIS_TOL)}
         prev = {name: None for name in renderers}
@@ -211,8 +216,12 @@ def validate(net, clips, device):
                 out = render(fn(frame))
                 tallies[name].add(frame, out, clip[i - 1] if i else None, prev[name], device)
                 prev[name] = out
+        keep_sum, held, cells = (keep_sum + renderers["net"].keep_sum, held + renderers["net"].held,
+                                 cells + renderers["net"].cells)
     net.train()
-    return {name: t.summary() for name, t in tallies.items()}
+    summary = {name: t.summary() for name, t in tallies.items()}
+    summary["net"].update(keep_mean=round(keep_sum / max(cells, 1), 4), held_pct=round(100 * held / max(cells, 1), 2))
+    return summary
 
 
 def main():
