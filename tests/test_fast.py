@@ -120,3 +120,15 @@ def test_pick_matches_with_keep_argmax_with_prior_relative_errors_and_previous_g
     base = head - 4.0 * relative
     expected = torch.where(prev >= 0, with_keep(base, keep, prev.clamp(min=0)).argmax(-1), base.argmax(-1))
     assert torch.equal(glyph, expected)
+
+
+@needs_cuda
+def test_half_precision_renderers_reproduce_images_drawn_from_glyphs_and_agree_with_each_other():
+    net = GlyphNet().cuda().eval()
+    torch.nn.init.normal_(net.glyph_head.weight, std=0.01)
+    eager, graph = FastRenderer(net, half=True), GraphRenderer(net, half=True)
+    for seed in (0, 1, 2):
+        image = render(random_cells(seed=seed))
+        a, b = eager(image), graph(image)
+        assert np.array_equal(render(a), image)
+        assert np.array_equal(a.glyph, b.glyph) and np.array_equal(a.fg, b.fg) and np.array_equal(a.bg, b.bg)

@@ -2,6 +2,7 @@
  * C-style CUDA behind a C ABI (extern "C"), loaded with ctypes. One block per terminal cell; images are
  * uint8 (N, H, W, 3), cells are 12x6 pixels. Callers validate shapes; these functions trust their pointers. */
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
 
@@ -127,7 +128,8 @@ static __device__ int beats(float value, int glyph, float best, int best_glyph) 
     return value > best || (value == best && glyph < best_glyph);
 }
 
-static __global__ void pick_kernel(const uint8_t *cur, const float *head, const float *colour_head, const float *relative,
+static __global__ void pick_kernel(const uint8_t *cur, const void *head, int head_half, const float *colour_head,
+                                   const float *relative,
                                    const float *keep, const int64_t *prev_glyph, const int *bits, int glyphs,
                                    float prior_scale, float colour_range, int64_t *glyph_out, uint8_t *fg_out,
                                    uint8_t *bg_out, uint8_t *shown, int H, int W) {
@@ -143,7 +145,10 @@ static __global__ void pick_kernel(const uint8_t *cur, const float *head, const 
     int top_glyph = MAX_GLYPHS;
     int64_t kept = prev_glyph[cell]; /* -1 on a sequence's first frame */
     for (int g = threadIdx.x; g < glyphs; g += THREADS) {
-        float logit = head[(size_t)cell * glyphs + g] - prior_scale * relative[(size_t)cell * glyphs + g];
+        size_t at = (size_t)cell * glyphs + g;
+        /* An fp16 head is read as is: converting all of it to fp32 first cost a full extra pass over memory. */
+        float h = head_half ? __half2float(((const __half *)head)[at]) : ((const float *)head)[at];
+        float logit = h - prior_scale * relative[at];
         if (g == kept) logit += keep[cell]; /* the keep bonus, added after the base logit as net.with_keep does */
         if (beats(logit, g, top, top_glyph)) top = logit, top_glyph = g;
     }
@@ -160,20 +165,24 @@ static __global__ void pick_kernel(const uint8_t *cur, const float *head, const 
     }
     int chosen = best_glyph[0];
 
+    /* One pixel per thread into integer sums: exact, and order-independent, so the result is deterministic. */
+    __shared__ int sums[2][3], inside_count;
+    if (threadIdx.x < 6) sums[threadIdx.x / 3][threadIdx.x % 3] = 0;
+    if (threadIdx.x == 0) inside_count = 0;
+    __syncthreads();
+    for (int p = threadIdx.x; p < PIXELS; p += THREADS) {
+        int at = pixel_offset(n, row, col, p, H, W), inside = in_mask(bits, chosen, p);
+        if (inside) atomicAdd(&inside_count, 1);
+        for (int k = 0; k < 3; k++) atomicAdd(&sums[inside ? 0 : 1][k], cur[at + k]);
+    }
+    __syncthreads();
+
     if (threadIdx.x == 0) {
         glyph_out[cell] = chosen;
-        float in[3] = {0, 0, 0}, out[3] = {0, 0, 0};
-        int n_in = 0;
-        for (int p = 0; p < PIXELS; p++) {
-            int at = pixel_offset(n, row, col, p, H, W);
-            int inside = in_mask(bits, chosen, p);
-            n_in += inside;
-            for (int k = 0; k < 3; k++) (inside ? in : out)[k] += (float)cur[at + k] / 255.0f;
-        }
-        int n_out = PIXELS - n_in;
+        int n_in = inside_count, n_out = PIXELS - n_in;
         for (int k = 0; k < 3; k++) {
-            float fg = n_in ? in[k] / n_in : out[k] / n_out;
-            float bg = n_out ? out[k] / n_out : fg;
+            float fg = n_in ? sums[0][k] / (255.0f * n_in) : sums[1][k] / (255.0f * n_out);
+            float bg = n_out ? sums[1][k] / (255.0f * n_out) : fg;
             float shift_fg = tanhf(colour_head[(size_t)cell * 6 + k]) * colour_range;
             float shift_bg = tanhf(colour_head[(size_t)cell * 6 + 3 + k]) * colour_range;
             // Round half to even, matching np.rint on the reference path.
@@ -206,13 +215,15 @@ extern "C" int aniterm_features(const uint8_t *cur, const uint8_t *prev, const u
 
 /* Writes the glyph (int64), fg and bg (uint8 x3) per cell and the drawn frame; prev_glyph is last frame's glyph
  * per cell (-1 for none), whose logit gets that cell's keep bonus. Returns a cudaError_t. */
-extern "C" int aniterm_pick(const uint8_t *cur, const float *head, const float *colour_head, const float *relative,
+extern "C" int aniterm_pick(const uint8_t *cur, const void *head, int head_half, const float *colour_head,
+                            const float *relative,
                             const float *keep, const int64_t *prev_glyph, const int *bits, int glyphs,
                             float prior_scale, float colour_range, int64_t *glyph, uint8_t *fg, uint8_t *bg,
                             uint8_t *shown, int N, int H, int W, cudaStream_t stream) {
     if (glyphs < 1 || glyphs > MAX_GLYPHS) return (int)cudaErrorInvalidValue;
     int cells = N * (H / CELL_H) * (W / CELL_W);
-    pick_kernel<<<cells, THREADS, 0, stream>>>(cur, head, colour_head, relative, keep, prev_glyph, bits, glyphs,
+    pick_kernel<<<cells, THREADS, 0, stream>>>(cur, head, head_half, colour_head, relative, keep, prev_glyph, bits,
+                                               glyphs,
                                                prior_scale, colour_range, glyph, fg, bg, shown, H, W);
     return (int)cudaGetLastError();
 }

@@ -1,5 +1,6 @@
 """Playback on fused CUDA kernels (csrc/glyph_kernels.cu): NetRenderer's output within float tolerance, faster."""
 
+import copy
 import ctypes
 import functools
 from pathlib import Path
@@ -21,7 +22,8 @@ def library():
     lib = ctypes.CDLL(str(KERNEL_LIBRARY))
     pointer, integer, real = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
     lib.aniterm_features.argtypes = [pointer] * 4 + [integer] + [pointer] * 2 + [integer] * 3 + [pointer]
-    lib.aniterm_pick.argtypes = [pointer] * 7 + [integer, real, real] + [pointer] * 4 + [integer] * 3 + [pointer]
+    lib.aniterm_pick.argtypes = ([pointer, pointer, integer] + [pointer] * 5 + [integer, real, real] + [pointer] * 4
+                                 + [integer] * 3 + [pointer])
     if N_GLYPHS > lib.aniterm_max_glyphs():
         raise ValueError(f"{N_GLYPHS} glyphs exceed the kernels' limit of {lib.aniterm_max_glyphs()}")
     return lib
@@ -63,7 +65,9 @@ def pick(cur, head, colour_head, relative, keep, prev_glyph, bits, prior_scale, 
     check_image(cur)
     n, h, w, _ = cur.shape
     cells = (n, h // CELL_H, w // CELL_W)
-    for t, channels in ((head, N_GLYPHS), (colour_head, 6), (relative, N_GLYPHS), (keep[..., None], 1)):
+    if not (head.is_contiguous() and head.dtype in (torch.float16, torch.float32) and head.shape == (*cells, N_GLYPHS)):
+        raise ValueError(f"expected a contiguous float16 or float32 glyph head {(*cells, N_GLYPHS)}")
+    for t, channels in ((colour_head, 6), (relative, N_GLYPHS), (keep[..., None], 1)):
         if not (t.is_contiguous() and t.dtype == torch.float32 and t.shape == (*cells, channels)):
             raise ValueError(f"expected contiguous float32 {(*cells, channels)}, got {tuple(t.shape)}")
     if not (prev_glyph.is_contiguous() and prev_glyph.dtype == torch.int64 and prev_glyph.shape == cells):
@@ -72,7 +76,8 @@ def pick(cur, head, colour_head, relative, keep, prev_glyph, bits, prior_scale, 
     fg = torch.empty(*cells, 3, dtype=torch.uint8, device=cur.device)
     bg = torch.empty_like(fg)
     shown = torch.empty_like(cur)
-    check(library().aniterm_pick(cur.data_ptr(), head.data_ptr(), colour_head.data_ptr(), relative.data_ptr(),
+    check(library().aniterm_pick(cur.data_ptr(), head.data_ptr(), int(head.dtype == torch.float16),
+                                 colour_head.data_ptr(), relative.data_ptr(),
                                  keep.data_ptr(), prev_glyph.data_ptr(), bits.data_ptr(), N_GLYPHS, prior_scale, colour_range, glyph.data_ptr(), fg.data_ptr(),
                                  bg.data_ptr(), shown.data_ptr(), n, h, w, stream()))
     return glyph, fg, bg, shown
@@ -88,21 +93,33 @@ def glyph_bits(device):
 
 
 class FastRenderer:
-    """NetRenderer on fused kernels: uint8 frames in, cells out, history kept on the GPU."""
+    """NetRenderer on fused kernels: uint8 frames in, cells out, history kept on the GPU. half runs the network's
+    convolutions in fp16 (on a copy, so the caller's net is untouched); the kernels stay fp32."""
 
-    def __init__(self, net):
-        self.net = net.to(memory_format=torch.channels_last)
+    def __init__(self, net, half=False):
+        self.net = copy.deepcopy(net).half() if half else net
+        self.net = self.net.to(memory_format=torch.channels_last)
+        self.dtype = torch.float16 if half else torch.float32
         self.device = next(net.parameters()).device
         self.bits = glyph_bits(self.device)
+        self.tc_masks = None  # built on first use: the tensor-core kernel's module imports this one
         self.prior_scale = net.prior_scale.item()
         self.staging, self.prev = None, None
 
+    def features(self, cur, prev_src, prev_shown):
+        """Net input (fp16 when the net runs in fp16) and relative errors, from the tensor-core kernel."""
+        from aniterm.features_tc import features_tc, tc_masks
+
+        if self.tc_masks is None:
+            self.tc_masks = tc_masks(self.device)
+        return features_tc(cur, prev_src, prev_shown, *self.tc_masks, half_features=self.dtype == torch.float16)
+
     def heads(self, feats):
         """The net's glyph, colour and keep heads, laid out per cell as the pick kernel reads them."""
-        hidden = self.net.blocks(self.net.stem(feats))
+        hidden = self.net.blocks(self.net.stem(feats.to(self.dtype)))
         head = self.net.glyph_head(hidden).permute(0, 2, 3, 1).contiguous()
-        colour = self.net.colour_head(hidden).permute(0, 2, 3, 1).contiguous()
-        keep = torch.nn.functional.softplus(self.net.keep_head(hidden))[:, 0].contiguous()
+        colour = self.net.colour_head(hidden).permute(0, 2, 3, 1).float().contiguous()
+        keep = torch.nn.functional.softplus(self.net.keep_head(hidden).float())[:, 0].contiguous()
         return head, colour, keep
 
     def staging_buffer(self, shape):
@@ -128,7 +145,7 @@ class FastRenderer:
             no_glyph = torch.full((1, cur.shape[1] // CELL_H, cur.shape[2] // CELL_W), -1, device=self.device)
             self.prev = (cur, cur, no_glyph)
         prev_src, prev_shown, prev_glyph = self.prev
-        feats, relative = features(cur, prev_src, prev_shown, self.bits)
+        feats, relative = self.features(cur, prev_src, prev_shown)
         head, colour, keep = self.heads(feats)
         glyph, fg, bg, shown = pick(cur, head, colour, relative, keep, prev_glyph, self.bits, self.prior_scale,
                                     COLOUR_RANGE)
@@ -139,8 +156,8 @@ class FastRenderer:
 class GraphRenderer(FastRenderer):
     """FastRenderer recorded once as a CUDA graph and replayed per frame: one launch instead of dozens."""
 
-    def __init__(self, net):
-        super().__init__(net)
+    def __init__(self, net, half=False):
+        super().__init__(net, half)
         self.graph, self.graph_shape, self.fresh = None, None, True
 
     def reset(self):
@@ -171,7 +188,7 @@ class GraphRenderer(FastRenderer):
     def step(self):
         """Upload, render and download one frame using only the fixed buffers."""
         self.cur.copy_(self.staging[None], non_blocking=True)
-        feats, relative = features(self.cur, self.prev_src, self.prev_shown, self.bits)
+        feats, relative = self.features(self.cur, self.prev_src, self.prev_shown)
         head, colour, keep = self.heads(feats)
         glyph, fg, bg, shown = pick(self.cur, head, colour, relative, keep, self.prev_glyph, self.bits,
                                     self.prior_scale, COLOUR_RANGE)
