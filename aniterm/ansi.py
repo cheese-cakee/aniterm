@@ -34,7 +34,7 @@ def c_encoder():
     lib.aniterm_ansi_diff_capacity.argtypes = [ctypes.c_int, ctypes.c_int]
     lib.aniterm_ansi_diff_capacity.restype = ctypes.c_size_t
     lib.aniterm_ansi_diff.argtypes = ([ctypes.c_void_p] * 6 + [ctypes.c_int] * 5 + [ctypes.c_char_p] * 2
-                                     + [ctypes.c_void_p] * 3)
+                                     + [ctypes.c_void_p] * 4)
     lib.aniterm_ansi_diff.restype = ctypes.c_size_t
     lib.aniterm_write_all.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
     lib.aniterm_read_exact.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
@@ -68,16 +68,21 @@ class DiffWriter:
         self.shape, self.top, self.left, self.tolerance = (rows, cols), top, left, tolerance
         self.buffer = ctypes.create_string_buffer(self.lib.aniterm_ansi_diff_capacity(rows, cols))
 
-    def encode(self, cells):
-        """Encode cells against what the screen shows into the buffer; returns the byte count."""
+    def encode(self, cells, cell_bytes=None):
+        """Encode cells against what the screen shows into the buffer; returns the byte count. cell_bytes, an
+        int32 array of the grid's shape, receives each cell's share of it."""
         # The buffer was sized for this writer's grid, so any other shape would overflow it in C.
         glyph, fg, bg = c_arrays(cells, self.shape)
+        if cell_bytes is not None and (cell_bytes.dtype != np.int32 or cell_bytes.shape != self.shape
+                                       or not cell_bytes.flags.c_contiguous):
+            raise ValueError(f"cell_bytes must be a contiguous int32 array of shape {self.shape}")
         shown_fg, shown_bg = np.empty_like(fg), np.empty_like(bg)
         prev = self.prev or (None, None, None)
         size = self.lib.aniterm_ansi_diff(glyph.ctypes.data, fg.ctypes.data, bg.ctypes.data,
                                           *(None if a is None else a.ctypes.data for a in prev),
                                           *glyph.shape, self.top, self.left, self.tolerance, GLYPH_UTF8, GLYPH_LEN,
-                                          self.buffer, shown_fg.ctypes.data, shown_bg.ctypes.data)
+                                          self.buffer, shown_fg.ctypes.data, shown_bg.ctypes.data,
+                                          None if cell_bytes is None else cell_bytes.ctypes.data)
         self.prev = (glyph.copy(), shown_fg, shown_bg)
         return size
 

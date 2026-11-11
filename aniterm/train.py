@@ -11,9 +11,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from aniterm.ansi import GLYPH_LEN, to_ansi_diff_bytes
+from aniterm.ansi import DiffWriter, c_arrays, to_ansi_diff_bytes
 from aniterm.baselines import HysteresisRenderer, exact_cells
-from aniterm.cells import render
+from aniterm.cells import Cells, render
 from aniterm.glyphs import CELL_H, CELL_W
 from aniterm.harness import HYSTERESIS_TOL
 from aniterm.metrics import VISIBLE_CHANGE, edge_counts, edge_f1, temporal_sums
@@ -117,51 +117,24 @@ def chosen_levels(glyph, fg, bg):
     return tuple((c.detach().gather(3, index)[..., 0, :] * 255).round().clamp(0, 255) for c in (fg, bg))
 
 
-def digit_count(levels):
-    """Decimal digits of each integer-valued entry below 1000."""
-    return 1 + (levels >= 10).float() + (levels >= 100).float()
+def encoded_cell_bytes(glyph, fg, bg, prev_glyph, prev_fg, prev_bg, tolerance=RATE_TOLERANCE):
+    """Bytes per cell (B, rows, cols) that the C diff encoder sends to turn screens showing prev_* into glyph, fg,
+    bg (0-255 levels), and the fg and bg each screen then shows (within tolerance of the targets)."""
+    counts, shown_fg, shown_bg = [], [], []
+    for g, f, b, pg, pf, pb in zip(*(t.cpu().numpy() for t in (glyph, fg, bg, prev_glyph, prev_fg, prev_bg))):
+        # The real encoder, not a model of it: its colour snapping along gradients is what a GPU estimate missed.
+        writer = DiffWriter(-1, *g.shape, tolerance=tolerance)
+        writer.prev = c_arrays(Cells(pg, pf.astype(np.uint8), pb.astype(np.uint8)), g.shape)
+        cell_bytes = np.zeros(g.shape, np.int32)
+        writer.encode(Cells(g, f.astype(np.uint8), b.astype(np.uint8)), cell_bytes)
+        counts.append(cell_bytes)
+        shown_fg.append(writer.prev[1])
+        shown_bg.append(writer.prev[2])
 
+    def to_device(arrays):
+        return torch.from_numpy(np.stack(arrays)).to(glyph.device, torch.float32)
 
-def terminal_colours(sent, fg, bg):
-    """The fg and bg the terminal holds as each cell (B, rows, cols) is reached: those of the last earlier sent cell
-    in raster order, and a mask of the cells that have one."""
-    order = torch.arange(sent[0].numel(), device=sent.device).expand(len(sent), -1)
-    last = torch.where(sent.flatten(1), order, -1).cummax(1).values
-    before = torch.cat([torch.full_like(last[:, :1], -1), last[:, :-1]], 1)
-    index = before.clamp(min=0)[..., None].expand(-1, -1, 3)
-
-    def at_index(colours):
-        return colours.flatten(1, 2).gather(1, index).view_as(colours)
-
-    return at_index(fg), at_index(bg), (before >= 0).view_as(sent)
-
-
-def cell_bytes(glyph, fg, bg, prev_glyph, prev_fg, prev_bg, tolerance=RATE_TOLERANCE):
-    """Estimated bytes per cell (B, rows, cols) that ansi.to_ansi_diff sends to turn the screen prev_* into
-    glyph, fg, bg (0-255 levels), and which cells it sends.
-
-    Exact except for snapping: the encoder sends a colour within tolerance of the terminal's as the terminal's,
-    so its current colour can drift from the last sent cell's own colour, which this compares against.
-    """
-    def differs(a, b):
-        return ((a - b).abs() > tolerance).any(-1)
-
-    sent = (glyph != prev_glyph) | differs(fg, prev_fg) | differs(bg, prev_bg)
-    current_fg, current_bg, has_current = terminal_colours(sent, fg, bg)
-    fg_sent = differs(fg, current_fg) | ~has_current
-    bg_sent = differs(bg, current_bg) | ~has_current
-    fg_digits, bg_digits = digit_count(fg).sum(-1) + 2, digit_count(bg).sum(-1) + 2
-    colour = torch.where(fg_sent & bg_sent, 14 + fg_digits + bg_digits,
-                         torch.where(fg_sent, 8 + fg_digits, torch.where(bg_sent, 8 + bg_digits, 0.0)))
-    rows, cols = glyph.shape[1:]
-    row = torch.arange(1, rows + 1, device=glyph.device)[:, None]
-    col = torch.arange(1, cols + 1, device=glyph.device)
-    # The cursor stays put only after the cell to the left was sent; a row's last cell leaves it pending-wrap.
-    moved = torch.ones_like(sent)
-    moved[:, :, 1:] = ~sent[:, :, :-1]
-    move = moved * (4 + digit_count(row) + digit_count(col))
-    glyph_bytes = torch.tensor(list(GLYPH_LEN), device=glyph.device, dtype=torch.float32)[glyph]
-    return sent * (move + colour + glyph_bytes), sent
+    return to_device(counts), to_device(shown_fg), to_device(shown_bg)
 
 
 def tau_at(step, steps):
@@ -235,9 +208,9 @@ def grpo_loss(net, seq, masks, args):
             levels = chosen_levels(glyph, fg, bg)
             # Like pops, bytes are charged from the second frame: streaming cost is the diff against what is shown.
             if t > 0:
-                sent_bytes, sent = cell_bytes(glyph, *levels, prev_glyph, *prev_levels)
+                # What stays on screen, not what was sampled, is the next frame's starting point.
+                sent_bytes, *levels = encoded_cell_bytes(glyph, *levels, prev_glyph, *prev_levels)
                 reward = reward - args.rate_reward * sent_bytes / FULL_COLOUR_CODE_BYTES
-                levels = tuple(torch.where(sent[..., None], new, old) for new, old in zip(levels, prev_levels))
             prev_levels = levels
         log_probs.append(policy.log_prob(glyph))
         rewards.append(reward)

@@ -69,13 +69,14 @@ static int within(const uint8_t *a, const uint8_t *b, int tolerance) {
 /* Changed cells only, with cursor moves, for a picture whose top-left cell is at screen (top, left), zero-based.
  * prev_* is what the screen already shows (prev_glyph NULL: nothing yet). A colour within `tolerance` per channel
  * of what the screen or the terminal already holds is reused instead of sent; shown_fg and shown_bg receive the
- * colours actually displayed, the next frame's prev. Mirrors ansi.to_ansi_diff.
+ * colours actually displayed, the next frame's prev. cell_bytes, if not NULL, receives each cell's share of the
+ * output (0 for unsent cells), summing to the return value. Mirrors ansi.to_ansi_diff.
  * Precondition (checked by ansi.DiffWriter): top, left >= 0 and top + rows, left + cols < 1000, so each cursor move
  * fits MAX_MOVE_BYTES; out must hold aniterm_ansi_diff_capacity(rows, cols) bytes. */
 size_t aniterm_ansi_diff(const int64_t *glyph, const uint8_t *fg, const uint8_t *bg, const int64_t *prev_glyph,
                          const uint8_t *prev_fg, const uint8_t *prev_bg, int rows, int cols, int top, int left,
                          int tolerance, const char *glyph_utf8, const uint8_t *glyph_len, char *out,
-                         uint8_t *shown_fg, uint8_t *shown_bg) {
+                         uint8_t *shown_fg, uint8_t *shown_bg, int32_t *cell_bytes) {
     char *p = out;
     long cursor = -1;          /* cell index the terminal cursor is on, or -1 if unknown */
     const uint8_t *current = NULL, *current_bg = NULL; /* colours the terminal holds, NULL until set */
@@ -87,8 +88,10 @@ size_t aniterm_ansi_diff(const int64_t *glyph, const uint8_t *fg, const uint8_t 
                 within(b, prev_bg + 3 * i, tolerance)) {
                 memcpy(shown_fg + 3 * i, prev_fg + 3 * i, 3);
                 memcpy(shown_bg + 3 * i, prev_bg + 3 * i, 3);
+                if (cell_bytes) cell_bytes[i] = 0;
                 continue;
             }
+            char *cell_start = p;
             if (current && within(f, current, tolerance)) f = current;
             if (current && within(b, current_bg, tolerance)) b = current_bg;
             memcpy(shown_fg + 3 * i, f, 3);
@@ -117,6 +120,7 @@ size_t aniterm_ansi_diff(const int64_t *glyph, const uint8_t *fg, const uint8_t 
             p += glyph_len[glyph[i]];
             /* Writing the last column leaves the cursor in pending-wrap state, so the next cell always moves. */
             cursor = c + 1 < cols ? (long)i + 1 : -1;
+            if (cell_bytes) cell_bytes[i] = (int32_t)(p - cell_start);
         }
     }
     return (size_t)(p - out);

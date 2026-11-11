@@ -9,8 +9,8 @@ from aniterm.cells import Cells
 from aniterm.glyphs import CHARS, HALF_BLOCK, SPACE
 from aniterm.net import GlyphNet
 from aniterm.soft_render import glyph_masks
-from aniterm.train import (RATE_TOLERANCE, cell_bytes, cell_mean, discounted_returns, grpo_loss, group_advantages,
-                           straight_through)
+from aniterm.train import (RATE_TOLERANCE, cell_mean, discounted_returns, encoded_cell_bytes, grpo_loss,
+                           group_advantages, straight_through)
 
 
 def test_straight_through_without_noise_picks_the_argmax_and_passes_gradients():
@@ -48,9 +48,10 @@ def as_tensors(cells):
     return tuple(torch.from_numpy(a)[None] for a in (cells.glyph, cells.fg.astype(np.float32), cells.bg.astype(np.float32)))
 
 
-def estimated_and_real_bytes(cells, prev, tolerance=RATE_TOLERANCE):
-    estimate = cell_bytes(*as_tensors(cells), *as_tensors(prev), tolerance=tolerance)[0].sum().item()
-    return estimate, len(to_ansi_diff_bytes(cells, prev, tolerance=tolerance)[0])
+def training_and_player_bytes(cells, prev, tolerance=RATE_TOLERANCE):
+    counts, shown_fg, shown_bg = encoded_cell_bytes(*as_tensors(cells), *as_tensors(prev), tolerance=tolerance)
+    data, shown = to_ansi_diff_bytes(cells, prev, tolerance=tolerance)
+    return counts[0], (shown_fg[0], shown_bg[0]), data, shown
 
 
 def random_cells(rng, shape=(45, 160)):
@@ -68,34 +69,28 @@ def smooth_cells(shift):
     return Cells(glyph, np.rint(fg).astype(np.uint8), np.rint(bg).astype(np.uint8))
 
 
-def test_cell_bytes_is_exact_when_every_cell_is_sent_and_no_colour_is_snapped():
-    rng = np.random.default_rng(0)
-    cells = random_cells(rng)
-    prev = Cells((cells.glyph + 1) % len(CHARS), cells.fg, cells.bg)
-    estimate, real = estimated_and_real_bytes(cells, prev, tolerance=0)
-    assert estimate == real
+@pytest.mark.parametrize("shift", [0.3, 1.0])
+def test_training_bytes_are_exactly_the_players_on_smooth_gradients_where_colours_snap(shift):
+    counts, (shown_fg, shown_bg), data, shown = training_and_player_bytes(smooth_cells(shift), smooth_cells(0.0))
+    assert counts.sum().item() == len(data)
+    assert np.array_equal(shown_fg.numpy(), shown.fg) and np.array_equal(shown_bg.numpy(), shown.bg)
 
 
-def test_cell_bytes_matches_the_encoder_on_a_random_partial_diff():
+def test_training_bytes_are_exactly_the_players_on_a_random_partial_diff():
     rng = np.random.default_rng(1)
     prev, new = random_cells(rng), random_cells(rng)
     changed = rng.random(prev.glyph.shape) < 0.3
     cells = Cells(np.where(changed, new.glyph, prev.glyph), np.where(changed[..., None], new.fg, prev.fg),
                   np.where(changed[..., None], new.bg, prev.bg))
-    estimate, real = estimated_and_real_bytes(cells, prev)
-    # Random colours almost never fall within tolerance of the terminal's, so no colour is snapped.
-    assert estimate == pytest.approx(real, rel=0.01)
+    counts, _, data, _ = training_and_player_bytes(cells, prev)
+    assert counts.sum().item() == len(data)
+    assert (counts[~torch.from_numpy(changed)] == 0).all()
 
 
-def test_cell_bytes_stays_close_to_the_encoder_on_smooth_frames():
-    estimate, real = estimated_and_real_bytes(smooth_cells(0.3), smooth_cells(0.0))
-    # A gradient near the tolerance per cell is where snapping misleads the estimate most: 8% here, 1% on real frames.
-    assert estimate == pytest.approx(real, rel=0.1)
-
-
-def test_cell_bytes_is_zero_for_an_unchanged_frame():
+def test_an_unchanged_frame_costs_no_bytes():
     cells = smooth_cells(0.0)
-    assert estimated_and_real_bytes(cells, cells) == (0.0, 0)
+    counts, _, data, _ = training_and_player_bytes(cells, cells)
+    assert counts.sum().item() == 0 and data == b""
 
 
 def grpo_args(kl=0.1, rate_reward=0.0):
