@@ -5,6 +5,7 @@ Usage: python -m aniterm.train --out runs/NAME [--steps N] [--pop-weight L]
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -183,9 +184,11 @@ def group_advantages(returns, group):
 
 
 def grpo_loss(net, seq, masks, args):
-    """Policy-gradient loss on sampled glyphs from per-cell rewards, plus ordinary losses for the colours."""
+    """Policy-gradient loss on sampled glyphs from per-cell rewards, plus ordinary losses for the colours; also the
+    mean bytes per cell the rollouts sent (0 without a rate reward)."""
     seq = seq.repeat_interleave(args.group, 0)
     prev_shown, prev_glyph, colour_loss, kl, log_probs, rewards = seq[:, 0], None, 0.0, 0.0, [], []
+    byte_total = 0.0
     for t in range(args.unroll):
         prev_src = seq[:, max(t - 1, 0)]
         base, keep, hold, fg, bg = net(seq[:, t], prev_src, prev_shown)
@@ -226,12 +229,19 @@ def grpo_loss(net, seq, masks, args):
                 # What stays on screen (possibly a complement glyph), not what was sampled, is the next start.
                 sent_bytes, *screen_now = encoded_cell_bytes(*screen_now, *screen)
                 reward = reward - args.rate_reward * sent_bytes / FULL_COLOUR_CODE_BYTES
+                byte_total += sent_bytes.float().mean().item() / (args.unroll - 1)
             screen = screen_now
         log_probs.append(log_prob)
         rewards.append(reward)
         prev_shown, prev_glyph = shown, glyph
     advantages = group_advantages(discounted_returns(torch.stack(rewards), args.gamma), args.group)
-    return -(advantages * torch.stack(log_probs)).mean() + args.kl * kl + colour_loss
+    return -(advantages * torch.stack(log_probs)).mean() + args.kl * kl + colour_loss, byte_total
+
+
+def dual_step(rate, sent, budget, step_size):
+    """Lagrange multiplier update for a byte budget: the rate grows while rollouts send more than the budget and
+    shrinks while they send less. Multiplicative, so it moves across orders of magnitude at the same pace."""
+    return rate * math.exp(step_size * max(-1.0, min(1.0, (sent - budget) / budget)))
 
 
 class Tally:
@@ -301,6 +311,11 @@ def main():
     parser.add_argument("--kl", type=float, default=0.0, help="GRPO penalty on KL from the exact-solver policy")
     parser.add_argument("--init", type=Path, help="start from this checkpoint instead of the exact-solver prior")
     parser.add_argument("--hold", action="store_true", help="GRPO also learns a per-cell hold (skip) action")
+    parser.add_argument("--byte-budget", type=float,
+                        help="target bytes per cell; --rate-reward is then only the start of a dual-ascent rate")
+    parser.add_argument("--dual-step", type=float, default=0.01, help="largest log-change of the rate per step")
+    parser.add_argument("--hold-bias", type=float,
+                        help="start the hold head at this bias (logit) after loading, so training explores holding")
     args = parser.parse_args()
 
     device = "cuda"
@@ -312,15 +327,19 @@ def main():
     net = GlyphNet().to(device)
     if args.init:
         load_into(net, args.init, device)
+    if args.hold_bias is not None:
+        torch.nn.init.constant_(net.hold_head.bias, args.hold_bias)
     masks = glyph_masks(device)
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, args.steps)
     args.out.mkdir(parents=True, exist_ok=True)
     log = []
+    train_bytes = None
 
     for step in range(args.steps + 1):
         if step % 1000 == 0 or step == args.steps:
-            entry = {"step": step, **validate(net, val_clips, device)}
+            entry = {"step": step, "rate_reward": args.rate_reward, "train_bytes_per_cell": train_bytes,
+                     **validate(net, val_clips, device)}
             log.append(entry)
             print(json.dumps(entry), flush=True)
             torch.save(net.state_dict(), args.out / f"net_{step}.pt")
@@ -329,7 +348,9 @@ def main():
         # Rendered as at playback: the first frame is its own history, then each output feeds the next frame.
         seq = to_tensor(random_sequences(train_segments, args.batch, args.unroll, rng), device)
         if args.group:
-            loss = grpo_loss(net, seq, masks, args)
+            loss, train_bytes = grpo_loss(net, seq, masks, args)
+            if args.byte_budget:
+                args.rate_reward = dual_step(args.rate_reward, train_bytes, args.byte_budget, args.dual_step)
         else:
             loss = straight_through_loss(net, seq, masks, args, tau_at(step, args.steps))
         opt.zero_grad()

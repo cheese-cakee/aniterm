@@ -9,7 +9,7 @@ from aniterm.cells import Cells
 from aniterm.glyphs import CHARS, HALF_BLOCK, SPACE
 from aniterm.net import GlyphNet
 from aniterm.soft_render import glyph_masks
-from aniterm.train import (RATE_TOLERANCE, cell_mean, discounted_returns, encoded_cell_bytes, grpo_loss,
+from aniterm.train import (RATE_TOLERANCE, cell_mean, discounted_returns, dual_step, encoded_cell_bytes, grpo_loss,
                            group_advantages, straight_through)
 
 
@@ -104,7 +104,7 @@ def grpo_args(kl=0.1, rate_reward=0.0, hold=False):
 def seeded_grpo_loss(args):
     torch.manual_seed(0)
     net = GlyphNet()
-    return net, grpo_loss(net, torch.rand(1, 3, 24, 12, 3), glyph_masks("cpu"), args)
+    return net, grpo_loss(net, torch.rand(1, 3, 24, 12, 3), glyph_masks("cpu"), args)[0]
 
 
 def test_grpo_loss_without_a_rate_reward_is_what_it_was_before_the_rate_term():
@@ -134,3 +134,14 @@ def test_grpo_with_hold_gives_the_hold_head_policy_gradient():
     loss.backward()
     assert net.hold_head.bias.grad.abs().sum() > 0
 
+
+def test_the_dual_rate_rises_over_budget_falls_under_and_holds_on_it():
+    assert dual_step(0.1, 20.0, 10.0, 0.01) > 0.1 > dual_step(0.1, 5.0, 10.0, 0.01)
+    assert dual_step(0.1, 10.0, 10.0, 0.01) == 0.1
+
+
+def test_grpo_reports_the_bytes_its_rollouts_sent():
+    torch.manual_seed(0)
+    net = GlyphNet()
+    _, sent = grpo_loss(net, torch.rand(1, 3, 24, 12, 3), glyph_masks("cpu"), grpo_args(rate_reward=1.0))
+    assert sent > 0
