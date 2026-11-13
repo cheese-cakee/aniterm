@@ -45,12 +45,15 @@ def test_cell_mean_averages_each_12x6_cell():
 
 
 def as_tensors(cells):
-    return tuple(torch.from_numpy(a)[None] for a in (cells.glyph, cells.fg.astype(np.float32), cells.bg.astype(np.float32)))
+    arrays = (cells.glyph, cells.fg.astype(np.float32), cells.bg.astype(np.float32))
+    return tuple(torch.from_numpy(a)[None] for a in arrays)
 
 
 def training_and_player_bytes(cells, prev, tolerance=RATE_TOLERANCE):
-    counts, shown_fg, shown_bg = encoded_cell_bytes(*as_tensors(cells), *as_tensors(prev), tolerance=tolerance)
+    counts, shown_glyph, shown_fg, shown_bg = encoded_cell_bytes(*as_tensors(cells), *as_tensors(prev),
+                                                                  tolerance=tolerance)
     data, shown = to_ansi_diff_bytes(cells, prev, tolerance=tolerance)
+    assert np.array_equal(shown_glyph[0].numpy(), shown.glyph)
     return counts[0], (shown_fg[0], shown_bg[0]), data, shown
 
 

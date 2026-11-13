@@ -119,8 +119,8 @@ def chosen_levels(glyph, fg, bg):
 
 def encoded_cell_bytes(glyph, fg, bg, prev_glyph, prev_fg, prev_bg, tolerance=RATE_TOLERANCE):
     """Bytes per cell (B, rows, cols) that the C diff encoder sends to turn screens showing prev_* into glyph, fg,
-    bg (0-255 levels), and the fg and bg each screen then shows (within tolerance of the targets)."""
-    counts, shown_fg, shown_bg = [], [], []
+    bg (0-255 levels), and the glyph, fg and bg each screen then shows (it may hold a complement glyph)."""
+    counts, shown_glyph, shown_fg, shown_bg = [], [], [], []
     for g, f, b, pg, pf, pb in zip(*(t.cpu().numpy() for t in (glyph, fg, bg, prev_glyph, prev_fg, prev_bg))):
         # The real encoder, not a model of it: its colour snapping along gradients is what a GPU estimate missed.
         writer = DiffWriter(-1, *g.shape, tolerance=tolerance)
@@ -128,13 +128,14 @@ def encoded_cell_bytes(glyph, fg, bg, prev_glyph, prev_fg, prev_bg, tolerance=RA
         cell_bytes = np.zeros(g.shape, np.int32)
         writer.encode(Cells(g, f.astype(np.uint8), b.astype(np.uint8)), cell_bytes)
         counts.append(cell_bytes)
+        shown_glyph.append(writer.prev[0])
         shown_fg.append(writer.prev[1])
         shown_bg.append(writer.prev[2])
 
-    def to_device(arrays):
-        return torch.from_numpy(np.stack(arrays)).to(glyph.device, torch.float32)
+    def to_device(arrays, dtype=torch.float32):
+        return torch.from_numpy(np.stack(arrays)).to(glyph.device, dtype)
 
-    return to_device(counts), to_device(shown_fg), to_device(shown_bg)
+    return to_device(counts), to_device(shown_glyph, torch.int64), to_device(shown_fg), to_device(shown_bg)
 
 
 def tau_at(step, steps):
@@ -205,13 +206,13 @@ def grpo_loss(net, seq, masks, args):
             reward = reward - args.pop_reward * popped.float()
             colour_loss = colour_loss + args.pop_weight * pop_penalty(prev_src, seq[:, t], prev_shown, shown) / (args.unroll - 1)
         if args.rate_reward:
-            levels = chosen_levels(glyph, fg, bg)
+            screen_now = (glyph, *chosen_levels(glyph, fg, bg))
             # Like pops, bytes are charged from the second frame: streaming cost is the diff against what is shown.
             if t > 0:
-                # What stays on screen, not what was sampled, is the next frame's starting point.
-                sent_bytes, *levels = encoded_cell_bytes(glyph, *levels, prev_glyph, *prev_levels)
+                # What stays on screen (possibly a complement glyph), not what was sampled, is the next start.
+                sent_bytes, *screen_now = encoded_cell_bytes(*screen_now, *screen)
                 reward = reward - args.rate_reward * sent_bytes / FULL_COLOUR_CODE_BYTES
-            prev_levels = levels
+            screen = screen_now
         log_probs.append(policy.log_prob(glyph))
         rewards.append(reward)
         prev_shown, prev_glyph = shown, glyph

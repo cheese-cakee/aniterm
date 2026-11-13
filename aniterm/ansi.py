@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from aniterm.cells import Cells
-from aniterm.glyphs import CHARS, INDEX
+from aniterm.glyphs import CHARS, INDEX, MASKS
 
 SGR = re.compile(r"\x1b\[([0-9;]*)m")
 DEFAULT_FG = (255, 255, 255)
@@ -34,7 +34,7 @@ def c_encoder():
     lib.aniterm_ansi_diff_capacity.argtypes = [ctypes.c_int, ctypes.c_int]
     lib.aniterm_ansi_diff_capacity.restype = ctypes.c_size_t
     lib.aniterm_ansi_diff.argtypes = ([ctypes.c_void_p] * 6 + [ctypes.c_int] * 5 + [ctypes.c_char_p] * 2
-                                     + [ctypes.c_void_p] * 4)
+                                     + [ctypes.c_void_p] * 7)
     lib.aniterm_ansi_diff.restype = ctypes.c_size_t
     lib.aniterm_write_all.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
     lib.aniterm_read_exact.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
@@ -76,14 +76,15 @@ class DiffWriter:
         if cell_bytes is not None and (cell_bytes.dtype != np.int32 or cell_bytes.shape != self.shape
                                        or not cell_bytes.flags.c_contiguous):
             raise ValueError(f"cell_bytes must be a contiguous int32 array of shape {self.shape}")
-        shown_fg, shown_bg = np.empty_like(fg), np.empty_like(bg)
+        shown_glyph, shown_fg, shown_bg = np.empty_like(glyph), np.empty_like(fg), np.empty_like(bg)
         prev = self.prev or (None, None, None)
         size = self.lib.aniterm_ansi_diff(glyph.ctypes.data, fg.ctypes.data, bg.ctypes.data,
                                           *(None if a is None else a.ctypes.data for a in prev),
                                           *glyph.shape, self.top, self.left, self.tolerance, GLYPH_UTF8, GLYPH_LEN,
-                                          self.buffer, shown_fg.ctypes.data, shown_bg.ctypes.data,
+                                          GLYPH_COMP.ctypes.data, GLYPH_SHOWS.ctypes.data, self.buffer,
+                                          shown_glyph.ctypes.data, shown_fg.ctypes.data, shown_bg.ctypes.data,
                                           None if cell_bytes is None else cell_bytes.ctypes.data)
-        self.prev = (glyph.copy(), shown_fg, shown_bg)
+        self.prev = (shown_glyph, shown_fg, shown_bg)
         return size
 
     def repaint(self):
@@ -136,45 +137,75 @@ def within(a, b, tolerance):
     return max(abs(x - y) for x, y in zip(a, b)) <= tolerance
 
 
+def glyph_tables(masks=MASKS):
+    """Per glyph: its complement's index (-1 if the table has none), and which colours it shows (bit 0: fg pixels,
+    bit 1: bg pixels)."""
+    flat = masks.reshape(len(masks), -1)
+    index = {m.tobytes(): i for i, m in enumerate(flat)}
+    complement = np.array([index.get((~m).tobytes(), -1) for m in flat], np.int32)
+    shows = (flat.any(1) * 1 + (~flat).any(1) * 2).astype(np.uint8)
+    return complement, shows
+
+
+GLYPH_COMP, GLYPH_SHOWS = glyph_tables()
+
+
+def colour_code(send_fg, send_bg, f, b):
+    if send_fg and send_bg:
+        return COLOUR_CODE % (*f, *b)
+    if send_fg:
+        return FG_CODE % tuple(f)
+    return BG_CODE % tuple(b) if send_bg else ""
+
+
 def to_ansi_diff(cells, prev=None, top=0, left=0, tolerance=0):
     """(ANSI text, cells as shown) turning a screen that shows prev into cells: changed cells only, with cursor moves.
 
-    The picture's top-left cell sits at screen (top, left), zero-based; prev None means nothing is shown yet. A
-    colour within tolerance per channel of what the screen or the terminal already holds is reused instead of
-    sent, so the shown colours stay within tolerance of cells. Only the colour halves that differ from the
-    terminal's current ones are emitted (fg, bg or both); each frame sets them from scratch.
+    The picture's top-left cell sits at screen (top, left), zero-based; prev None means nothing is shown yet.
+    Losslessly cheaper: a colour a glyph does not show is never sent, and each cell may be drawn as its complement
+    glyph with fg and bg swapped, whichever needs fewer bytes. A colour within tolerance per channel of what the
+    screen or the terminal already holds is reused instead of sent, so what is shown stays within tolerance.
     """
-    fg, bg = cells.fg.tolist(), cells.bg.tolist()
-    prev_fg = prev.fg.tolist() if prev is not None else None
-    prev_bg = prev.bg.tolist() if prev is not None else None
-    shown_fg, shown_bg = [row[:] for row in fg], [row[:] for row in bg]
     rows, cols = cells.glyph.shape
+    glyph, fg, bg = cells.glyph.tolist(), cells.fg.tolist(), cells.bg.tolist()
+    shown_glyph, shown_fg, shown_bg = [row[:] for row in glyph], [row[:] for row in fg], [row[:] for row in bg]
+    if prev is not None:
+        prev_glyph, prev_fg, prev_bg = prev.glyph.tolist(), prev.fg.tolist(), prev.bg.tolist()
     parts, cursor, cur_fg, cur_bg = [], None, None, None
     for r in range(rows):
         for c in range(cols):
-            f, b = fg[r][c], bg[r][c]
-            if (prev is not None and cells.glyph[r, c] == prev.glyph[r, c] and within(f, prev_fg[r][c], tolerance)
-                    and within(b, prev_bg[r][c], tolerance)):
-                shown_fg[r][c], shown_bg[r][c] = prev_fg[r][c], prev_bg[r][c]
+            g = glyph[r][c]
+            # Orientation 0 is the cell as given, 1 its complement with fg and bg swapped.
+            options = [(g, fg[r][c], bg[r][c])]
+            if GLYPH_COMP[g] >= 0:
+                options.append((int(GLYPH_COMP[g]), bg[r][c], fg[r][c]))
+            if prev is not None and any(
+                    og == prev_glyph[r][c] and (not GLYPH_SHOWS[og] & 1 or within(of, prev_fg[r][c], tolerance))
+                    and (not GLYPH_SHOWS[og] & 2 or within(ob, prev_bg[r][c], tolerance)) for og, of, ob in options):
+                shown_glyph[r][c], shown_fg[r][c], shown_bg[r][c] = prev_glyph[r][c], prev_fg[r][c], prev_bg[r][c]
                 continue
-            if cur_fg is not None and within(f, cur_fg, tolerance):
-                f = cur_fg
-            if cur_bg is not None and within(b, cur_bg, tolerance):
-                b = cur_bg
-            shown_fg[r][c], shown_bg[r][c] = f, b
-            if cursor != (r, c):
-                parts.append(f"[{top + r + 1};{left + c + 1}H")
-            if cur_fg is None or (f != cur_fg and b != cur_bg):
-                parts.append(COLOUR_CODE % (*f, *b))
-            elif f != cur_fg:
-                parts.append(FG_CODE % tuple(f))
-            elif b != cur_bg:
-                parts.append(BG_CODE % tuple(b))
-            cur_fg, cur_bg = f, b
-            parts.append(CHARS[cells.glyph[r, c]])
+            choices = []
+            for og, of, ob in options:
+                send_fg = bool(GLYPH_SHOWS[og] & 1) and not (cur_fg is not None and within(of, cur_fg, tolerance))
+                send_bg = bool(GLYPH_SHOWS[og] & 2) and not (cur_bg is not None and within(ob, cur_bg, tolerance))
+                cost = len(colour_code(send_fg, send_bg, of, ob)) + len(CHARS[og].encode())
+                choices.append((cost, og, of, ob, send_fg, send_bg))
+            _, og, of, ob, send_fg, send_bg = min(choices, key=lambda choice: choice[0])
+            if cursor is not None and cursor[0] == r and cursor[1] < c:
+                # Same row: "move forward n" is shorter than an absolute move; n 1 is implied.
+                parts.append(f"\x1b[{c - cursor[1] if c - cursor[1] > 1 else ''}C")
+            elif cursor != (r, c):
+                parts.append(f"\x1b[{top + r + 1};{left + c + 1}H")
+            parts.append(colour_code(send_fg, send_bg, of, ob))
+            parts.append(CHARS[og])
+            # A shown colour within tolerance stays the terminal's; one the glyph doesn't show is kept as given.
+            shown_glyph[r][c] = og
+            shown_fg[r][c] = cur_fg if GLYPH_SHOWS[og] & 1 and not send_fg else of
+            shown_bg[r][c] = cur_bg if GLYPH_SHOWS[og] & 2 and not send_bg else ob
+            cur_fg, cur_bg = (of if send_fg else cur_fg), (ob if send_bg else cur_bg)
             # Writing the last column leaves the cursor in the terminal's pending-wrap state; always move.
             cursor = (r, c + 1) if c + 1 < cols else None
-    shown = Cells(cells.glyph, np.array(shown_fg, np.uint8).reshape(cells.fg.shape),
+    shown = Cells(np.array(shown_glyph, np.int64), np.array(shown_fg, np.uint8).reshape(cells.fg.shape),
                   np.array(shown_bg, np.uint8).reshape(cells.bg.shape))
     return "".join(parts), shown
 

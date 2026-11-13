@@ -66,37 +66,70 @@ static int within(const uint8_t *a, const uint8_t *b, int tolerance) {
     return 1;
 }
 
+static int digits(unsigned v) { return v >= 100 ? 3 : v >= 10 ? 2 : 1; }
+
+static int rgb_bytes(const uint8_t *c) { return digits(c[0]) + digits(c[1]) + digits(c[2]) + 2; }
+
+/* Length of the colour code that sets the requested halves: "\x1b[38;2;" + rgb (+ ";48;2;" + rgb) + "m". */
+static int colour_code_bytes(int send_fg, int send_bg, const uint8_t *f, const uint8_t *b) {
+    if (send_fg && send_bg) return 7 + rgb_bytes(f) + 6 + rgb_bytes(b) + 1;
+    if (send_fg || send_bg) return 7 + rgb_bytes(send_fg ? f : b) + 1;
+    return 0;
+}
+
 /* Changed cells only, with cursor moves, for a picture whose top-left cell is at screen (top, left), zero-based.
- * prev_* is what the screen already shows (prev_glyph NULL: nothing yet). A colour within `tolerance` per channel
- * of what the screen or the terminal already holds is reused instead of sent; shown_fg and shown_bg receive the
- * colours actually displayed, the next frame's prev. cell_bytes, if not NULL, receives each cell's share of the
- * output (0 for unsent cells), summing to the return value. Mirrors ansi.to_ansi_diff.
+ * prev_* is what the screen already shows (prev_glyph NULL: nothing yet). Lossless savings: a colour a glyph does
+ * not show is never sent (glyph_shows bit 0: has fg pixels, bit 1: has bg pixels), and each cell may be drawn as
+ * its complement glyph_comp[g] (-1 for none) with fg and bg swapped, whichever needs fewer bytes. A colour within
+ * `tolerance` per channel of what the screen or the terminal already holds is reused instead of sent.
+ * shown_glyph/fg/bg receive what the screen then shows, the next frame's prev; cell_bytes, if not NULL, each
+ * cell's share of the output (0 for unsent cells). Mirrors ansi.to_ansi_diff.
  * Precondition (checked by ansi.DiffWriter): top, left >= 0 and top + rows, left + cols < 1000, so each cursor move
  * fits MAX_MOVE_BYTES; out must hold aniterm_ansi_diff_capacity(rows, cols) bytes. */
 size_t aniterm_ansi_diff(const int64_t *glyph, const uint8_t *fg, const uint8_t *bg, const int64_t *prev_glyph,
                          const uint8_t *prev_fg, const uint8_t *prev_bg, int rows, int cols, int top, int left,
-                         int tolerance, const char *glyph_utf8, const uint8_t *glyph_len, char *out,
-                         uint8_t *shown_fg, uint8_t *shown_bg, int32_t *cell_bytes) {
+                         int tolerance, const char *glyph_utf8, const uint8_t *glyph_len, const int32_t *glyph_comp,
+                         const uint8_t *glyph_shows, char *out, int64_t *shown_glyph, uint8_t *shown_fg,
+                         uint8_t *shown_bg, int32_t *cell_bytes) {
     char *p = out;
-    long cursor = -1;          /* cell index the terminal cursor is on, or -1 if unknown */
-    const uint8_t *current = NULL, *current_bg = NULL; /* colours the terminal holds, NULL until set */
+    long cursor = -1;                  /* cell index the terminal cursor is on, or -1 if unknown */
+    uint8_t cur_fg[3], cur_bg[3];      /* colours the terminal holds, each unknown until first set */
+    int have_fg = 0, have_bg = 0;
     for (int r = 0; r < rows; r++) {
         for (int c = 0; c < cols; c++) {
             size_t i = (size_t)r * cols + c;
-            const uint8_t *f = fg + 3 * i, *b = bg + 3 * i;
-            if (prev_glyph && glyph[i] == prev_glyph[i] && within(f, prev_fg + 3 * i, tolerance) &&
-                within(b, prev_bg + 3 * i, tolerance)) {
+            /* Orientation 0 is the cell as given, 1 its complement with fg and bg swapped. */
+            int64_t og[2] = {glyph[i], glyph_comp[glyph[i]]};
+            const uint8_t *of[2] = {fg + 3 * i, bg + 3 * i}, *ob[2] = {bg + 3 * i, fg + 3 * i};
+            int options = og[1] >= 0 ? 2 : 1, unchanged = 0;
+            for (int o = 0; prev_glyph && o < options && !unchanged; o++) {
+                int shows = glyph_shows[og[o]];
+                unchanged = og[o] == prev_glyph[i] && (!(shows & 1) || within(of[o], prev_fg + 3 * i, tolerance)) &&
+                            (!(shows & 2) || within(ob[o], prev_bg + 3 * i, tolerance));
+            }
+            if (unchanged) {
+                shown_glyph[i] = prev_glyph[i];
                 memcpy(shown_fg + 3 * i, prev_fg + 3 * i, 3);
                 memcpy(shown_bg + 3 * i, prev_bg + 3 * i, 3);
                 if (cell_bytes) cell_bytes[i] = 0;
                 continue;
             }
+            int best = 0, best_cost = 0, send_fg[2], send_bg[2];
+            for (int o = 0; o < options; o++) {
+                int shows = glyph_shows[og[o]];
+                send_fg[o] = (shows & 1) && !(have_fg && within(of[o], cur_fg, tolerance));
+                send_bg[o] = (shows & 2) && !(have_bg && within(ob[o], cur_bg, tolerance));
+                int cost = colour_code_bytes(send_fg[o], send_bg[o], of[o], ob[o]) + glyph_len[og[o]];
+                if (o == 0 || cost < best_cost) best = o, best_cost = cost;
+            }
             char *cell_start = p;
-            if (current && within(f, current, tolerance)) f = current;
-            if (current && within(b, current_bg, tolerance)) b = current_bg;
-            memcpy(shown_fg + 3 * i, f, 3);
-            memcpy(shown_bg + 3 * i, b, 3);
-            if (cursor != (long)i) {
+            if (cursor >= 0 && cursor / cols == r && cursor < (long)i) {
+                /* Same row: "move forward n" is 3-6 bytes against 8-10 for an absolute move; n 1 is implied. */
+                *p++ = '\x1b';
+                *p++ = '[';
+                if (i - cursor > 1) p = put_uint(p, (unsigned)(i - cursor));
+                *p++ = 'C';
+            } else if (cursor != (long)i) {
                 *p++ = '\x1b';
                 *p++ = '[';
                 p = put_uint(p, (unsigned)(top + r) + 1);
@@ -104,20 +137,23 @@ size_t aniterm_ansi_diff(const int64_t *glyph, const uint8_t *fg, const uint8_t 
                 p = put_uint(p, (unsigned)(left + c) + 1);
                 *p++ = 'H';
             }
-            int fg_differs = !current || memcmp(f, current, 3) != 0;
-            int bg_differs = !current || memcmp(b, current_bg, 3) != 0;
-            if (fg_differs && bg_differs) {
+            const uint8_t *f = of[best], *b = ob[best];
+            if (send_fg[best] && send_bg[best]) {
                 p = put_colours(p, f, b);
-            } else if (fg_differs || bg_differs) {
-                /* Only one half changed: its code alone is up to 19 bytes against 36 for both. */
-                memcpy(p, fg_differs ? "\x1b[38;2;" : "\x1b[48;2;", 7);
-                p = put_rgb(p + 7, fg_differs ? f : b);
+            } else if (send_fg[best] || send_bg[best]) {
+                memcpy(p, send_fg[best] ? "\x1b[38;2;" : "\x1b[48;2;", 7);
+                p = put_rgb(p + 7, send_fg[best] ? f : b);
                 *p++ = 'm';
             }
-            current = f;
-            current_bg = b;
-            memcpy(p, glyph_utf8 + 4 * glyph[i], glyph_len[glyph[i]]);
-            p += glyph_len[glyph[i]];
+            int shows = glyph_shows[og[best]];
+            /* A shown colour within tolerance stays the terminal's; one the glyph doesn't show is kept as given. */
+            memcpy(shown_fg + 3 * i, (shows & 1) && !send_fg[best] ? cur_fg : f, 3);
+            memcpy(shown_bg + 3 * i, (shows & 2) && !send_bg[best] ? cur_bg : b, 3);
+            shown_glyph[i] = og[best];
+            if (send_fg[best]) memcpy(cur_fg, f, 3), have_fg = 1;
+            if (send_bg[best]) memcpy(cur_bg, b, 3), have_bg = 1;
+            memcpy(p, glyph_utf8 + 4 * og[best], glyph_len[og[best]]);
+            p += glyph_len[og[best]];
             /* Writing the last column leaves the cursor in pending-wrap state, so the next cell always moves. */
             cursor = c + 1 < cols ? (long)i + 1 : -1;
             if (cell_bytes) cell_bytes[i] = (int32_t)(p - cell_start);

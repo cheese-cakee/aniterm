@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from aniterm.ansi import DiffWriter, c_encoder, parse_ansi, to_ansi, to_ansi_bytes, to_ansi_diff, to_ansi_diff_bytes
-from aniterm.cells import Cells
+from aniterm.cells import Cells, render
 from aniterm.glyphs import CHARS, INDEX
 from tests.test_baselines import random_cells
 
@@ -57,9 +57,13 @@ def screen_after(screen, text):
     glyph, fg, bg = (a.copy() for a in screen)
     r = c = 0
     cur_fg = cur_bg = None
-    pattern = r"\x1b\[(\d+);(\d+)H|\x1b\[(38|48);2;(\d+);(\d+);(\d+)(?:;48;2;(\d+);(\d+);(\d+))?m|(.)"
+    # Cursor-forward comes before the single-character catch-all, which would otherwise take its escape byte.
+    pattern = (r"\x1b\[(\d+);(\d+)H|\x1b\[(38|48);2;(\d+);(\d+);(\d+)(?:;48;2;(\d+);(\d+);(\d+))?m"
+               r"|\x1b\[(\d*)C|(.)")
     for match in re.finditer(pattern, text, re.S):
-        if match.group(1):
+        if match.group(10) is not None:
+            c += int(match.group(10) or 1)
+        elif match.group(1):
             r, c = int(match.group(1)) - 1, int(match.group(2)) - 1
         elif match.group(3):
             first = [int(v) for v in match.group(4, 5, 6)]
@@ -70,7 +74,12 @@ def screen_after(screen, text):
             else:
                 cur_bg = first
         else:
-            glyph[r, c], fg[r, c], bg[r, c] = INDEX[match.group(10)], cur_fg, cur_bg
+            glyph[r, c] = INDEX[match.group(11)]
+            # A colour never set yet is unknown; the encoder only leaves it unset where the glyph doesn't show it.
+            if cur_fg is not None:
+                fg[r, c] = cur_fg
+            if cur_bg is not None:
+                bg[r, c] = cur_bg
             c += 1
     return glyph, fg, bg
 
@@ -89,11 +98,12 @@ def test_diffs_turn_the_previous_screen_into_the_new_frame():
     for _ in range(4):
         frames.append(changed_copy(frames[-1], rng, 0.3))
     screen = (np.zeros((6, 9), np.int64), np.zeros((6, 9, 3), np.uint8), np.zeros((6, 9, 3), np.uint8))
-    prev = None
+    shown = None
     for cells in frames:
-        screen = screen_after(screen, to_ansi_diff_bytes(cells, prev)[0].decode())
-        assert all(np.array_equal(a, b) for a, b in zip(screen, (cells.glyph, cells.fg, cells.bg)))
-        prev = cells
+        data, shown = to_ansi_diff_bytes(cells, shown)
+        screen = screen_after(screen, data.decode())
+        # Compared as pixels: a cell may be drawn as its complement glyph with the colours swapped.
+        assert np.array_equal(render(Cells(*screen)), render(cells))
 
 
 def test_unchanged_frame_produces_an_empty_diff():
@@ -115,11 +125,11 @@ def test_write_all_and_read_exact_move_bytes_through_a_pipe():
 
 
 def test_diff_sends_only_the_colour_half_that_changed():
-    glyph = np.zeros((1, 3), np.int64)
+    glyph = np.full((1, 3), INDEX["▀"])
     fg = np.array([[[1, 2, 3], [4, 5, 6], [4, 5, 6]]], np.uint8)
     bg = np.array([[[9, 9, 9], [9, 9, 9], [7, 7, 7]]], np.uint8)
     cells = Cells(glyph, fg, bg)
-    expected = "\x1b[1;1H\x1b[38;2;1;2;3;48;2;9;9;9m \x1b[38;2;4;5;6m \x1b[48;2;7;7;7m "
+    expected = "\x1b[1;1H\x1b[38;2;1;2;3;48;2;9;9;9m▀\x1b[38;2;4;5;6m▀\x1b[48;2;7;7;7m▀"
     assert to_ansi_diff(cells)[0] == expected
     assert to_ansi_diff_bytes(cells)[0] == expected.encode()
 
@@ -150,8 +160,8 @@ def test_tolerant_diff_matches_between_c_and_python_and_stays_within_tolerance()
         assert data == text.encode()
         assert all(np.array_equal(a, b) for a, b in zip((shown_c.glyph, shown_c.fg, shown_c.bg),
                                                          (shown_py.glyph, shown_py.fg, shown_py.bg)))
-        for a, b in ((shown_c.fg, cells.fg), (shown_c.bg, cells.bg)):
-            assert np.abs(a.astype(int) - b).max() <= 3
+        # Checked as pixels: complements swap colours, and a colour a glyph doesn't show may be anything.
+        assert np.abs(render(shown_c).astype(int) - render(cells)).max() <= 3
 
 
 def test_tolerant_diffs_put_exactly_the_shown_cells_on_screen():
@@ -197,3 +207,20 @@ def test_worst_case_diff_fits_its_buffer_and_matches_python_at_three_digit_coord
     data = to_ansi_diff_bytes(cells, top=top, left=left)[0]
     assert len(data) <= c_encoder().aniterm_ansi_diff_capacity(rows, 1)
     assert data == to_ansi_diff(cells, top=top, left=left)[0].encode()
+
+
+def test_a_complement_glyph_reuses_the_terminals_colours_instead_of_sending_new_ones():
+    upper, lower = INDEX["▀"], INDEX["▄"]
+    red, blue = [200, 0, 0], [0, 0, 200]
+    # Cell 0 sets fg red, bg blue; cell 1 is the same picture asked for as the complement with colours swapped.
+    cells = Cells(np.array([[upper, lower]]), np.array([[red, blue]], np.uint8), np.array([[blue, red]], np.uint8))
+    text, shown = to_ansi_diff(cells)
+    assert text == "\x1b[1;1H\x1b[38;2;200;0;0;48;2;0;0;200m▀▀"
+    assert to_ansi_diff_bytes(cells)[0] == text.encode()
+    assert np.array_equal(render(shown), render(cells))
+
+
+def test_a_space_never_sends_a_foreground_colour():
+    space = INDEX[" "]
+    cells = Cells(np.array([[space]]), np.array([[[1, 2, 3]]], np.uint8), np.array([[[7, 8, 9]]], np.uint8))
+    assert to_ansi_diff(cells)[0] == "\x1b[1;1H\x1b[48;2;7;8;9m "
