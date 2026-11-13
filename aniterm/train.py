@@ -17,7 +17,7 @@ from aniterm.cells import Cells, render
 from aniterm.glyphs import CELL_H, CELL_W
 from aniterm.harness import HYSTERESIS_TOL
 from aniterm.metrics import VISIBLE_CHANGE, edge_counts, edge_f1, temporal_sums
-from aniterm.net import GlyphNet, NetRenderer, reference_logits, to_tensor, with_keep
+from aniterm.net import GlyphNet, NetRenderer, load_into, reference_logits, to_tensor, with_keep
 from aniterm.soft_render import draw, glyph_masks, to_blocks
 
 FRAMES = Path("~/datasets/aniterm/frames/sol_levante_960x540.rgb").expanduser()
@@ -156,7 +156,7 @@ def straight_through_loss(net, seq, masks, args, tau):
     prev_shown, prev_glyph, loss = seq[:, 0], None, 0.0
     for t in range(args.unroll):
         prev_src = seq[:, max(t - 1, 0)]
-        base, keep, fg, bg = net(seq[:, t], prev_src, prev_shown)
+        base, keep, _, fg, bg = net(seq[:, t], prev_src, prev_shown)
         weights = straight_through(with_keep(base, keep, prev_glyph), tau, args.noise)
         shown = draw(weights, fg, bg, masks)
         loss = loss + sharpness_loss(shown, seq[:, t]) / args.unroll
@@ -188,7 +188,7 @@ def grpo_loss(net, seq, masks, args):
     prev_shown, prev_glyph, colour_loss, kl, log_probs, rewards = seq[:, 0], None, 0.0, 0.0, [], []
     for t in range(args.unroll):
         prev_src = seq[:, max(t - 1, 0)]
-        base, keep, fg, bg = net(seq[:, t], prev_src, prev_shown)
+        base, keep, hold, fg, bg = net(seq[:, t], prev_src, prev_shown)
         policy = torch.distributions.Categorical(logits=with_keep(base, keep, prev_glyph))
         # The anchor holds only the base logits to the exact solver; the keep bonus is shaped by reward alone,
         # since anchoring it too would penalise the very stickiness it exists to learn.
@@ -197,6 +197,16 @@ def grpo_loss(net, seq, masks, args):
         kl = kl + torch.distributions.kl_divergence(anchored, reference).mean() / args.unroll
         glyph = policy.sample()
         shown = draw(F.one_hot(glyph, base.shape[-1]).float(), fg, bg, masks)
+        log_prob = policy.log_prob(glyph)
+        if args.hold and t > 0:
+            # A held cell shows exactly what was on screen (nothing sent); its staleness is charged by sharpness.
+            hold_policy = torch.distributions.Bernoulli(logits=hold)
+            skip = hold_policy.sample()
+            pixel_skip = skip.repeat_interleave(CELL_H, 1).repeat_interleave(CELL_W, 2)[..., None] > 0
+            shown = torch.where(pixel_skip, prev_shown, shown)
+            # The glyph choice only matters, and is only credited, where the cell is updated.
+            log_prob = hold_policy.log_prob(skip) + (1 - skip) * log_prob
+            glyph = torch.where(skip > 0, prev_glyph, glyph)
         sharpness = cell_mean(sharpness_map(shown, seq[:, t]))
         colour_loss = colour_loss + sharpness.mean() / args.unroll
         reward = -sharpness.detach()
@@ -204,16 +214,20 @@ def grpo_loss(net, seq, masks, args):
             calm = cell_change(prev_src, seq[:, t]) < VISIBLE_CHANGE / 255
             popped = calm & (cell_change(prev_shown, shown).detach() > VISIBLE_CHANGE / 255)
             reward = reward - args.pop_reward * popped.float()
-            colour_loss = colour_loss + args.pop_weight * pop_penalty(prev_src, seq[:, t], prev_shown, shown) / (args.unroll - 1)
+            pops = pop_penalty(prev_src, seq[:, t], prev_shown, shown)
+            colour_loss = colour_loss + args.pop_weight * pops / (args.unroll - 1)
         if args.rate_reward:
             screen_now = (glyph, *chosen_levels(glyph, fg, bg))
+            if args.hold and t > 0:
+                screen_now = tuple(torch.where((skip > 0)[..., None] if now.dim() == 4 else skip > 0, old, now)
+                                   for now, old in zip(screen_now, screen))
             # Like pops, bytes are charged from the second frame: streaming cost is the diff against what is shown.
             if t > 0:
                 # What stays on screen (possibly a complement glyph), not what was sampled, is the next start.
                 sent_bytes, *screen_now = encoded_cell_bytes(*screen_now, *screen)
                 reward = reward - args.rate_reward * sent_bytes / FULL_COLOUR_CODE_BYTES
             screen = screen_now
-        log_probs.append(policy.log_prob(glyph))
+        log_probs.append(log_prob)
         rewards.append(reward)
         prev_shown, prev_glyph = shown, glyph
     advantages = group_advantages(discounted_returns(torch.stack(rewards), args.gamma), args.group)
@@ -245,7 +259,7 @@ def validate(net, clips, device):
     """Sharpness and pop rate of the net, run recurrently, and of the exact and hysteresis baselines."""
     net.eval()
     tallies = {"net": Tally(), "exact": Tally(), "hysteresis": Tally()}
-    keep_sum, held, cells, sent_bytes = 0.0, 0, 0, 0
+    keep_sum, held, skipped, cells, sent_bytes = 0.0, 0, 0, 0, 0
     for clip in clips:
         renderers = {"net": NetRenderer(net), "exact": exact_cells, "hysteresis": HysteresisRenderer(HYSTERESIS_TOL)}
         prev, screen = {name: None for name in renderers}, None
@@ -259,11 +273,12 @@ def validate(net, clips, device):
                     text, screen = to_ansi_diff_bytes(frame_cells, screen, tolerance=RATE_TOLERANCE)
                     # The first frame is a full repaint; later ones are the streaming cost, counted like held_pct.
                     sent_bytes += len(text) if i else 0
-        keep_sum, held, cells = (keep_sum + renderers["net"].keep_sum, held + renderers["net"].held,
-                                 cells + renderers["net"].cells)
+        keep_sum, held, skipped, cells = (keep_sum + renderers["net"].keep_sum, held + renderers["net"].held,
+                                          skipped + renderers["net"].skipped, cells + renderers["net"].cells)
     net.train()
     summary = {name: t.summary() for name, t in tallies.items()}
     summary["net"].update(keep_mean=round(keep_sum / max(cells, 1), 4), held_pct=round(100 * held / max(cells, 1), 2),
+                          skipped_pct=round(100 * skipped / max(cells, 1), 2),
                           bytes_per_cell=round(sent_bytes / max(cells, 1), 3))
     return summary
 
@@ -277,12 +292,15 @@ def main():
     parser.add_argument("--pop-weight", type=float, default=1.0)
     parser.add_argument("--unroll", type=int, default=8, help="frames the net renders in sequence per sample")
     parser.add_argument("--noise", type=float, default=1.0, help="Gumbel noise scale; 0 is plain straight-through")
-    parser.add_argument("--group", type=int, default=0, help="glyph rollouts per sequence for GRPO; 0 = straight-through")
+    parser.add_argument("--group", type=int, default=0,
+                        help="glyph rollouts per sequence for GRPO; 0 = straight-through")
     parser.add_argument("--pop-reward", type=float, default=0.05, help="GRPO reward lost per visible pop")
     parser.add_argument("--gamma", type=float, default=0.5, help="GRPO discount on later rewards")
     parser.add_argument("--rate-reward", type=float, default=0.0,
                         help="GRPO reward lost per 36 estimated bytes sent (one full colour code)")
     parser.add_argument("--kl", type=float, default=0.0, help="GRPO penalty on KL from the exact-solver policy")
+    parser.add_argument("--init", type=Path, help="start from this checkpoint instead of the exact-solver prior")
+    parser.add_argument("--hold", action="store_true", help="GRPO also learns a per-cell hold (skip) action")
     args = parser.parse_args()
 
     device = "cuda"
@@ -292,6 +310,8 @@ def main():
     starts = np.linspace(0, len(val_frames) - VAL_CLIP_FRAMES, VAL_CLIPS).astype(int)
     val_clips = [val_frames[s:s + VAL_CLIP_FRAMES] for s in starts]
     net = GlyphNet().to(device)
+    if args.init:
+        load_into(net, args.init, device)
     masks = glyph_masks(device)
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, args.steps)

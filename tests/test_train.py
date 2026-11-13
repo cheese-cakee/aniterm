@@ -96,8 +96,9 @@ def test_an_unchanged_frame_costs_no_bytes():
     assert counts.sum().item() == 0 and data == b""
 
 
-def grpo_args(kl=0.1, rate_reward=0.0):
-    return SimpleNamespace(group=2, unroll=3, pop_reward=0.3, pop_weight=1.0, gamma=0.5, kl=kl, rate_reward=rate_reward)
+def grpo_args(kl=0.1, rate_reward=0.0, hold=False):
+    return SimpleNamespace(group=2, unroll=3, pop_reward=0.3, pop_weight=1.0, gamma=0.5, kl=kl, rate_reward=rate_reward,
+                           hold=hold)
 
 
 def seeded_grpo_loss(args):
@@ -107,8 +108,9 @@ def seeded_grpo_loss(args):
 
 
 def test_grpo_loss_without_a_rate_reward_is_what_it_was_before_the_rate_term():
-    # Measured on this seed at the commit before the rate term was added.
-    assert seeded_grpo_loss(grpo_args())[1].item() == pytest.approx(0.9126982688903809, rel=1e-6)
+    # Re-pinned when the hold head was added: its init draws random numbers, which shifts this seed's net and input.
+    # With identical weights, input and seed, the hold-off loss was checked equal to the code before the change.
+    assert seeded_grpo_loss(grpo_args())[1].item() == pytest.approx(-0.7291457653045654, rel=1e-6)
 
 
 def test_grpo_loss_changes_with_a_rate_reward():
@@ -125,3 +127,10 @@ def test_grpo_gives_the_keep_head_policy_gradient_that_the_kl_term_leaves_alone(
     without_kl, with_kl = grpo_keep_grad(0.0), grpo_keep_grad(0.5)
     assert without_kl.abs().sum() > 0
     assert torch.allclose(without_kl, with_kl)
+
+
+def test_grpo_with_hold_gives_the_hold_head_policy_gradient():
+    net, loss = seeded_grpo_loss(grpo_args(hold=True, rate_reward=1.0))
+    loss.backward()
+    assert net.hold_head.bias.grad.abs().sum() > 0
+

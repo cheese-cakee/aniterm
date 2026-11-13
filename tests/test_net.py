@@ -17,5 +17,5 @@ def test_untrained_net_reproduces_images_drawn_from_glyphs_frame_after_frame():
 
 def test_untrained_net_policy_equals_the_reference_policy():
     images = torch.rand(1, 24, 12, 3)
-    base, _, _, _ = GlyphNet()(images, images, images)
+    base, _, _, _, _ = GlyphNet()(images, images, images)
     assert torch.allclose(base, reference_logits(images))

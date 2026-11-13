@@ -5,7 +5,7 @@ import torch
 from aniterm.cells import render
 from aniterm.fast import N_GLYPHS, FastRenderer, GraphRenderer, features, glyph_bits, pick
 from aniterm.glyphs import MASKS
-from aniterm.net import GlyphNet, NetRenderer, relative_errors, to_tensor, with_keep
+from aniterm.net import GlyphNet, NetRenderer, load_net, relative_errors, to_tensor, with_keep
 from aniterm.soft_render import glyph_errors, glyph_masks, to_blocks
 from tests.test_baselines import random_cells
 
@@ -82,9 +82,10 @@ def test_pick_matches_torch_argmax_on_ties_infinities_and_nans():
     head[0, 0, 5] = -3.4028e38
     zeros = torch.zeros(1, 1, cells, N_GLYPHS, device="cuda")
     image = torch.zeros(1, 12, 6 * cells, 3, dtype=torch.uint8, device="cuda")
+    no_colours = torch.zeros(1, 1, cells, 3, dtype=torch.uint8, device="cuda")
     glyph = pick(image, head.contiguous(), torch.zeros(1, 1, cells, 6, device="cuda"), zeros,
-                 torch.zeros(1, 1, cells, device="cuda"), torch.full((1, 1, cells), -1, device="cuda"),
-                 glyph_bits("cuda"), 0.0, 0.0)[0]
+                 torch.zeros(1, 1, cells, device="cuda"), torch.zeros(1, 1, cells, device="cuda"),
+                 torch.full((1, 1, cells), -1, device="cuda"), no_colours, no_colours, glyph_bits("cuda"), 0.0, 0.0)[0]
     assert torch.equal(glyph, head.argmax(-1))
 
 
@@ -115,8 +116,9 @@ def test_pick_matches_with_keep_argmax_with_prior_relative_errors_and_previous_g
     keep = torch.rand(1, 1, cells, device="cuda", generator=rng) * 3
     prev = torch.randint(-1, N_GLYPHS, (1, 1, cells), device="cuda", generator=rng)
     image = torch.zeros(1, 12, 6 * cells, 3, dtype=torch.uint8, device="cuda")
-    glyph = pick(image, head, torch.zeros(1, 1, cells, 6, device="cuda"), relative, keep, prev, glyph_bits("cuda"),
-                 4.0, 0.0)[0]
+    no_colours = torch.zeros(1, 1, cells, 3, dtype=torch.uint8, device="cuda")
+    glyph = pick(image, head, torch.zeros(1, 1, cells, 6, device="cuda"), relative, keep,
+                 torch.zeros(1, 1, cells, device="cuda"), prev, no_colours, no_colours, glyph_bits("cuda"), 4.0, 0.0)[0]
     base = head - 4.0 * relative
     expected = torch.where(prev >= 0, with_keep(base, keep, prev.clamp(min=0)).argmax(-1), base.argmax(-1))
     assert torch.equal(glyph, expected)
@@ -132,3 +134,23 @@ def test_half_precision_renderers_reproduce_images_drawn_from_glyphs_and_agree_w
         a, b = eager(image), graph(image)
         assert np.array_equal(render(a), image)
         assert np.array_equal(a.glyph, b.glyph) and np.array_equal(a.fg, b.fg) and np.array_equal(a.bg, b.bg)
+
+
+@needs_cuda
+def test_a_large_hold_bias_keeps_last_frames_cells_in_every_renderer():
+    net = GlyphNet().cuda().eval()
+    torch.nn.init.constant_(net.hold_head.bias, 100.0)
+    first, second = render(random_cells(seed=4)), render(random_cells(seed=5))
+    for make in (NetRenderer, FastRenderer, GraphRenderer):
+        renderer = make(net)
+        held = renderer(first)
+        again = renderer(second)
+        assert all(np.array_equal(a, b) for a, b in ((held.glyph, again.glyph), (held.fg, again.fg),
+                                                      (held.bg, again.bg))), make.__name__
+
+
+def test_a_checkpoint_from_before_the_hold_head_loads_as_never_holding(tmp_path):
+    state = {k: v for k, v in GlyphNet().state_dict().items() if not k.startswith("hold_head")}
+    torch.save(state, tmp_path / "old.pt")
+    net = load_net(tmp_path / "old.pt", device="cpu")
+    assert net.hold_head.bias.item() < 0
