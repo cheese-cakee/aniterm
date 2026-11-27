@@ -1,6 +1,6 @@
-"""Evaluate renderers on clips from a manifest: metrics JSON plus a side-by-side video per clip.
+"""Evaluate renderers on clips from a manifest: metrics JSON plus an optional side-by-side video per clip.
 
-Usage: python -m aniterm.harness clips.json --out runs/NAME [--only CLIP ...]
+Usage: python -m aniterm.harness clips.json --out runs/NAME [--only CLIP ...] [--no-video] [--fp16] [--with-viterbi]
 """
 
 import argparse
@@ -10,35 +10,106 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from aniterm.baselines import HysteresisRenderer, chafa_cells, exact_cells, halfblock_cells
+from aniterm.ansi import to_ansi_diff_bytes
+from aniterm.baselines import (
+    EmaExactRenderer,
+    HysteresisRenderer,
+    ViterbiExactRenderer,
+    chafa_cells,
+    chafa_wedge_cells,
+    exact_cells,
+    exact_cells_srgb,
+    halfblock_cells,
+    notcurses_cells,
+    timg_cells,
+)
 from aniterm.cells import render
+from aniterm.fast import FastRenderer, GraphRenderer
 from aniterm.glyphs import CELL_H, CELL_W
-from aniterm.metrics import Lpips, edge_counts, edge_f1, ignore_mask, temporal_sums
-from aniterm.fast import FastRenderer
+from aniterm.metrics import (
+    Lpips,
+    edge_counts,
+    edge_f1,
+    ignore_mask,
+    oklab_delta_e,
+    psnr,
+    ssim,
+    summarize_temporal,
+    temporal_regime_sums,
+    warped_temporal_error,
+)
 from aniterm.net import NetRenderer, load_net
 from aniterm.video import VideoWriter, read_frames
 
 ROWS, COLS = 45, 160
 WIDTH, HEIGHT = COLS * CELL_W, ROWS * CELL_H
-METHODS = {"halfblock": halfblock_cells, "chafa": chafa_cells, "exact": exact_cells}
-HYSTERESIS_TOL = 1.0  # RMS (0-255); matches chafa sharpness on held-out Sol Levante with fewer pops
+METHODS = {
+    "halfblock": halfblock_cells,
+    "chafa": chafa_cells,
+    "chafa_wedge": chafa_wedge_cells,
+    "timg": timg_cells,
+    "notcurses": notcurses_cells,
+    "exact_srgb": exact_cells_srgb,
+    "exact": exact_cells,
+    "hysteresis": HysteresisRenderer,
+    "ema_exact": EmaExactRenderer,
+}
+HYSTERESIS_TOL = 0.008  # Oklab RMSE (0-1) on 414-glyph alpha masks
 
 
 class MethodScore:
-    """Running metric totals for one renderer."""
+    """Running spatial, perceptual, temporal, and bitrate totals for one renderer."""
 
     def __init__(self):
         self.edges = np.zeros(4)
-        self.temporal = np.zeros(4)
         self.lpips = []
+        self.oklab_de = []
+        self.ssim = []
+        self.psnr = []
+        self.temporal_records = []
+        self.tof = []
+        self.screen = None
+        self.sent_bytes = 0
+        self.diff_cells = 0
+
+    def add_frame(self, source, out, cells, ignore, lpips_fn=None):
+        """Accumulate per-frame spatial/perceptual quality and perceptual diff byte count."""
+        self.edges += edge_counts(source, out, ignore)
+        if lpips_fn is not None:
+            masked_out = np.where(ignore[..., None], source, out) if ignore.any() else out
+            self.lpips.append(lpips_fn(source, masked_out))
+        self.oklab_de.append(oklab_delta_e(source, out, ignore))
+        self.ssim.append(ssim(source, out, ignore))
+        self.psnr.append(psnr(source, out, ignore))
+        prev_screen = self.screen
+        text, self.screen = to_ansi_diff_bytes(cells, prev_screen, tolerance=2, perceptual=True)
+        if prev_screen is not None:
+            self.sent_bytes += len(text)
+            self.diff_cells += cells.glyph.size
+
+    def add_transition(self, prev_src, source, prev_out, out, ignore):
+        """Accumulate full-regime temporal and motion-compensated (tOF) errors between consecutive frames."""
+        self.temporal_records.append(temporal_regime_sums(prev_src, source, prev_out, out, ignore))
+        self.tof.append(warped_temporal_error(prev_src, source, prev_out, out, ignore))
 
     def summary(self):
-        src_change, out_change, pops, cells = self.temporal
+        """Return rounded aggregate metrics dict for this renderer."""
+        t = summarize_temporal(self.temporal_records)
         return {
             "edge_f1": round(float(edge_f1(self.edges)), 4),
-            "amplification": round(float(out_change / max(src_change, 1e-9)), 3),
-            "pop_pct": round(float(100 * pops / max(cells, 1)), 3),
-            "lpips": round(float(np.mean(self.lpips)), 4),
+            "lpips": round(float(np.mean(self.lpips)) if self.lpips else 0.0, 4),
+            "oklab_de": round(float(np.mean(self.oklab_de)) if self.oklab_de else 0.0, 5),
+            "ssim": round(float(np.mean(self.ssim)) if self.ssim else 0.0, 4),
+            "psnr": round(float(np.mean(self.psnr)) if self.psnr else 0.0, 3),
+            "pop_pct": round(float(t["pop_pct"]), 3),
+            "amplification": round(float(t["amplification"]), 3),
+            "static_drift": round(float(t["static_drift"]), 4),
+            "static_flicker_pct": round(float(t["static_flicker_pct"]), 3),
+            "fast_error": round(float(t["fast_lag_error"]), 4),
+            "excess_change_pct": round(float(t["excess_change_pct"]), 3),
+            "rel_amp_p99": round(float(t["rel_amp_p99"]), 3),
+            "tof": round(float(np.mean(self.tof)) if self.tof else 0.0, 4),
+            "bytes_per_cell": round(float(self.sent_bytes / max(self.diff_cells, 1)), 3),
         }
 
 
@@ -56,24 +127,51 @@ def side_by_side(source, rendered):
     return np.vstack([np.hstack(tiles[:per_row]), np.hstack(tiles[per_row:])])
 
 
-def evaluate(name, clip, out_dir, lpips, methods):
+def _instantiate_methods(method_map):
+    """Instantiate any renderer classes in method_map and reset stateful instances."""
+    out = {}
+    for name, fn in method_map.items():
+        inst = fn() if isinstance(fn, type) else fn
+        if hasattr(inst, "reset"):
+            inst.reset()
+        out[name] = inst
+    return out
+
+
+def evaluate(name, clip, out_dir, lpips, methods, write_video=True):
     """Score every method on one manifest clip; overlays in clip['ignore'] are left out of all metrics."""
+    methods = _instantiate_methods(methods)
     ignore = ignore_mask(clip.get("ignore", []), HEIGHT, WIDTH)
     scores = {m: MethodScore() for m in methods}
-    per_row = (len(methods) + 2) // 2
-    writer = VideoWriter(out_dir / f"{name}.mp4", per_row * WIDTH, 2 * HEIGHT, clip["fps"])
-    prev_src, prev_out, n_frames = None, {}, 0
+    writer = None
+    if write_video:
+        per_row = (len(methods) + 2) // 2
+        writer = VideoWriter(out_dir / f"{name}.mp4", per_row * WIDTH, 2 * HEIGHT, clip["fps"])
+
     path = Path(clip["path"]).expanduser()
-    for source in read_frames(path, clip["start"], clip["duration"], WIDTH, HEIGHT):
-        rendered = {m: render(fn(source)) for m, fn in methods.items()}
+    frames_iter = read_frames(path, clip["start"], clip["duration"], WIDTH, HEIGHT)
+    seq_outputs = {}
+    if any(hasattr(fn, "render_sequence") for fn in methods.values()):
+        frames_list = [f.copy() for f in frames_iter]
+        for m, fn in methods.items():
+            if hasattr(fn, "render_sequence"):
+                seq_outputs[m] = fn.render_sequence(frames_list)
+        frames_iter = frames_list
+
+    prev_src, prev_out, n_frames = None, {}, 0
+    for idx, source in enumerate(frames_iter):
+        frame_cells = {m: seq_outputs[m][idx] if m in seq_outputs else fn(source) for m, fn in methods.items()}
+        rendered = {m: render(c) for m, c in frame_cells.items()}
         for m, out in rendered.items():
-            scores[m].edges += edge_counts(source, out, ignore)
-            scores[m].lpips.append(lpips(source, np.where(ignore[..., None], source, out)))
+            scores[m].add_frame(source, out, frame_cells[m], ignore, lpips)
             if prev_src is not None:
-                scores[m].temporal += temporal_sums(prev_src, source, prev_out[m], out, ignore)
-        writer.write(side_by_side(source, rendered))
+                scores[m].add_transition(prev_src, source, prev_out[m], out, ignore)
+        if writer is not None:
+            writer.write(side_by_side(source, rendered))
         prev_src, prev_out, n_frames = source, rendered, n_frames + 1
-    writer.close()
+
+    if writer is not None:
+        writer.close()
     return {"frames": n_frames, **{m: s.summary() for m, s in scores.items()}}
 
 
@@ -85,6 +183,12 @@ def main():
     parser.add_argument("--net", type=Path, help="GlyphNet checkpoint to score alongside the baselines")
     parser.add_argument("--with-fast", action="store_true",
                         help="also score the fused-kernel renderer, to check it matches the reference net")
+    parser.add_argument("--with-viterbi", action="store_true",
+                        help="also score the offline Viterbi DP oracle (ViterbiExactRenderer)")
+    parser.add_argument("--no-video", action="store_true",
+                        help="skip writing side-by-side .mp4 renders")
+    parser.add_argument("--fp16", action="store_true",
+                        help="score GlyphNet via GraphRenderer(net, half=True) matching play.py and ab.py")
     args = parser.parse_args()
 
     net = load_net(args.net) if args.net else None
@@ -94,13 +198,14 @@ def main():
     lpips = Lpips()
     results = {"grid": f"{COLS}x{ROWS}", "clips": {}}
     for name in names:
-        # Stateful renderers carry frame-to-frame history, so each clip gets fresh ones.
-        methods = {**METHODS, "hysteresis": HysteresisRenderer(HYSTERESIS_TOL)}
+        methods = _instantiate_methods(METHODS)
+        if args.with_viterbi:
+            methods["viterbi"] = ViterbiExactRenderer()
         if net:
-            methods["net"] = NetRenderer(net)
+            methods["net"] = GraphRenderer(net, half=args.fp16) if args.fp16 else NetRenderer(net)
             if args.with_fast:
-                methods["net_fast"] = FastRenderer(load_net(args.net))
-        results["clips"][name] = evaluate(name, clips[name], args.out, lpips, methods)
+                methods["net_fast"] = FastRenderer(load_net(args.net), half=args.fp16)
+        results["clips"][name] = evaluate(name, clips[name], args.out, lpips, methods, write_video=not args.no_video)
         print(name, json.dumps(results["clips"][name]))
     (args.out / "results.json").write_text(json.dumps(results, indent=2))
 

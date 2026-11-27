@@ -2,7 +2,7 @@
 name = "aniterm"
 version = "0.0.1"
 requires-python = ">=3.12"
-dependencies = ["numpy", "pillow", "torch", "opencv-python-headless", "lpips"]
+dependencies = ["numpy", "pillow", "torch", "opencv-python-headless", "lpips", "pyte"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

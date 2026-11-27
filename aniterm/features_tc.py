@@ -1,24 +1,28 @@
-"""GlyphNet features on tensor cores (csrc/features_tc.cu): fast.features' outputs, faster, optionally in fp16."""
+"""GlyphNet features on tensor cores (csrc/features_tc.cu) and fused Oklab 2x2 alpha-blended solver."""
 
 import ctypes
 import functools
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from aniterm.fast import FEATURES, N_GLYPHS, check, check_image, stream
-from aniterm.glyphs import CELL_H, CELL_W, MASKS
+from aniterm.glyphs import ALPHA_MASKS, CELL_H, CELL_W, MASKS
 
 KERNEL_LIBRARY = Path(__file__).with_name("_features_tc.so")
 K_PAD, TILE = 80, 16  # the kernel's pixel and glyph padding to WMMA tile sizes
+_OKLAB_TC_CACHE = {}
 
 
 @functools.cache
 def library():
-    """The C-ABI kernel from csrc/features_tc.cu; build it with `make`."""
+    """The C-ABI kernels from csrc/features_tc.cu; build it with `make`."""
     lib = ctypes.CDLL(str(KERNEL_LIBRARY))
     pointer, integer = ctypes.c_void_p, ctypes.c_int
-    lib.aniterm_features_tc.argtypes = [pointer] * 5 + [integer] + [pointer] * 2 + [integer] * 4 + [pointer]
+    lib.aniterm_features_tc.argtypes = [pointer] * 5 + [integer] + [pointer] * 2 + [integer] * 5 + [pointer]
+    lib.aniterm_oklab_solve.argtypes = [pointer] * 6 + [integer] + [pointer] * 3 + [integer] * 3 + [pointer]
+    lib.aniterm_oklab_solve_tc.argtypes = [pointer] * 6 + [integer] + [pointer] * 3 + [integer] * 3 + [pointer]
     if N_GLYPHS > lib.aniterm_features_tc_max_glyphs():
         raise ValueError(f"{N_GLYPHS} glyphs exceed the kernel's limit of {lib.aniterm_features_tc_max_glyphs()}")
     return lib
@@ -36,9 +40,38 @@ def tc_masks(device, masks=MASKS):
     return padded, flat.sum(1, dtype=torch.int32)
 
 
-def features_tc(cur, prev, shown, masks, n_in, half_features=False):
+def oklab_masks(device, masks=ALPHA_MASKS):
+    """Precomputed float32 (alpha_masks (G, 72), a, b, c, inv_det) on device for aniterm_oklab_solve."""
+    arr = np.ascontiguousarray(masks.reshape(len(masks), -1), dtype=np.float32)
+    m = torch.from_numpy(arr).to(device)
+    a = (m * m).sum(1).contiguous()
+    b = (m * (1.0 - m)).sum(1).contiguous()
+    c = ((1.0 - m) ** 2).sum(1).contiguous()
+    det = a * c - b * b
+    inv_det = torch.where(det > 1e-6, 1.0 / det, torch.zeros_like(det)).contiguous()
+    return m, a, b, c, inv_det
+
+
+def _pack_oklab_tc_masks(alpha_masks):
+    glyphs = alpha_masks.shape[0]
+    padded = padded_glyphs(glyphs)
+    out = torch.zeros(2, padded, K_PAD, dtype=torch.float16, device=alpha_masks.device)
+    m_hi = alpha_masks.half()
+    out[0, :glyphs, :alpha_masks.shape[1]] = m_hi
+    out[1, :glyphs, :alpha_masks.shape[1]] = (alpha_masks - m_hi.float()).half()
+    return out.contiguous()
+
+
+def oklab_tc_masks(device, masks=ALPHA_MASKS):
+    """Precomputed fp16 hi+lo masks (2, padded_glyphs, 80) on device for WMMA Tensor-Core Oklab solver."""
+    arr = np.ascontiguousarray(masks.reshape(len(masks), -1), dtype=np.float32)
+    return _pack_oklab_tc_masks(torch.from_numpy(arr).to(device))
+
+
+def features_tc(cur, prev, shown, masks, n_in, half_features=False, rmse_mode=False, out_feats=None,
+                out_relative=None):
     """Net input (N, 648 + glyphs, rows, cols) in channels-last storage (fp16 if half_features, else fp32) and
-    relative glyph errors (N, rows, cols, glyphs) fp32, from tc_masks' masks and counts; glyphs must be even, 2..512."""
+    relative glyph errors (N, rows, cols, glyphs) fp32; supports any 2 <= glyphs <= 512."""
     for t in (cur, prev, shown):
         check_image(t)
     if prev.shape != cur.shape or shown.shape != cur.shape:
@@ -52,9 +85,52 @@ def features_tc(cur, prev, shown, masks, n_in, half_features=False):
     n, h, w, _ = cur.shape
     cells = (n, h // CELL_H, w // CELL_W)
     dtype = torch.float16 if half_features else torch.float32
-    feats = torch.empty(*cells, FEATURES - N_GLYPHS + glyphs, dtype=dtype, device=cur.device)
-    relative = torch.empty(*cells, glyphs, device=cur.device)
+    feats_shape = (*cells, FEATURES - N_GLYPHS + glyphs)
+    rel_shape = (*cells, glyphs)
+    feats = out_feats if out_feats is not None else torch.empty(feats_shape, dtype=dtype, device=cur.device)
+    relative = out_relative if out_relative is not None else torch.empty(rel_shape, dtype=torch.float32,
+                                                                         device=cur.device)
     check(library().aniterm_features_tc(cur.data_ptr(), prev.data_ptr(), shown.data_ptr(), masks.data_ptr(),
                                         n_in.data_ptr(), glyphs, feats.data_ptr(), relative.data_ptr(), n, h, w,
-                                        int(half_features), stream()))
+                                        int(half_features), int(rmse_mode), stream()))
     return feats.permute(0, 3, 1, 2), relative
+
+
+def oklab_solve(cur, alpha_masks, a, b, c, inv_det, return_errors=False, out_relative=None, out_stats=None,
+                masks_fp16=None):
+    """Fused WMMA Tensor-Core CUDA Oklab 2x2 least-squares solver: returns (relative (N, R, C, G), stats (N, R, C, 3))
+    where stats holds [min_rmse, std_rmse, gap_to_2nd], or (relative, stats, errors) when return_errors=True."""
+    check_image(cur)
+    glyphs = alpha_masks.shape[0]
+    if not (alpha_masks.is_cuda and alpha_masks.dtype == torch.float32 and alpha_masks.is_contiguous()
+            and alpha_masks.shape == (glyphs, CELL_H * CELL_W)):
+        raise ValueError(f"expected contiguous float32 CUDA alpha_masks ({glyphs}, {CELL_H * CELL_W})")
+    for vec, name in ((a, "a"), (b, "b"), (c, "c"), (inv_det, "inv_det")):
+        if not (vec.is_cuda and vec.dtype == torch.float32 and vec.is_contiguous() and vec.shape == (glyphs,)):
+            raise ValueError(f"expected contiguous float32 CUDA {name} ({glyphs},)")
+    if masks_fp16 is None:
+        key = (alpha_masks.data_ptr(), glyphs, str(alpha_masks.device))
+        cached = _OKLAB_TC_CACHE.get(key)
+        if cached is not None and cached[0] is alpha_masks:
+            masks_fp16 = cached[1]
+        else:
+            masks_fp16 = _pack_oklab_tc_masks(alpha_masks)
+            if len(_OKLAB_TC_CACHE) >= 8:
+                _OKLAB_TC_CACHE.clear()
+            _OKLAB_TC_CACHE[key] = (alpha_masks, masks_fp16)
+    elif not (masks_fp16.is_cuda and masks_fp16.dtype == torch.float16 and masks_fp16.is_contiguous()
+              and masks_fp16.shape == (2, padded_glyphs(glyphs), K_PAD)):
+        raise ValueError(f"expected contiguous float16 CUDA masks_fp16 {(2, padded_glyphs(glyphs), K_PAD)}")
+
+    n, h, w, _ = cur.shape
+    cells = (n, h // CELL_H, w // CELL_W)
+    relative = (out_relative if out_relative is not None
+                else torch.empty(*cells, glyphs, dtype=torch.float32, device=cur.device))
+    stats = (out_stats if out_stats is not None
+             else torch.empty(*cells, 3, dtype=torch.float32, device=cur.device))
+    errors = torch.empty(*cells, glyphs, dtype=torch.float32, device=cur.device) if return_errors else None
+    err_ptr = errors.data_ptr() if errors is not None else 0
+    check(library().aniterm_oklab_solve_tc(cur.data_ptr(), masks_fp16.data_ptr(), a.data_ptr(), b.data_ptr(),
+                                           c.data_ptr(), inv_det.data_ptr(), glyphs, relative.data_ptr(),
+                                           stats.data_ptr(), err_ptr, n, h, w, stream()))
+    return (relative, stats, errors) if return_errors else (relative, stats)

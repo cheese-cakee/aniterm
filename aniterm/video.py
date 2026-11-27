@@ -8,7 +8,8 @@ import numpy as np
 def read_frames(path, start, duration, width, height):
     """Yield (height, width, 3) uint8 frames from path[start : start + duration] seconds."""
     cmd = ["ffmpeg", "-v", "error", "-ss", str(start), "-t", str(duration), "-i", str(path),
-           "-vf", f"scale={width}:{height}:flags=area", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+           "-vf", f"scale={width}:{height}:flags=area+accurate_rnd+full_chroma_int",
+           "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     frame_bytes = width * height * 3
     with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
         while chunk := proc.stdout.read(frame_bytes):
@@ -25,7 +26,9 @@ class VideoWriter:
     def __init__(self, path, width, height, fps):
         cmd = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
                "-s", f"{width}x{height}", "-r", str(fps), "-i", "-",
-               "-c:v", "libx264", "-crf", "10", "-pix_fmt", "yuv444p", str(path)]
+               "-c:v", "libx264", "-crf", "10", "-pix_fmt", "yuv444p",
+               "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+               str(path)]
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
 
     def write(self, frame):

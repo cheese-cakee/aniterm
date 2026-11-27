@@ -7,10 +7,11 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from torch import nn
 
 from aniterm.cells import Cells
-from aniterm.glyphs import CELL_H, CELL_W, MASKS
-from aniterm.net import COLOUR_RANGE
+from aniterm.glyphs import ALPHA_MASKS, CELL_H, CELL_W, MASKS
+from aniterm.net import COLOUR_RANGE, KEEP_MAX
 
 KERNEL_LIBRARY = Path(__file__).with_name("_glyph_kernels.so")
 N_GLYPHS, FEATURES = len(MASKS), 3 * MASKS[0].size * 3 + len(MASKS)
@@ -22,8 +23,37 @@ def library():
     lib = ctypes.CDLL(str(KERNEL_LIBRARY))
     pointer, integer, real = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
     lib.aniterm_features.argtypes = [pointer] * 4 + [integer] + [pointer] * 2 + [integer] * 3 + [pointer]
-    lib.aniterm_pick.argtypes = ([pointer, pointer, integer] + [pointer] * 8 + [integer, real, real] + [pointer] * 4
-                                 + [integer] * 3 + [pointer])
+    lib.aniterm_pick.argtypes = (
+        [pointer, pointer, integer, pointer, integer, pointer, pointer, integer, pointer, integer]
+        + [pointer] * 4
+        + [integer, real, real]
+        + [pointer] * 4
+        + [integer] * 3
+        + [pointer]
+    )
+    lib.aniterm_pick_oklab.argtypes = (
+        [pointer, pointer, integer, pointer, integer, integer, pointer, pointer, integer, pointer, integer]
+        + [pointer] * 8
+        + [integer, real]
+        + [pointer] * 6
+        + [integer] * 3
+        + [pointer]
+    )
+    lib.aniterm_pick_oklab_fused.argtypes = (
+        [pointer, pointer, integer, pointer, integer, pointer, integer, integer]
+        + [pointer, pointer, integer, pointer, integer]
+        + [pointer] * 8
+        + [integer, real]
+        + [pointer] * 6
+        + [integer] * 3
+        + [pointer]
+    )
+    lib.aniterm_pack_pix9.argtypes = [pointer] * 4 + [integer] * 4 + [pointer]
+    lib.aniterm_pixel_enc0.argtypes = [pointer] * 5 + [integer, pointer] + [integer] * 5 + [pointer]
+    lib.aniterm_oklab_apply_render.argtypes = (
+        [pointer] * 4 + [integer, integer, pointer, integer] + [pointer] * 7 + [integer] * 3 + [pointer]
+    )
+    lib.aniterm_render_shown.argtypes = [pointer] * 4 + [integer, pointer] + [integer] * 3 + [pointer]
     if N_GLYPHS > lib.aniterm_max_glyphs():
         raise ValueError(f"{N_GLYPHS} glyphs exceed the kernels' limit of {lib.aniterm_max_glyphs()}")
     return lib
@@ -45,6 +75,11 @@ def stream():
     return ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
 
 
+def _check_float_or_half(t, shape, name):
+    if not (t.is_cuda and t.is_contiguous() and t.dtype in (torch.float16, torch.float32) and t.shape == shape):
+        raise ValueError(f"expected contiguous float16 or float32 CUDA {name} {shape}, got {tuple(t.shape)} {t.dtype}")
+
+
 def features(cur, prev, shown, bits):
     """Net input (N, 648 + glyphs, rows, cols) in channels-last storage and relative glyph errors
     (N, rows, cols, glyphs)."""
@@ -52,40 +87,271 @@ def features(cur, prev, shown, bits):
         check_image(t)
     if prev.shape != cur.shape or shown.shape != cur.shape:
         raise ValueError("images must have the same shape")
+    glyphs = int(bits.shape[0])
     n, h, w, _ = cur.shape
-    feats = torch.empty(n, h // CELL_H, w // CELL_W, FEATURES, device=cur.device)
-    relative = torch.empty(n, h // CELL_H, w // CELL_W, N_GLYPHS, device=cur.device)
-    check(library().aniterm_features(cur.data_ptr(), prev.data_ptr(), shown.data_ptr(), bits.data_ptr(), N_GLYPHS,
+    feats_ch = 3 * MASKS[0].size * 3 + glyphs
+    feats = torch.empty(n, h // CELL_H, w // CELL_W, feats_ch, device=cur.device)
+    relative = torch.empty(n, h // CELL_H, w // CELL_W, glyphs, device=cur.device)
+    check(library().aniterm_features(cur.data_ptr(), prev.data_ptr(), shown.data_ptr(), bits.data_ptr(), glyphs,
                                      feats.data_ptr(), relative.data_ptr(), n, h, w, stream()))
     return feats.permute(0, 3, 1, 2), relative
 
 
-def pick(cur, head, colour_head, relative, keep, hold, prev_glyph, prev_fg, prev_bg, bits, prior_scale, colour_range):
+def pick(cur, head, colour_head, relative, keep, hold, prev_glyph, prev_fg, prev_bg, bits, prior_scale, colour_range,
+         out=None):
     """Per cell: the argmax glyph (prev_glyph's logit raised by keep; -1 for none), its shifted least-squares fg and
-    bg, and the frame drawn from them; where hold > 0 (and there is a previous glyph) the previous cell, exactly."""
+    bg, and the frame drawn from them; where hold > 0 (and there is a previous glyph) the previous cell, exactly.
+    head, colour_head, keep, and hold may independently be float16 or float32."""
     check_image(cur)
     n, h, w, _ = cur.shape
     cells = (n, h // CELL_H, w // CELL_W)
-    if not (head.is_contiguous() and head.dtype in (torch.float16, torch.float32) and head.shape == (*cells, N_GLYPHS)):
-        raise ValueError(f"expected a contiguous float16 or float32 glyph head {(*cells, N_GLYPHS)}")
-    for t, channels in ((colour_head, 6), (relative, N_GLYPHS), (keep[..., None], 1), (hold[..., None], 1)):
-        if not (t.is_contiguous() and t.dtype == torch.float32 and t.shape == (*cells, channels)):
-            raise ValueError(f"expected contiguous float32 {(*cells, channels)}, got {tuple(t.shape)}")
+    glyphs = int(head.shape[-1])
+    if glyphs <= 0 or glyphs > int(bits.shape[0]):
+        raise ValueError(f"glyph head count {glyphs} out of range for bits table of size {bits.shape[0]}")
+    _check_float_or_half(head, (*cells, glyphs), "glyph head")
+    _check_float_or_half(colour_head, (*cells, 6), "colour head")
+    _check_float_or_half(keep, cells, "keep")
+    _check_float_or_half(hold, cells, "hold")
+    if not (relative.is_cuda and relative.is_contiguous() and relative.dtype == torch.float32
+            and relative.shape == (*cells, glyphs)):
+        raise ValueError(f"expected contiguous float32 {(*cells, glyphs)}, got {tuple(relative.shape)}")
     if not (prev_glyph.is_contiguous() and prev_glyph.dtype == torch.int64 and prev_glyph.shape == cells):
         raise ValueError(f"expected contiguous int64 previous glyphs {cells}")
     for t in (prev_fg, prev_bg):
         if not (t.is_contiguous() and t.dtype == torch.uint8 and t.shape == (*cells, 3)):
             raise ValueError(f"expected contiguous uint8 previous colours {(*cells, 3)}")
-    glyph = torch.empty(cells, dtype=torch.int64, device=cur.device)
-    fg = torch.empty(*cells, 3, dtype=torch.uint8, device=cur.device)
-    bg = torch.empty_like(fg)
-    shown = torch.empty_like(cur)
-    check(library().aniterm_pick(cur.data_ptr(), head.data_ptr(), int(head.dtype == torch.float16),
-                                 colour_head.data_ptr(), relative.data_ptr(), keep.data_ptr(), hold.data_ptr(),
-                                 prev_glyph.data_ptr(), prev_fg.data_ptr(), prev_bg.data_ptr(), bits.data_ptr(),
-                                 N_GLYPHS, prior_scale, colour_range, glyph.data_ptr(), fg.data_ptr(), bg.data_ptr(),
-                                 shown.data_ptr(), n, h, w, stream()))
+    if out is None:
+        glyph = torch.empty(cells, dtype=torch.int64, device=cur.device)
+        fg = torch.empty(*cells, 3, dtype=torch.uint8, device=cur.device)
+        bg = torch.empty_like(fg)
+        shown = torch.empty_like(cur)
+    else:
+        glyph, fg, bg, shown = out
+    check(library().aniterm_pick(
+        cur.data_ptr(),
+        head.data_ptr(), int(head.dtype == torch.float16),
+        colour_head.data_ptr(), int(colour_head.dtype == torch.float16),
+        relative.data_ptr(),
+        keep.data_ptr(), int(keep.dtype == torch.float16),
+        hold.data_ptr(), int(hold.dtype == torch.float16),
+        prev_glyph.data_ptr(), prev_fg.data_ptr(), prev_bg.data_ptr(), bits.data_ptr(),
+        glyphs, prior_scale, colour_range,
+        glyph.data_ptr(), fg.data_ptr(), bg.data_ptr(), shown.data_ptr(),
+        n, h, w, stream(),
+    ))
     return glyph, fg, bg, shown
+
+
+def pick_oklab(cur, head, relative, keep, hold, prev_glyph, prev_fg, prev_bg, alpha_masks, a, b, c, inv_det,
+               prior_scale, colour_shift=None, shift_mode=0, return_lab=False, out=None):
+    """Per cell: argmax glyph (with keep & hold), exact 2x2 Oklab fg_lab/bg_lab for the chosen glyph, optional
+    Oklab colour shift, oklab_to_srgb uint8 fg/bg, and alpha-blended uint8 shown."""
+    check_image(cur)
+    n, h, w, _ = cur.shape
+    cells = (n, h // CELL_H, w // CELL_W)
+    glyphs = alpha_masks.shape[0]
+    _check_float_or_half(head, (*cells, glyphs), "glyph head")
+    _check_float_or_half(keep, cells, "keep")
+    _check_float_or_half(hold, cells, "hold")
+    if colour_shift is not None:
+        _check_float_or_half(colour_shift, (*cells, 6), "colour_shift")
+    if not (relative.is_cuda and relative.is_contiguous() and relative.dtype == torch.float32
+            and relative.shape == (*cells, glyphs)):
+        raise ValueError(f"expected contiguous float32 {(*cells, glyphs)}, got {tuple(relative.shape)}")
+    if not (prev_glyph.is_contiguous() and prev_glyph.dtype == torch.int64 and prev_glyph.shape == cells):
+        raise ValueError(f"expected contiguous int64 previous glyphs {cells}")
+    for t in (prev_fg, prev_bg):
+        if not (t.is_contiguous() and t.dtype == torch.uint8 and t.shape == (*cells, 3)):
+            raise ValueError(f"expected contiguous uint8 previous colours {(*cells, 3)}")
+
+    if out is None:
+        glyph = torch.empty(cells, dtype=torch.int64, device=cur.device)
+        fg = torch.empty(*cells, 3, dtype=torch.uint8, device=cur.device)
+        bg = torch.empty_like(fg)
+        shown = torch.empty_like(cur)
+        fg_lab = torch.empty(*cells, 3, dtype=torch.float32, device=cur.device) if return_lab else None
+        bg_lab = torch.empty(*cells, 3, dtype=torch.float32, device=cur.device) if return_lab else None
+    else:
+        glyph, fg, bg, shown = out[:4]
+        fg_lab = out[4] if len(out) > 4 else None
+        bg_lab = out[5] if len(out) > 5 else None
+
+    shift_ptr = colour_shift.data_ptr() if colour_shift is not None else 0
+    shift_half = int(colour_shift.dtype == torch.float16) if colour_shift is not None else 0
+    fg_ptr = fg.data_ptr() if fg is not None else 0
+    bg_ptr = bg.data_ptr() if bg is not None else 0
+    shown_ptr = shown.data_ptr() if shown is not None else 0
+    fg_lab_ptr = fg_lab.data_ptr() if fg_lab is not None else 0
+    bg_lab_ptr = bg_lab.data_ptr() if bg_lab is not None else 0
+
+    check(library().aniterm_pick_oklab(
+        cur.data_ptr(),
+        head.data_ptr(), int(head.dtype == torch.float16),
+        shift_ptr, shift_half, int(shift_mode),
+        relative.data_ptr(),
+        keep.data_ptr(), int(keep.dtype == torch.float16),
+        hold.data_ptr(), int(hold.dtype == torch.float16),
+        prev_glyph.data_ptr(), prev_fg.data_ptr(), prev_bg.data_ptr(),
+        alpha_masks.data_ptr(), a.data_ptr(), b.data_ptr(), c.data_ptr(), inv_det.data_ptr(),
+        glyphs, prior_scale,
+        glyph.data_ptr(), fg_ptr, bg_ptr, shown_ptr, fg_lab_ptr, bg_lab_ptr,
+        n, h, w, stream(),
+    ))
+    if return_lab or (out is not None and len(out) > 4):
+        return glyph, fg, bg, shown, fg_lab, bg_lab
+    return glyph, fg, bg, shown
+
+
+def pack_pix9(cur, prev, shown, half_out=False, out=None):
+    """Fused uint8 (cur, prev, shown) -> 9-ch channels-last (N, 9, H, W) view for GlyphNet v2 pixel_enc."""
+    for t in (cur, prev, shown):
+        check_image(t)
+    if prev.shape != cur.shape or shown.shape != cur.shape:
+        raise ValueError("images must have the same shape")
+    n, h, w, _ = cur.shape
+    dtype = torch.float16 if half_out else torch.float32
+    if out is None:
+        out = torch.empty(n, h, w, 9, dtype=dtype, device=cur.device)
+    elif not (out.is_cuda and out.is_contiguous() and out.dtype == dtype and out.shape == (n, h, w, 9)):
+        raise ValueError(f"expected contiguous CUDA {(n, h, w, 9)} {dtype} out, got {tuple(out.shape)} {out.dtype}")
+    check(library().aniterm_pack_pix9(
+        cur.data_ptr(), prev.data_ptr(), shown.data_ptr(), out.data_ptr(), n, h, w, int(half_out), stream(),
+    ))
+    return out.permute(0, 3, 1, 2)
+
+
+def pack_enc0_weight(conv):
+    """Pre-pack pixel_enc[0] Conv2d(9, out_ch, (3,3), (3,3)) weight to (padded_out_ch, 96) fp16 for WMMA."""
+    out_ch = conv.out_channels
+    padded_oc = -(-out_ch // 16) * 16
+    w = conv.weight.detach().permute(0, 2, 3, 1).contiguous().reshape(out_ch, 81).to(torch.float16)
+    w_pad = torch.zeros(padded_oc, 96, dtype=torch.float16, device=w.device)
+    w_pad[:out_ch, :81] = w
+    return w_pad.contiguous()
+
+
+def pixel_enc0(cur, prev, shown, weight_fp16, bias, out_ch, half_out=False, out=None):
+    """Fused uint8 (cur, prev, shown) -> 3x3 stride-3 Conv2d + SiLU returning channels-last (N, out_ch, H/3, W/3)."""
+    for t in (cur, prev, shown):
+        check_image(t)
+    if prev.shape != cur.shape or shown.shape != cur.shape:
+        raise ValueError("images must have the same shape")
+    n, h, w, _ = cur.shape
+    dtype = torch.float16 if half_out else torch.float32
+    ph, pw = h // 3, w // 3
+    if out is None:
+        out = torch.empty(n, ph, pw, out_ch, dtype=dtype, device=cur.device)
+    elif not (out.is_cuda and out.is_contiguous() and out.dtype == dtype and out.shape == (n, ph, pw, out_ch)):
+        raise ValueError(f"expected contiguous CUDA {(n, ph, pw, out_ch)} {dtype} out")
+    b_ptr = bias.data_ptr() if bias is not None else 0
+    b_half = int(bias.dtype == torch.float16) if bias is not None else 0
+    check(library().aniterm_pixel_enc0(
+        cur.data_ptr(), prev.data_ptr(), shown.data_ptr(),
+        weight_fp16.data_ptr(), b_ptr, b_half, out.data_ptr(),
+        n, h, w, out_ch, int(half_out), stream(),
+    ))
+    return out.permute(0, 3, 1, 2)
+
+
+def pick_oklab_fused(cur, spatial_emb, err_mod, mask_basis, relative, keep, hold, prev_glyph, prev_fg, prev_bg,
+                     alpha_masks, a, b, c, inv_det, prior_scale, return_lab=False, out=None):
+    """Fused v2 head matmul + argmax glyph (with keep & hold) + exact 2x2 Oklab fg_lab/bg_lab (no base tensor)."""
+    check_image(cur)
+    n, h, w, _ = cur.shape
+    cells = (n, h // CELL_H, w // CELL_W)
+    basis_dim, glyphs = mask_basis.shape
+    if glyphs != alpha_masks.shape[0]:
+        raise ValueError(f"mask_basis glyphs {glyphs} != alpha_masks glyphs {alpha_masks.shape[0]}")
+    _check_float_or_half(spatial_emb, (*cells, basis_dim), "spatial_emb")
+    _check_float_or_half(err_mod, (*cells, 2), "err_mod")
+    _check_float_or_half(mask_basis, (basis_dim, glyphs), "mask_basis")
+    _check_float_or_half(keep, cells, "keep")
+    _check_float_or_half(hold, cells, "hold")
+    if not (relative.is_cuda and relative.is_contiguous() and relative.dtype == torch.float32
+            and relative.shape == (*cells, glyphs)):
+        raise ValueError(f"expected contiguous float32 {(*cells, glyphs)}, got {tuple(relative.shape)}")
+    if not (prev_glyph.is_contiguous() and prev_glyph.dtype == torch.int64 and prev_glyph.shape == cells):
+        raise ValueError(f"expected contiguous int64 previous glyphs {cells}")
+    for t in (prev_fg, prev_bg):
+        if not (t.is_contiguous() and t.dtype == torch.uint8 and t.shape == (*cells, 3)):
+            raise ValueError(f"expected contiguous uint8 previous colours {(*cells, 3)}")
+
+    if out is None:
+        glyph = torch.empty(cells, dtype=torch.int64, device=cur.device)
+        fg = torch.empty(*cells, 3, dtype=torch.uint8, device=cur.device)
+        bg = torch.empty_like(fg)
+        shown = torch.empty_like(cur)
+        fg_lab = torch.empty(*cells, 3, dtype=torch.float32, device=cur.device) if return_lab else None
+        bg_lab = torch.empty(*cells, 3, dtype=torch.float32, device=cur.device) if return_lab else None
+    else:
+        glyph, fg, bg, shown = out[:4]
+        fg_lab = out[4] if len(out) > 4 else None
+        bg_lab = out[5] if len(out) > 5 else None
+
+    fg_ptr = fg.data_ptr() if fg is not None else 0
+    bg_ptr = bg.data_ptr() if bg is not None else 0
+    shown_ptr = shown.data_ptr() if shown is not None else 0
+    fg_lab_ptr = fg_lab.data_ptr() if fg_lab is not None else 0
+    bg_lab_ptr = bg_lab.data_ptr() if bg_lab is not None else 0
+
+    check(library().aniterm_pick_oklab_fused(
+        cur.data_ptr(),
+        spatial_emb.data_ptr(), int(spatial_emb.dtype == torch.float16),
+        err_mod.data_ptr(), int(err_mod.dtype == torch.float16),
+        mask_basis.data_ptr(), int(mask_basis.dtype == torch.float16), basis_dim,
+        relative.data_ptr(),
+        keep.data_ptr(), int(keep.dtype == torch.float16),
+        hold.data_ptr(), int(hold.dtype == torch.float16),
+        prev_glyph.data_ptr(), prev_fg.data_ptr(), prev_bg.data_ptr(),
+        alpha_masks.data_ptr(), a.data_ptr(), b.data_ptr(), c.data_ptr(), inv_det.data_ptr(),
+        glyphs, prior_scale,
+        glyph.data_ptr(), fg_ptr, bg_ptr, shown_ptr, fg_lab_ptr, bg_lab_ptr,
+        n, h, w, stream(),
+    ))
+    if return_lab or (out is not None and len(out) > 4):
+        return glyph, fg, bg, shown, fg_lab, bg_lab
+    return glyph, fg, bg, shown
+
+
+def oklab_apply_render(glyph, fg_lab, bg_lab, d_lab, hold, prev_glyph, prev_fg, prev_bg, alpha_masks, shift_mode=0,
+                       out=None):
+    """Apply Oklab (d_fg, d_bg) deltas to (fg_lab, bg_lab), honour hold > 0, convert to uint8, and alpha-blend shown."""
+    n, rows, cols = glyph.shape
+    h, w = rows * CELL_H, cols * CELL_W
+    if d_lab is not None:
+        _check_float_or_half(d_lab, (n, rows, cols, 6), "d_lab")
+    _check_float_or_half(hold, (n, rows, cols), "hold")
+    if out is None:
+        fg = torch.empty(n, rows, cols, 3, dtype=torch.uint8, device=glyph.device)
+        bg = torch.empty_like(fg)
+        shown = torch.empty(n, h, w, 3, dtype=torch.uint8, device=glyph.device)
+    else:
+        fg, bg, shown = out
+    d_ptr = d_lab.data_ptr() if d_lab is not None else 0
+    d_half = int(d_lab.dtype == torch.float16) if d_lab is not None else 0
+    check(library().aniterm_oklab_apply_render(
+        glyph.data_ptr(), fg_lab.data_ptr(), bg_lab.data_ptr(),
+        d_ptr, d_half, int(shift_mode),
+        hold.data_ptr(), int(hold.dtype == torch.float16),
+        prev_glyph.data_ptr(), prev_fg.data_ptr(), prev_bg.data_ptr(),
+        alpha_masks.data_ptr(),
+        fg.data_ptr(), bg.data_ptr(), shown.data_ptr(),
+        n, h, w, stream(),
+    ))
+    return fg, bg, shown
+
+
+def render_shown_gpu(glyph, fg, bg, masks, shown=None, alpha=False):
+    """Re-draw uint8 shown (N, H, W, 3) on GPU from (glyph, fg, bg)."""
+    n, rows, cols = glyph.shape
+    h, w = rows * CELL_H, cols * CELL_W
+    if shown is None:
+        shown = torch.empty(n, h, w, 3, dtype=torch.uint8, device=glyph.device)
+    check(library().aniterm_render_shown(
+        glyph.data_ptr(), fg.data_ptr(), bg.data_ptr(), masks.data_ptr(), int(alpha),
+        shown.data_ptr(), n, h, w, stream(),
+    ))
+    return shown
 
 
 def glyph_bits(device):
@@ -97,36 +363,254 @@ def glyph_bits(device):
     return torch.from_numpy(bits.astype(np.uint32).view(np.int32)).to(device)
 
 
+class _V1Heads(nn.Module):
+    """V1 conv backbone + heads bundled for optional torch.compile."""
+
+    def __init__(self, net):
+        super().__init__()
+        self.stem = net.stem
+        self.blocks = net.blocks
+        self.glyph_head = net.glyph_head
+        self.colour_head = net.colour_head
+        self.keep_head = net.keep_head
+        self.hold_head = net.hold_head
+
+    def forward(self, feats):
+        hidden = self.blocks(self.stem(feats))
+        head = self.glyph_head(hidden).permute(0, 2, 3, 1).contiguous()
+        colour = self.colour_head(hidden).permute(0, 2, 3, 1).contiguous()
+        keep = torch.nn.functional.softplus(self.keep_head(hidden))[:, 0].contiguous()
+        hold = self.hold_head(hidden)[:, 0].contiguous()
+        return head, colour, keep, hold
+
+
+class _V2Backbone(nn.Module):
+    """V2 pixel encoder + ConvNeXt + ConvGRU + small per-cell heads (no 414-ch logit tensor materialized)."""
+
+    def __init__(self, net, fused_enc0=False):
+        super().__init__()
+        self.fused_enc0 = fused_enc0
+        self.pixel_enc = net.pixel_enc[2] if fused_enc0 else net.pixel_enc
+        self.cell_proj = net.cell_proj
+        self.blocks = net.blocks
+        self.gru = net.gru
+        self.glyph_spatial_head = net.glyph_spatial_head
+        self.err_mod_head = net.err_mod_head
+        self.keep_head = net.keep_head
+        self.hold_head = net.hold_head
+
+    def forward(self, enc_in, stats, prev_glyph, age, state, relative):
+        dtype = self.cell_proj.weight.dtype
+        enc = self.pixel_enc(enc_in)
+        prev_rel = relative.gather(-1, prev_glyph.clamp(min=0)[..., None])[..., 0]
+        prev_rel = torch.where(prev_glyph >= 0, prev_rel, torch.zeros_like(prev_rel))
+        prev_rel_feat = (prev_rel.clamp(max=10.0) / 5.0).to(dtype)
+        age_feat = (torch.log1p(age.to(torch.float32).clamp(min=0.0)) / 3.0).to(dtype)
+        summary = torch.stack(
+            [stats[..., 0].to(dtype) * 10.0, stats[..., 1].to(dtype) * 10.0, stats[..., 2].to(dtype) * 10.0,
+             prev_rel_feat, age_feat],
+            dim=1,
+        )
+        x = self.blocks(self.cell_proj(torch.cat([enc, summary], dim=1)))
+        hidden = self.gru(x, state)
+        spatial_emb = self.glyph_spatial_head(hidden).permute(0, 2, 3, 1).contiguous()
+        err_mod = self.err_mod_head(hidden).permute(0, 2, 3, 1).contiguous()
+        keep = (KEEP_MAX * torch.sigmoid(self.keep_head(hidden)[:, 0])).contiguous()
+        hold = self.hold_head(hidden)[:, 0].contiguous()
+        return hidden, spatial_emb, err_mod, keep, hold
+
+
+class _V2Refine(nn.Module):
+    """V2 colour refinement head wrapper for optional torch.compile."""
+
+    def __init__(self, net):
+        super().__init__()
+        self.net = net
+
+    def forward(self, hidden, fg_lab, bg_lab):
+        return self.net.refine_colours_delta(hidden, fg_lab, bg_lab)
+
+
 class FastRenderer:
-    """NetRenderer on fused kernels: uint8 frames in, cells out, history kept on the GPU. half runs the network's
-    convolutions in fp16 (on a copy, so the caller's net is untouched); the kernels stay fp32."""
+    """NetRenderer on fused kernels: uint8 frames in, cells out, history kept on the GPU.
+    Always operates on a deep copy of `net` so the caller's network is never mutated in-place."""
 
-    def __init__(self, net, half=False):
-        self.net = copy.deepcopy(net).half() if half else net
+    def __init__(self, net, half=False, compile=False):
+        self.net = copy.deepcopy(net).eval()
+        if half:
+            self.net = self.net.half()
         self.net = self.net.to(memory_format=torch.channels_last)
+        self.version = int(getattr(self.net, "version", 1))
+        self.n_glyphs = int(getattr(self.net, "n_glyphs", N_GLYPHS))
         self.dtype = torch.float16 if half else torch.float32
-        self.device = next(net.parameters()).device
-        self.bits = glyph_bits(self.device)
+        self.device = next(self.net.parameters()).device
+        self.compile = bool(compile)
+        self.bits = glyph_bits(self.device)[:self.n_glyphs].contiguous()
         self.tc_masks = None  # built on first use: the tensor-core kernel's module imports this one
-        self.prior_scale = net.prior_scale.item()
+        self.oklab_tables = None
+        self.prior_scale = float(self.net.prior_scale.item())
         self.staging, self.prev = None, None
+        self._sync_hosts = None
 
-    def features(self, cur, prev_src, prev_shown):
+        if self.version == 1:
+            self._v1_heads = _V1Heads(self.net)
+            if self.compile:
+                self._v1_heads = torch.compile(self._v1_heads, mode="max-autotune-no-cudagraphs")
+        else:
+            from aniterm.features_tc import oklab_masks, oklab_tc_masks
+
+            self.oklab_tables = oklab_masks(self.device, ALPHA_MASKS[:self.n_glyphs])
+            self.oklab_tc_masks = oklab_tc_masks(self.device, ALPHA_MASKS[:self.n_glyphs])
+            self._v2_backbone = None
+            self._v2_refine = None
+            self._v2_compiled = None
+            self._enc0_w = None
+            self._enc0_b = None
+            self._enc0_out_ch = None
+            if (hasattr(self.net, "pixel_enc") and hasattr(self.net, "glyph_spatial_head")
+                    and hasattr(self.net, "mask_basis")):
+                pe = self.net.pixel_enc
+                fused_enc0 = (
+                    (self.dtype == torch.float16)
+                    and isinstance(pe, nn.Sequential) and len(pe) == 3
+                    and isinstance(pe[0], nn.Conv2d) and isinstance(pe[1], nn.SiLU)
+                    and pe[0].in_channels == 9 and pe[0].kernel_size == (3, 3)
+                    and pe[0].stride == (3, 3) and pe[0].padding == (0, 0) and pe[0].groups == 1
+                )
+                if fused_enc0:
+                    self._enc0_w = pack_enc0_weight(pe[0])
+                    self._enc0_b = pe[0].bias.detach().contiguous() if pe[0].bias is not None else None
+                    self._enc0_out_ch = pe[0].out_channels
+                self._v2_backbone = _V2Backbone(self.net, fused_enc0=fused_enc0)
+                self._v2_refine = _V2Refine(self.net) if hasattr(self.net, "refine_colours_delta") else None
+                if self.compile:
+                    self._v2_backbone = torch.compile(self._v2_backbone, mode="max-autotune-no-cudagraphs")
+                    if self._v2_refine is not None:
+                        self._v2_refine = torch.compile(self._v2_refine, mode="max-autotune-no-cudagraphs")
+            elif self.compile and hasattr(self.net, "forward_backbone"):
+                self._v2_compiled = torch.compile(self.net.forward_backbone, mode="max-autotune-no-cudagraphs")
+
+    def features(self, cur, prev_src, prev_shown, out_feats=None, out_relative=None):
         """Net input (fp16 when the net runs in fp16) and relative errors, from the tensor-core kernel."""
         from aniterm.features_tc import features_tc, tc_masks
 
         if self.tc_masks is None:
-            self.tc_masks = tc_masks(self.device)
-        return features_tc(cur, prev_src, prev_shown, *self.tc_masks, half_features=self.dtype == torch.float16)
+            self.tc_masks = tc_masks(self.device, MASKS[:self.n_glyphs])
+        return features_tc(
+            cur, prev_src, prev_shown, *self.tc_masks,
+            half_features=(self.dtype == torch.float16),
+            rmse_mode=(self.version >= 2),
+            out_feats=out_feats,
+            out_relative=out_relative,
+        )
 
     def heads(self, feats):
         """The net's glyph, colour, keep and hold heads, laid out per cell as the pick kernel reads them."""
-        hidden = self.net.blocks(self.net.stem(feats.to(self.dtype)))
-        head = self.net.glyph_head(hidden).permute(0, 2, 3, 1).contiguous()
-        colour = self.net.colour_head(hidden).permute(0, 2, 3, 1).float().contiguous()
-        keep = torch.nn.functional.softplus(self.net.keep_head(hidden).float())[:, 0].contiguous()
-        hold = self.net.hold_head(hidden).float()[:, 0].contiguous()
-        return head, colour, keep, hold
+        return self._v1_heads(feats.to(self.dtype))
+
+    def _run_v2_step(self, cur, prev_src, prev_shown, prev_glyph, prev_fg, prev_bg, state, age,
+                     out_pick=None, out_rel=None, out_stats=None, out_pix9=None, out_lab=None):
+        """Execute one GlyphNet v2 frame using fused Oklab TC solve + pack_pix9 + pick_oklab_fused."""
+        from aniterm.features_tc import oklab_solve
+
+        relative, stats = oklab_solve(
+            cur, *self.oklab_tables, out_relative=out_rel, out_stats=out_stats, masks_fp16=self.oklab_tc_masks,
+        )
+        if self._v2_backbone is not None:
+            if self._enc0_w is not None:
+                enc_in = pixel_enc0(
+                    cur, prev_src, prev_shown, self._enc0_w, self._enc0_b, self._enc0_out_ch,
+                    half_out=(self.dtype == torch.float16), out=out_pix9,
+                )
+            else:
+                enc_in = pack_pix9(cur, prev_src, prev_shown, half_out=(self.dtype == torch.float16), out=out_pix9)
+            hidden, spatial_emb, err_mod, keep, hold = self._v2_backbone(
+                enc_in, stats, prev_glyph, age, state, relative,
+            )
+            if self._v2_refine is not None:
+                if out_lab is not None:
+                    fg_lab, bg_lab = out_lab
+                else:
+                    fg_lab = torch.empty(*prev_glyph.shape, 3, dtype=torch.float32, device=self.device)
+                    bg_lab = torch.empty_like(fg_lab)
+                glyph_dst = out_pick[0] if out_pick else torch.empty(
+                    prev_glyph.shape, dtype=torch.int64, device=self.device,
+                )
+                glyph, _, _, _, fg_lab, bg_lab = pick_oklab_fused(
+                    cur, spatial_emb, err_mod, self.net.mask_basis, relative, keep, hold,
+                    prev_glyph, prev_fg, prev_bg, *self.oklab_tables, self.prior_scale,
+                    out=(glyph_dst, None, None, None, fg_lab, bg_lab), return_lab=True,
+                )
+                d_lab = self._v2_refine(hidden, fg_lab, bg_lab)
+                fg, bg, shown = oklab_apply_render(
+                    glyph, fg_lab, bg_lab, d_lab, hold, prev_glyph, prev_fg, prev_bg, self.oklab_tables[0],
+                    shift_mode=0, out=out_pick[1:4] if out_pick else None,
+                )
+            else:
+                glyph, fg, bg, shown = pick_oklab_fused(
+                    cur, spatial_emb, err_mod, self.net.mask_basis, relative, keep, hold,
+                    prev_glyph, prev_fg, prev_bg, *self.oklab_tables, self.prior_scale, out=out_pick,
+                )
+            next_age = torch.where(
+                (prev_glyph >= 0) & (hold > 0), age + 1.0, torch.zeros_like(age)
+            )
+            return glyph, fg, bg, shown, hidden, next_age
+
+        if hasattr(self.net, "forward_backbone"):
+            bb = self._v2_compiled if self._v2_compiled is not None else self.net.forward_backbone
+            prev_rel = relative.gather(-1, prev_glyph.clamp(min=0)[..., None])[..., 0]
+            prev_rel = torch.where(prev_glyph >= 0, prev_rel, torch.zeros_like(prev_rel))
+            img_dtype = self.dtype
+            scale_u8 = 1.0 / 255.0
+            hidden, head, keep, hold, next_state = bb(
+                cur.to(img_dtype).mul(scale_u8), prev_src.to(img_dtype).mul(scale_u8),
+                prev_shown.to(img_dtype).mul(scale_u8), stats, prev_rel, age, state, relative,
+            )
+            # forward_backbone already folds -prior_scale * relative into head, so pass prior_scale=0.0.
+            if hasattr(self.net, "refine_colours_delta"):
+                fg_lab, bg_lab = out_lab if out_lab is not None else (
+                    torch.empty(*prev_glyph.shape, 3, dtype=torch.float32, device=self.device),
+                    torch.empty(*prev_glyph.shape, 3, dtype=torch.float32, device=self.device),
+                )
+                glyph_dst = out_pick[0] if out_pick else torch.empty(
+                    prev_glyph.shape, dtype=torch.int64, device=self.device,
+                )
+                glyph, _, _, _, fg_lab, bg_lab = pick_oklab(
+                    cur, head, relative, keep, hold, prev_glyph, prev_fg, prev_bg, *self.oklab_tables,
+                    0.0, colour_shift=None,
+                    out=(glyph_dst, None, None, None, fg_lab, bg_lab),
+                    return_lab=True,
+                )
+                d_lab = self.net.refine_colours_delta(hidden, fg_lab, bg_lab)
+                fg, bg, shown = oklab_apply_render(
+                    glyph, fg_lab, bg_lab, d_lab, hold, prev_glyph, prev_fg, prev_bg, self.oklab_tables[0],
+                    shift_mode=0, out=out_pick[1:4] if out_pick else None,
+                )
+            else:
+                glyph, fg, bg, shown = pick_oklab(
+                    cur, head, relative, keep, hold, prev_glyph, prev_fg, prev_bg, *self.oklab_tables,
+                    0.0, out=out_pick,
+                )
+            next_age = torch.where(
+                (prev_glyph >= 0) & (hold > 0), age + 1.0, torch.zeros_like(age)
+            )
+            return glyph, fg, bg, shown, next_state, next_age
+
+        # Fallback for v2 nets that only implement forward_step(...)
+        cur_f = cur.float().div(255.0)
+        prev_f = prev_src.float().div(255.0)
+        shown_f = prev_shown.float().div(255.0)
+        pg_arg = prev_glyph if bool((prev_glyph >= 0).any()) else None
+        out = self.net.forward_step(cur_f, prev_f, shown_f, state=state, prev_glyph=pg_arg, age=age)
+        base, keep, hold = out[0], out[1], out[2]
+        next_state = out[5] if len(out) > 5 else state
+        # base already includes -prior_scale * relative, so pass prior_scale=0.0
+        glyph, fg, bg, shown = pick_oklab(
+            cur, base.contiguous(), relative, keep.contiguous(), hold.contiguous(),
+            prev_glyph, prev_fg, prev_bg, *self.oklab_tables, 0.0, out=out_pick,
+        )
+        next_age = torch.where((prev_glyph >= 0) & (hold > 0), age + 1.0, torch.zeros_like(age))
+        return glyph, fg, bg, shown, next_state, next_age
 
     def staging_buffer(self, shape):
         """The pinned host buffer the next frame is uploaded from; a reader can fill it in place."""
@@ -142,85 +626,211 @@ class FastRenderer:
         """Forget the previous frame, so the next one starts a new sequence."""
         self.prev = None
 
+    def _sync_host_buffers(self, rows, cols):
+        if self._sync_hosts is None or tuple(self._sync_hosts[0].shape) != (rows, cols):
+            self._sync_hosts = (
+                torch.empty(rows, cols, dtype=torch.int64).pin_memory(),
+                torch.empty(rows, cols, 3, dtype=torch.uint8).pin_memory(),
+                torch.empty(rows, cols, 3, dtype=torch.uint8).pin_memory(),
+            )
+        return self._sync_hosts
+
+    @torch.no_grad()
+    def sync_shown(self, shown_cells):
+        """Push the terminal's actual tolerance-snapped (glyph, fg, bg) back into GPU state and redraw prev_shown."""
+        if shown_cells is None or self.prev is None:
+            return
+        prev_src, prev_shown, prev_glyph, prev_fg, prev_bg = self.prev[:5]
+        rows, cols = prev_glyph.shape[1:]
+        if tuple(shown_cells.glyph.shape) != (rows, cols):
+            return
+        hg, hfg, hbg = self._sync_host_buffers(rows, cols)
+        np.copyto(hg.numpy(), shown_cells.glyph)
+        np.copyto(hfg.numpy(), shown_cells.fg)
+        np.copyto(hbg.numpy(), shown_cells.bg)
+        prev_glyph[0].copy_(hg, non_blocking=True)
+        prev_fg[0].copy_(hfg, non_blocking=True)
+        prev_bg[0].copy_(hbg, non_blocking=True)
+        masks = self.oklab_tables[0] if self.version == 2 else self.bits
+        render_shown_gpu(prev_glyph, prev_fg, prev_bg, masks, shown=prev_shown, alpha=(self.version == 2))
+
     @torch.no_grad()
     def render_staged(self):
         """Render the frame currently in the staging buffer."""
         cur = self.staging.to(self.device, non_blocking=True)[None]
         if self.prev is None:
-            # The first frame has no history: it stands in as its own previous frame and output, with no glyph.
             cells = (1, cur.shape[1] // CELL_H, cur.shape[2] // CELL_W)
             no_colours = torch.zeros(*cells, 3, dtype=torch.uint8, device=self.device)
-            self.prev = (cur, cur, torch.full(cells, -1, device=self.device), no_colours, no_colours)
-        prev_src, prev_shown, prev_glyph, prev_fg, prev_bg = self.prev
-        feats, relative = self.features(cur, prev_src, prev_shown)
-        head, colour, keep, hold = self.heads(feats)
-        glyph, fg, bg, shown = pick(cur, head, colour, relative, keep, hold, prev_glyph, prev_fg, prev_bg, self.bits,
-                                    self.prior_scale, COLOUR_RANGE)
-        self.prev = (cur, shown, glyph, fg, bg)
+            if self.version == 1:
+                self.prev = (cur, cur.clone(), torch.full(cells, -1, dtype=torch.int64, device=self.device),
+                             no_colours, no_colours.clone())
+            else:
+                width = getattr(self.net, "width", 64)
+                state = torch.zeros(1, width, cells[1], cells[2], dtype=self.dtype, device=self.device)
+                age = torch.zeros(*cells, dtype=torch.float32, device=self.device)
+                self.prev = (cur, cur.clone(), torch.full(cells, -1, dtype=torch.int64, device=self.device),
+                             no_colours, no_colours.clone(), state, age)
+        if self.version == 1:
+            prev_src, prev_shown, prev_glyph, prev_fg, prev_bg = self.prev
+            feats, relative = self.features(cur, prev_src, prev_shown)
+            head, colour, keep, hold = self.heads(feats)
+            glyph, fg, bg, shown = pick(cur, head, colour, relative, keep, hold, prev_glyph, prev_fg, prev_bg,
+                                        self.bits, self.prior_scale, COLOUR_RANGE)
+            self.prev = (cur, shown, glyph, fg, bg)
+        else:
+            prev_src, prev_shown, prev_glyph, prev_fg, prev_bg, state, age = self.prev
+            glyph, fg, bg, shown, next_state, next_age = self._run_v2_step(
+                cur, prev_src, prev_shown, prev_glyph, prev_fg, prev_bg, state, age
+            )
+            self.prev = (cur, shown, glyph, fg, bg, next_state, next_age)
         return Cells(glyph[0].cpu().numpy(), fg[0].cpu().numpy(), bg[0].cpu().numpy())
 
 
 class GraphRenderer(FastRenderer):
-    """FastRenderer recorded once as a CUDA graph and replayed per frame: one launch instead of dozens."""
+    """FastRenderer recorded as ping-pong dual CUDA graphs: eliminates all GPU-to-GPU state copies per frame."""
 
-    def __init__(self, net, half=False):
-        super().__init__(net, half)
-        self.graph, self.graph_shape, self.fresh = None, None, True
+    def __init__(self, net, half=False, compile=False):
+        super().__init__(net, half=half, compile=compile)
+        self.graph = None
+        self.graphs = None
+        self.graph_shape = None
+        self.fresh = True
+        self.buf = None
+        self.buf_idx = 0
 
     def reset(self):
         self.fresh = True
 
+    def _alloc_buf(self, h, w, rows, cols):
+        buf = {
+            "img": torch.empty(1, h, w, 3, dtype=torch.uint8, device=self.device),
+            "shown": torch.empty(1, h, w, 3, dtype=torch.uint8, device=self.device),
+            "glyph": torch.full((1, rows, cols), -1, dtype=torch.int64, device=self.device),
+            "fg": torch.zeros(1, rows, cols, 3, dtype=torch.uint8, device=self.device),
+            "bg": torch.zeros(1, rows, cols, 3, dtype=torch.uint8, device=self.device),
+        }
+        if self.version >= 2:
+            width = getattr(self.net, "width", 64)
+            buf["state"] = torch.zeros(1, width, rows, cols, dtype=self.dtype, device=self.device)
+            buf["age"] = torch.zeros(1, rows, cols, dtype=torch.float32, device=self.device)
+        return buf
+
+    def _step(self, src_idx, dst_idx):
+        """Upload, render from buf[src_idx] directly into buf[dst_idx] with zero state copies, and download."""
+        src, dst = self.buf[src_idx], self.buf[dst_idx]
+        dst["img"].copy_(self.staging[None], non_blocking=True)
+        if self.version == 1:
+            feats, relative = self.features(
+                dst["img"], src["img"], src["shown"],
+                out_feats=self._scratch_feats, out_relative=self._scratch_rel,
+            )
+            head, colour, keep, hold = self.heads(feats)
+            pick(
+                dst["img"], head, colour, relative, keep, hold,
+                src["glyph"], src["fg"], src["bg"],
+                self.bits, self.prior_scale, COLOUR_RANGE,
+                out=(dst["glyph"], dst["fg"], dst["bg"], dst["shown"]),
+            )
+        else:
+            _, _, _, _, next_state, next_age = self._run_v2_step(
+                dst["img"], src["img"], src["shown"],
+                src["glyph"], src["fg"], src["bg"], src["state"], src["age"],
+                out_pick=(dst["glyph"], dst["fg"], dst["bg"], dst["shown"]),
+                out_rel=self._scratch_rel,
+                out_stats=self._scratch_stats,
+                out_pix9=self._scratch_pix9,
+                out_lab=(self._scratch_fg_lab, self._scratch_bg_lab),
+            )
+            dst["state"].copy_(next_state)
+            dst["age"].copy_(next_age)
+        self.glyph_host.copy_(dst["glyph"][0], non_blocking=True)
+        self.fg_host.copy_(dst["fg"][0], non_blocking=True)
+        self.bg_host.copy_(dst["bg"][0], non_blocking=True)
+
     def capture(self):
-        """Allocate fixed buffers for the staging frame's size, warm up, and record one step as a graph."""
+        """Allocate ping-pong buffers for the staging frame's size, warm up, and record dual alternating graphs."""
         h, w, _ = self.staging.shape
         rows, cols = h // CELL_H, w // CELL_W
-        self.cur, self.prev_src, self.prev_shown = (
-            torch.empty(1, h, w, 3, dtype=torch.uint8, device=self.device) for _ in range(3))
-        self.prev_glyph = torch.full((1, rows, cols), -1, dtype=torch.int64, device=self.device)
-        self.prev_fg, self.prev_bg = (torch.zeros(1, rows, cols, 3, dtype=torch.uint8, device=self.device)
-                                      for _ in range(2))
+        self.buf = [self._alloc_buf(h, w, rows, cols) for _ in range(2)]
+        if self.version == 1:
+            v1_feats = 3 * MASKS[0].size * 3 + self.n_glyphs
+            self._scratch_feats = torch.empty(1, rows, cols, v1_feats, dtype=self.dtype, device=self.device)
+            self._scratch_rel = torch.empty(1, rows, cols, self.n_glyphs, dtype=torch.float32, device=self.device)
+        else:
+            glyphs = self.oklab_tables[0].shape[0]
+            self._scratch_rel = torch.empty(1, rows, cols, glyphs, dtype=torch.float32, device=self.device)
+            self._scratch_stats = torch.empty(1, rows, cols, 3, dtype=torch.float32, device=self.device)
+            if self._enc0_out_ch is not None:
+                self._scratch_pix9 = torch.empty(
+                    1, h // 3, w // 3, self._enc0_out_ch, dtype=self.dtype, device=self.device,
+                )
+            else:
+                self._scratch_pix9 = torch.empty(1, h, w, 9, dtype=self.dtype, device=self.device)
+            self._scratch_fg_lab = torch.empty(1, rows, cols, 3, dtype=torch.float32, device=self.device)
+            self._scratch_bg_lab = torch.empty(1, rows, cols, 3, dtype=torch.float32, device=self.device)
+
         self.glyph_host = torch.empty(rows, cols, dtype=torch.int64).pin_memory()
         self.fg_host = torch.empty(rows, cols, 3, dtype=torch.uint8).pin_memory()
         self.bg_host = torch.empty(rows, cols, 3, dtype=torch.uint8).pin_memory()
-        # Warm up on a side stream first: cuDNN picks its algorithms and allocates, which a capture cannot do.
+        self._sync_host_buffers(rows, cols)
+
+        # Warm up on a side stream: cuDNN and torch.compile finalize allocations and autotuning before capture.
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):
-            for _ in range(3):
-                self.step()
+            for i in range(4):
+                self._step(i & 1, (i & 1) ^ 1)
         torch.cuda.current_stream().wait_stream(side)
-        self.graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.graph):
-            self.step()
-        self.graph_shape, self.fresh = tuple(self.staging.shape), True
 
-    def step(self):
-        """Upload, render and download one frame using only the fixed buffers."""
-        self.cur.copy_(self.staging[None], non_blocking=True)
-        feats, relative = self.features(self.cur, self.prev_src, self.prev_shown)
-        head, colour, keep, hold = self.heads(feats)
-        glyph, fg, bg, shown = pick(self.cur, head, colour, relative, keep, hold, self.prev_glyph, self.prev_fg,
-                                    self.prev_bg, self.bits, self.prior_scale, COLOUR_RANGE)
-        self.prev_src.copy_(self.cur)
-        self.prev_shown.copy_(shown)
-        self.prev_glyph.copy_(glyph)
-        self.prev_fg.copy_(fg)
-        self.prev_bg.copy_(bg)
-        self.glyph_host.copy_(glyph[0], non_blocking=True)
-        self.fg_host.copy_(fg[0], non_blocking=True)
-        self.bg_host.copy_(bg[0], non_blocking=True)
+        g0 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g0):
+            self._step(0, 1)
+        g1 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g1, pool=g0.pool()):
+            self._step(1, 0)
+
+        self.graphs = (g0, g1)
+        self.graph = g0
+        self.graph_shape = tuple(self.staging.shape)
+        self.fresh = True
+        self.buf_idx = 0
+
+    @torch.no_grad()
+    def sync_shown(self, shown_cells):
+        """Update the active ping-pong buffer's (glyph, fg, bg, shown) in-place without invalidating graph pointers."""
+        if shown_cells is None or self.graphs is None or self.fresh:
+            return
+        b = self.buf[self.buf_idx]
+        rows, cols = b["glyph"].shape[1:]
+        if tuple(shown_cells.glyph.shape) != (rows, cols):
+            return
+        hg, hfg, hbg = self._sync_host_buffers(rows, cols)
+        np.copyto(hg.numpy(), shown_cells.glyph)
+        np.copyto(hfg.numpy(), shown_cells.fg)
+        np.copyto(hbg.numpy(), shown_cells.bg)
+        b["glyph"][0].copy_(hg, non_blocking=True)
+        b["fg"][0].copy_(hfg, non_blocking=True)
+        b["bg"][0].copy_(hbg, non_blocking=True)
+        masks = self.oklab_tables[0] if self.version == 2 else self.bits
+        render_shown_gpu(b["glyph"], b["fg"], b["bg"], masks, shown=b["shown"], alpha=(self.version == 2))
 
     @torch.no_grad()
     def render_staged(self):
-        if self.graph is None or self.graph_shape != tuple(self.staging.shape):
+        if self.graphs is None or self.graph_shape != tuple(self.staging.shape):
             self.capture()
         if self.fresh:
-            # The first frame has no history, so it stands in as its own previous frame and output.
-            self.prev_src.copy_(self.staging[None])
-            self.prev_shown.copy_(self.staging[None])
-            self.prev_glyph.fill_(-1)
+            # First frame has no history, so it stands in as its own previous frame and output in buf[buf_idx].
+            b = self.buf[self.buf_idx]
+            b["img"].copy_(self.staging[None], non_blocking=True)
+            b["shown"].copy_(self.staging[None], non_blocking=True)
+            b["glyph"].fill_(-1)
+            b["fg"].zero_()
+            b["bg"].zero_()
+            if "state" in b:
+                b["state"].zero_()
+                b["age"].zero_()
             self.fresh = False
-        self.graph.replay()
+        self.graphs[self.buf_idx].replay()
+        self.buf_idx ^= 1
         torch.cuda.current_stream().synchronize()
-        # Copies, because the host buffers are overwritten by the next replay.
         return Cells(self.glyph_host.numpy().copy(), self.fg_host.numpy().copy(), self.bg_host.numpy().copy())

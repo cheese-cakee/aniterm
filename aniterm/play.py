@@ -6,7 +6,11 @@ glyphs (U+1FB00-1FB3B), such as Cascadia Mono 2404 or later.
 """
 
 import argparse
+import collections
+import copy
 import ctypes
+import functools
+import inspect
 import json
 import os
 import shutil
@@ -18,30 +22,389 @@ import time
 from pathlib import Path
 
 import numpy as np
+import torch
 
-from aniterm.ansi import DiffWriter, c_encoder
+from aniterm.ansi import DiffWriter
+from aniterm.baselines import to_uint8
+from aniterm.cells import Cells, render
 from aniterm.fast import GraphRenderer
 from aniterm.glyphs import CELL_H, CELL_W
-from aniterm.net import load_net
+from aniterm.net import COLOUR_RANGE, NetRenderer, load_net, with_keep
+from aniterm.soft_render import glyph_masks
 
 MIN_ROWS = 12
-ENTER = b"\x1b[?1049h\x1b[?25l\x1b[2J"  # alternate screen, hide cursor, clear
+ENTER = b"\x1b[?1049h\x1b[?25l\x1b[0m\x1b[2J"  # alternate screen, hide cursor, reset SGR, clear
 CLEAR = b"\x1b[0m\x1b[2J"
+SYNC_CLEAR = b"\x1b[?2026h\x1b[0m\x1b[2J\x1b[?2026l"
 LEAVE = b"\x1b[0m\x1b[?25h\x1b[?1049l"
 DEFAULT_NET = Path("runs/keep2_r0.1_kl0.5/net_6000.pt")  # 358 glyphs, keep bonus, pop reward 0.1
+PLAYER_LIBRARY = Path(__file__).with_name("_player.so")
+STDERR_MAX_BYTES = 8192
+
+
+class ReaderStats(ctypes.Structure):
+    _fields_ = [
+        ("frames_read", ctypes.c_uint64),
+        ("frames_delivered", ctypes.c_uint64),
+        ("frames_dropped", ctypes.c_uint64),
+        ("last_frame_index", ctypes.c_uint64),
+        ("last_arrival_ns", ctypes.c_int64),
+        ("eof", ctypes.c_int),
+        ("error_errno", ctypes.c_int),
+    ]
+
+
+@functools.cache
+def c_player():
+    """The C playback reader from csrc/player.c; compiled as aniterm/_player.so."""
+    lib = ctypes.CDLL(str(PLAYER_LIBRARY), use_errno=True)
+    lib.aniterm_reader_create.argtypes = [ctypes.c_int, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p]
+    lib.aniterm_reader_create.restype = ctypes.c_void_p
+    lib.aniterm_reader_create_ex.argtypes = [
+        ctypes.c_int,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+    ]
+    lib.aniterm_reader_create_ex.restype = ctypes.c_void_p
+    lib.aniterm_reader_next.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_int64),
+    ]
+    lib.aniterm_reader_next.restype = ctypes.c_int
+    lib.aniterm_reader_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ReaderStats)]
+    lib.aniterm_reader_stats.restype = None
+    lib.aniterm_reader_close.argtypes = [ctypes.c_void_p]
+    lib.aniterm_reader_close.restype = None
+    return lib
+
+
+class DecoderReader:
+    """Zero-copy double-buffered C frame reader over a rawvideo pipe."""
+
+    def __init__(self, fd, frame_bytes, staging_a=None, staging_b=None, drop_old=True):
+        self.lib = c_player()
+        ptr_a = ctypes.c_void_p(staging_a) if staging_a else None
+        ptr_b = ctypes.c_void_p(staging_b) if staging_b else None
+        self._ptr = self.lib.aniterm_reader_create_ex(
+            int(fd), int(frame_bytes), ptr_a, ptr_b, int(bool(drop_old))
+        )
+        if not self._ptr:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err) or "aniterm_reader_create_ex failed")
+
+    def next(self, timeout_ms=-1):
+        """Returns (slot, frame_index, arrival_ns), None on EOF, or 'timeout' if timeout_ms elapsed."""
+        if not self._ptr:
+            return None
+        slot = ctypes.c_int()
+        buf_ptr = ctypes.c_void_p()
+        frame_index = ctypes.c_uint64()
+        arrival_ns = ctypes.c_int64()
+        rc = self.lib.aniterm_reader_next(
+            self._ptr,
+            int(timeout_ms),
+            ctypes.byref(slot),
+            ctypes.byref(buf_ptr),
+            ctypes.byref(frame_index),
+            ctypes.byref(arrival_ns),
+        )
+        if rc == 1:
+            return slot.value, frame_index.value, arrival_ns.value
+        if rc == 0:
+            return None
+        if rc == -2:
+            return "timeout"
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err) or "aniterm_reader_next failed")
+
+    def stats(self):
+        st = ReaderStats()
+        if self._ptr:
+            self.lib.aniterm_reader_stats(self._ptr, ctypes.byref(st))
+        return st
+
+    def close(self):
+        if getattr(self, "_ptr", None):
+            self.lib.aniterm_reader_close(self._ptr)
+            self._ptr = None
+
+    def __del__(self):
+        self.close()
+
+
+def write_all(fd, data):
+    """Write all bytes in `data` to file descriptor `fd`, retrying EINTR and partial writes."""
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        try:
+            n = os.write(fd, view[written:])
+        except InterruptedError:
+            continue
+        if n <= 0:
+            raise OSError(5, "short write returned 0 bytes")
+        written += n
+
+
+class StderrDrain(threading.Thread):
+    """Drains a subprocess's stderr in a bounded daemon thread so pipe buffers never deadlock."""
+
+    def __init__(self, stream, max_bytes=STDERR_MAX_BYTES):
+        super().__init__(daemon=True)
+        self.stream = stream
+        self.max_bytes = max_bytes
+        self._chunks = collections.deque()
+        self._total = 0
+        self._lock = threading.Lock()
+        if stream is not None:
+            self.start()
+
+    def run(self):
+        try:
+            while True:
+                chunk = self.stream.read(4096)
+                if not chunk:
+                    break
+                with self._lock:
+                    self._chunks.append(chunk)
+                    self._total += len(chunk)
+                    while self._total > self.max_bytes and self._chunks:
+                        excess = self._total - self.max_bytes
+                        head = self._chunks[0]
+                        if len(head) <= excess:
+                            self._chunks.popleft()
+                            self._total -= len(head)
+                        else:
+                            self._chunks[0] = head[excess:]
+                            self._total -= excess
+                            break
+        except Exception:
+            pass
+
+    def text(self, timeout=1.0):
+        if self.stream is not None and self.is_alive():
+            self.join(timeout)
+        with self._lock:
+            return b"".join(self._chunks).decode(errors="replace").strip()
+
+
+class CpuRenderer:
+    """Fast vectorized CPU renderer matching NetRenderer behind the staging buffer interface."""
+
+    def __init__(self, net):
+        torch.set_num_threads(min(8, os.cpu_count() or 4))
+        self.net = copy.deepcopy(net).eval()
+        self.version = int(getattr(self.net, "version", 1))
+        if self.version >= 2:
+            self.net_renderer = NetRenderer(self.net)
+            self.renderer = self.net_renderer
+            self.staging = None
+            self.prev = None
+            return
+        self.net = self.net.to(memory_format=torch.channels_last)
+        self.renderer = self.net
+        self.prior_scale = float(self.net.prior_scale.item())
+
+        masks = glyph_masks(torch.device("cpu"), alpha=False)[:self.net.n_glyphs]  # (G, 72) binary masks for v1
+        self.masks = masks
+        self.masks_T = masks.t().contiguous()  # (72, G)
+        self.n_glyphs = masks.shape[0]
+        self.cell_area = masks.shape[1]
+
+        self.a = (masks * masks).sum(1)
+        self.b = (masks * (1.0 - masks)).sum(1)
+        self.c = ((1.0 - masks) ** 2).sum(1)
+        self.det = self.a * self.c - self.b * self.b
+        self.is_binary = bool((self.b == 0).all().item())
+        self.inv_a = torch.where(self.a > 0, 1.0 / self.a.clamp(min=1.0), torch.zeros_like(self.a))
+        self.inv_c = torch.where(self.c > 0, 1.0 / self.c.clamp(min=1.0), torch.zeros_like(self.c))
+        self.masks_bool = masks > 0.5 if self.is_binary else None
+
+        self.staging = None
+        self.prev = None
+
+    def staging_buffer(self, shape):
+        shape = tuple(shape)
+        if self.staging is None or tuple(self.staging.shape) != shape:
+            self.staging = torch.empty(shape, dtype=torch.uint8)
+        return self.staging
+
+    def reset(self):
+        self.prev = None
+        if self.version >= 2:
+            self.net_renderer.reset()
+
+    def _cells_to_shown_flat(self, cells):
+        rows, cols = cells.glyph.shape
+        n_cells = rows * cols
+        g_flat = torch.from_numpy(np.ascontiguousarray(cells.glyph, dtype=np.int64)).reshape(n_cells)
+        fg_f = torch.from_numpy(np.ascontiguousarray(cells.fg)).to(torch.float32).div_(255.0).reshape(rows, cols, 1, 3)
+        bg_f = torch.from_numpy(np.ascontiguousarray(cells.bg)).to(torch.float32).div_(255.0).reshape(rows, cols, 1, 3)
+        if self.masks_bool is not None:
+            m_sel = self.masks_bool[g_flat].reshape(rows, cols, self.cell_area, 1)
+            shown = torch.where(m_sel, fg_f, bg_f)
+        else:
+            m_sel = self.masks[g_flat].reshape(rows, cols, self.cell_area, 1)
+            shown = m_sel * fg_f + (1.0 - m_sel) * bg_f
+        return shown.reshape(1, rows, cols, 3 * self.cell_area).mul_(2.0).sub_(1.0)
+
+    def sync_shown(self, shown_cells):
+        """Update prev_shown state to the actual tolerance-snapped cells displayed on the terminal."""
+        if self.version >= 2:
+            self.net_renderer.sync_shown(shown_cells)
+            self.prev = self.net_renderer.prev
+            return
+        if self.prev is None or shown_cells is None:
+            return
+        prev_b_flat, _, _, prev_cells = self.prev
+        if prev_cells is None or shown_cells.glyph.shape != prev_cells.glyph.shape:
+            return
+        with torch.inference_mode():
+            s_flat = self._cells_to_shown_flat(shown_cells)
+            g_t = torch.from_numpy(np.ascontiguousarray(shown_cells.glyph, dtype=np.int64))[None]
+        self.prev = (prev_b_flat, s_flat, g_t, shown_cells)
+
+    def __call__(self, image):
+        buf = self.staging_buffer(image.shape)
+        np.copyto(buf.numpy(), image)
+        return self.render_staged()
+
+    def render_staged(self):
+        if self.version >= 2:
+            with torch.inference_mode():
+                out = self.net_renderer(self.staging.numpy())
+            self.prev = self.net_renderer.prev
+            return out
+        with torch.inference_mode():
+            h, w, _ = self.staging.shape
+            rows, cols = h // CELL_H, w // CELL_W
+            n_cells = rows * cols
+
+            img_f = self.staging.to(torch.float32).mul_(1.0 / 255.0)
+            blocks = img_f.reshape(rows, CELL_H, cols, CELL_W, 3).permute(0, 2, 1, 3, 4)
+            b_flat = blocks.reshape(1, rows, cols, 3 * self.cell_area).mul(2.0).sub_(1.0)
+            px = blocks.permute(0, 1, 4, 2, 3).reshape(n_cells * 3, self.cell_area).contiguous()
+
+            sum_in = (px @ self.masks_T).reshape(n_cells, 3, self.n_glyphs)
+            px_sum = px.sum(1).reshape(n_cells, 3, 1)
+            sum_out = px_sum - sum_in
+            energy = (px * px).sum(1).reshape(n_cells, 3).sum(1, keepdim=True)
+
+            if self.is_binary:
+                explained = (sum_in * sum_in).sum(1) * self.inv_a[None, :] + (sum_out * sum_out).sum(1) * self.inv_c[None, :]
+            else:
+                valid = self.det > 1e-6
+                det_safe = self.det.clamp(min=1e-6)[None, None, :]
+                fg_all = (self.c[None, None, :] * sum_in - self.b[None, None, :] * sum_out) / det_safe
+                bg_all = (self.a[None, None, :] * sum_out - self.b[None, None, :] * sum_in) / det_safe
+                cell_mean = px_sum / float(self.cell_area)
+                fg_all = torch.where(valid[None, None, :], fg_all, cell_mean)
+                bg_all = torch.where(valid[None, None, :], bg_all, cell_mean)
+                explained = (fg_all * sum_in + bg_all * sum_out).sum(1)
+
+            errors = (energy - explained).clamp(min=0.0) / float(self.cell_area)
+            rel = ((errors - errors.amin(-1, keepdim=True)) / (errors.std(-1, keepdim=True) + 1e-4)).reshape(
+                1, rows, cols, self.n_glyphs
+            )
+
+            if self.prev is None:
+                prev_b_flat, prev_s_flat, prev_glyph, prev_cells = b_flat, b_flat, None, None
+            else:
+                prev_b_flat, prev_s_flat, prev_glyph, prev_cells = self.prev
+
+            feats = (
+                torch.cat((b_flat, prev_b_flat, prev_s_flat, rel.clamp(max=10.0) / 5.0), -1)
+                .permute(0, 3, 1, 2)
+                .contiguous(memory_format=torch.channels_last)
+            )
+            hidden = self.net.blocks(self.net.stem(feats))
+            base = self.net.glyph_head(hidden).permute(0, 2, 3, 1) - self.prior_scale * rel
+            keep = torch.nn.functional.softplus(self.net.keep_head(hidden))[:, 0]
+            hold = self.net.hold_head(hidden)[:, 0]
+            shift = (torch.tanh(self.net.colour_head(hidden)) * COLOUR_RANGE).permute(0, 2, 3, 1)[0]
+
+            glyph = with_keep(base, keep, prev_glyph).argmax(-1)
+            g_flat = glyph.reshape(n_cells)
+            idx = torch.arange(n_cells)
+
+            if self.is_binary:
+                nin_sel = self.a[g_flat]
+                nout_sel = self.c[g_flat]
+                fg_sel = sum_in[idx, :, g_flat] / nin_sel.clamp(min=1.0)[:, None]
+                bg_sel = sum_out[idx, :, g_flat] / nout_sel.clamp(min=1.0)[:, None]
+                fg_sel = torch.where(nin_sel[:, None] == 0, bg_sel, fg_sel).reshape(rows, cols, 3)
+                bg_sel = torch.where(nout_sel[:, None] == 0, fg_sel.reshape(n_cells, 3), bg_sel).reshape(rows, cols, 3)
+            else:
+                fg_sel = fg_all[idx, :, g_flat].reshape(rows, cols, 3)
+                bg_sel = bg_all[idx, :, g_flat].reshape(rows, cols, 3)
+
+            fg_sel = (fg_sel + shift[..., :3]).clamp(0.0, 1.0)
+            bg_sel = (bg_sel + shift[..., 3:]).clamp(0.0, 1.0)
+            cells = Cells(glyph[0].numpy(), to_uint8((fg_sel * 255.0).numpy()), to_uint8((bg_sel * 255.0).numpy()))
+
+            if prev_cells is not None:
+                skip = (hold[0] > 0).numpy()
+                cells = Cells(
+                    np.where(skip, prev_cells.glyph, cells.glyph),
+                    np.where(skip[..., None], prev_cells.fg, cells.fg),
+                    np.where(skip[..., None], prev_cells.bg, cells.bg),
+                )
+                glyph = torch.from_numpy(cells.glyph)[None]
+
+            s_flat = self._cells_to_shown_flat(cells)
+            self.prev = (b_flat, s_flat, glyph, cells)
+            return cells
+
+
+def make_renderer(net_path):
+    """The fp16 CUDA-graph renderer when a GPU is present; otherwise the CPU renderer."""
+    if torch.cuda.is_available():
+        return GraphRenderer(load_net(net_path), half=True)
+    print("no CUDA GPU: rendering on the CPU, so expect a low frame rate; a smaller window helps", file=sys.stderr)
+    return CpuRenderer(load_net(net_path, device="cpu"))
 
 
 def probe(path):
-    """(frames per second, width / height) of the first video stream."""
-    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-                          "stream=avg_frame_rate,r_frame_rate,width,height", "-of", "json", str(path)],
-                         capture_output=True, text=True, check=True).stdout
-    stream = json.loads(out)["streams"][0]
+    """(frames per second, display width / height) of the first video stream."""
+    out = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=avg_frame_rate,r_frame_rate,width,height,sample_aspect_ratio",
+            "-of",
+            "json",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    streams = json.loads(out).get("streams") or []
+    if not streams:
+        raise ValueError(f"{path}: no video stream")
+    stream = streams[0]
+    sar_num, sar_den = 1, 1
+    sar = stream.get("sample_aspect_ratio")
+    if sar and ":" in sar:
+        sn, _, sd = sar.partition(":")
+        if sn.isdigit() and sd.isdigit() and int(sn) > 0 and int(sd) > 0:
+            sar_num, sar_den = int(sn), int(sd)
+    aspect = (stream["width"] * sar_num) / (stream["height"] * sar_den)
     # avg_frame_rate paces variable-rate files correctly; r_frame_rate is the fallback when it is 0/0.
     for rate in (stream.get("avg_frame_rate"), stream.get("r_frame_rate")):
         num, _, den = (rate or "0/0").partition("/")
         if int(num) > 0 and int(den or 1) > 0:
-            return int(num) / int(den or 1), stream["width"] / stream["height"]
+            return int(num) / int(den or 1), aspect
     raise ValueError(f"{path}: no usable frame rate")
 
 
@@ -53,16 +416,22 @@ def fit_grid(term_cols, term_rows, aspect):
     return rows, cols, (term_rows - rows) // 2, (term_cols - cols) // 2
 
 
-def decoder(path, start, duration, width, height):
-    """ffmpeg writing rgb24 frames of the picture's pixel size to a pipe, scaled as the training data was."""
-    cmd = ["ffmpeg", "-v", "error", "-ss", str(start)] + (["-t", str(duration)] if duration else [])
-    cmd += ["-i", str(path), "-vf", f"scale={width}:{height}:flags=area", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
-    # stderr is captured so a failure can be shown after the terminal is restored ("-v error" keeps it small).
+def decoder(path, start, duration, width, height, fps=None):
+    """ffmpeg writing rgb24 frames of the picture's pixel size to a pipe, with PTS-safe CFR and accurate scaling."""
+    vf = f"scale={width}:{height}:flags=area+accurate_rnd+full_chroma_int"
+    if fps is not None:
+        vf = f"fps={fps:.6g},{vf}"
+    cmd = ["ffmpeg", "-v", "error", "-threads", "2", "-ss", str(start)]
+    if duration is not None:
+        cmd += ["-t", str(duration)]
+    cmd += ["-i", str(path), "-vf", vf, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
 def audio(path, start, duration):
-    cmd = ["ffplay", "-v", "error", "-nodisp", "-autoexit", "-ss", str(start)] + (["-t", str(duration)] if duration else [])
+    cmd = ["ffplay", "-v", "error", "-nodisp", "-autoexit", "-vn", "-sync", "audio", "-ss", str(start)]
+    if duration is not None:
+        cmd += ["-t", str(duration)]
     return subprocess.Popen(cmd + [str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
 
@@ -70,6 +439,14 @@ def audio(path, start, duration):
 def stats(name, samples):
     q = np.percentile(samples, [25, 50, 75, 99]) if samples else [0] * 4
     return {name: {"median": round(q[1], 3), "iqr": [round(q[0], 3), round(q[2], 3)], "p99": round(q[3], 3)}}
+
+
+def make_diff_writer(fd, rows, cols, top, left, tolerance, perceptual=False):
+    """Construct DiffWriter, passing `perceptual` only if this DiffWriter build accepts it."""
+    params = inspect.signature(DiffWriter.__init__).parameters
+    if "perceptual" in params:
+        return DiffWriter(fd, rows, cols, top, left, tolerance, perceptual=perceptual)
+    return DiffWriter(fd, rows, cols, top, left, tolerance)
 
 
 class LatestFrameWriter(threading.Thread):
@@ -83,6 +460,8 @@ class LatestFrameWriter(threading.Thread):
         self.pending, self.closed, self.error = None, False, None
         self.repaint = threading.Event()
         self.sizes, self.write_ms, self.superseded = [], [], 0
+        self.latest_shown = None
+        self._done_seq = 0
 
     def submit(self, cells):
         with self.ready:
@@ -90,12 +469,25 @@ class LatestFrameWriter(threading.Thread):
             self.pending = cells
             self.ready.notify()
 
+    def submit_sync(self, cells):
+        """Submit cells and wait until encoded/written, returning the actual shown Cells snapshot."""
+        with self.ready:
+            if self.closed:
+                return None
+            target = self._done_seq + 1
+            self.superseded += self.pending is not None
+            self.pending = cells
+            self.ready.notify_all()
+            while self._done_seq < target and not self.closed:
+                self.ready.wait()
+            return self.latest_shown
+
     def close(self, timeout=2.0):
         """Stop after the pending frame; give up after timeout so a terminal that stopped reading cannot hang
         shutdown (the thread is a daemon and is abandoned)."""
         with self.ready:
             self.closed = True
-            self.ready.notify()
+            self.ready.notify_all()
         self.join(timeout)
 
     def run(self):
@@ -108,62 +500,217 @@ class LatestFrameWriter(threading.Thread):
                 cells, self.pending = self.pending, None
             try:
                 if self.repaint.is_set():
-                    # After a resize the screen no longer matches the diff's idea of it: clear and resend all.
+                    # Clear inside synchronized update (?2026h/l) and reset diff state before repainting.
                     self.repaint.clear()
-                    os.write(self.writer.fd, CLEAR)
-                    self.writer.repaint()
+                    wfd = getattr(self.writer, "fd", None)
+                    if isinstance(wfd, int) and wfd >= 0:
+                        write_all(wfd, SYNC_CLEAR)
+                    if hasattr(self.writer, "repaint"):
+                        self.writer.repaint()
                 start = time.perf_counter()
                 self.sizes.append(self.writer.write(cells))
                 self.write_ms.append((time.perf_counter() - start) * 1e3)
+                prev = getattr(self.writer, "prev", None)
+                shown = Cells(prev[0].copy(), prev[1].copy(), prev[2].copy()) if prev is not None else None
+                with self.ready:
+                    self.latest_shown = shown
+                    self._done_seq += 1
+                    self.ready.notify_all()
             except Exception as error:
                 with self.ready:
                     self.error, self.closed, self.pending = error, True, None
+                    self.ready.notify_all()
                 return
 
 
-def play(args, rows, cols, top, left, fps):
+def _alloc_staging_pair(renderer, shape):
+    pin = torch.cuda.is_available() and hasattr(renderer, "graph")
+    if pin:
+        return (
+            torch.empty(shape, dtype=torch.uint8).pin_memory(),
+            torch.empty(shape, dtype=torch.uint8).pin_memory(),
+        )
+    return (
+        torch.empty(shape, dtype=torch.uint8),
+        torch.empty(shape, dtype=torch.uint8),
+    )
+
+
+def play(args, rows, cols, top, left, fps, aspect=None):
+    if aspect is None:
+        aspect = cols / (2 * rows)
+    perceptual = bool(getattr(args, "perceptual", False))
+    av_offset_s = float(getattr(args, "av_offset", 0.0)) / 1000.0
+    sync_shown = bool(getattr(args, "sync_shown", False))
+
     width, height = cols * CELL_W, rows * CELL_H
-    renderer = GraphRenderer(load_net(args.net), half=True)
-    staging = renderer.staging_buffer((height, width, 3))
+    renderer = make_renderer(args.net)
+    renderer.staging_buffer((height, width, 3))
     # The first render pays for CUDA and cuDNN setup; do it before the clock starts, then forget it.
     renderer.render_staged()
     renderer.reset()
-    lib, fd = c_encoder(), sys.stdout.fileno()
-    output = LatestFrameWriter(DiffWriter(fd, rows, cols, top, left, args.tolerance))
-    video = decoder(args.video, args.start, args.duration, width, height)
-    sound, decode_error = None, None
+
+    fd = sys.stdout.fileno()
+    output = LatestFrameWriter(make_diff_writer(fd, rows, cols, top, left, args.tolerance, perceptual))
+    video = decoder(args.video, args.start, args.duration, width, height, fps=fps)
+    stderr_drain = StderrDrain(video.stderr)
     frame_bytes = height * width * 3
+    staging_pair = _alloc_staging_pair(renderer, (height, width, 3))
+    reader = DecoderReader(
+        video.stdout.fileno(),
+        frame_bytes,
+        staging_pair[0].data_ptr(),
+        staging_pair[1].data_ptr(),
+        drop_old=False,
+    )
+
+    sound, decode_error = None, None
     render_ms, late, rendered = [], 0, 0
-    start = None
-    previous_winch = signal.signal(signal.SIGWINCH, lambda *_: output.repaint.set())
+    total_written_sizes, total_write_ms, total_superseded, total_reader_dropped = [], [], 0, 0
+    start, segment_start, segment_base_index = None, None, 0
+    winch_pending = False
+
+    def _on_winch(*_):
+        nonlocal winch_pending
+        winch_pending = True
+
+    previous_winch = signal.signal(signal.SIGWINCH, _on_winch)
     try:
-        os.write(fd, ENTER)
+        write_all(fd, ENTER)
         output.start()
-        for index in range(sys.maxsize):
-            got = lib.aniterm_read_exact(video.stdout.fileno(), staging.data_ptr(), frame_bytes)
-            if got == 0:
+        while True:
+            if winch_pending:
+                winch_pending = False
+                size = shutil.get_terminal_size()
+                new_rows, new_cols, new_top, new_left = fit_grid(size.columns, size.lines, aspect)
+                if new_rows >= 1 and new_cols >= 1 and new_top + new_rows < 1000 and new_left + new_cols < 1000:
+                    if (new_rows, new_cols) != (rows, cols):
+                        cur_elapsed = (time.perf_counter() - start) if start is not None else 0.0
+                        total_written_sizes.extend(output.sizes)
+                        total_write_ms.extend(output.write_ms)
+                        total_superseded += output.superseded
+                        output.close()
+                        if output.error:
+                            break
+                        write_all(fd, SYNC_CLEAR)
+
+                        total_reader_dropped += reader.stats().frames_dropped
+                        reader.close()
+                        if video.poll() is None:
+                            video.kill()
+                        video.wait()
+                        stderr_drain.text(timeout=0.5)
+
+                        if args.duration is not None and cur_elapsed >= args.duration:
+                            break
+                        rows, cols, top, left = new_rows, new_cols, new_top, new_left
+                        width, height = cols * CELL_W, rows * CELL_H
+                        frame_bytes = height * width * 3
+                        renderer.reset()
+                        renderer.staging_buffer((height, width, 3))
+                        # Warm up CUDA graph / cuDNN for the new grid before resuming the clock.
+                        renderer.render_staged()
+                        renderer.reset()
+                        staging_pair = _alloc_staging_pair(renderer, (height, width, 3))
+                        output = LatestFrameWriter(
+                            make_diff_writer(fd, rows, cols, top, left, args.tolerance, perceptual)
+                        )
+                        output.start()
+                        cur_elapsed = (time.perf_counter() - start) if start is not None else 0.0
+                        if args.duration is not None and cur_elapsed >= args.duration:
+                            break
+                        rem_dur = (args.duration - cur_elapsed) if args.duration is not None else None
+                        video = decoder(args.video, args.start + cur_elapsed, rem_dur, width, height, fps=fps)
+                        stderr_drain = StderrDrain(video.stderr)
+                        reader = DecoderReader(
+                            video.stdout.fileno(),
+                            frame_bytes,
+                            staging_pair[0].data_ptr(),
+                            staging_pair[1].data_ptr(),
+                            drop_old=False,
+                        )
+                        segment_start = None
+                    elif (new_top, new_left) != (top, left):
+                        total_written_sizes.extend(output.sizes)
+                        total_write_ms.extend(output.write_ms)
+                        total_superseded += output.superseded
+                        output.close()
+                        if output.error:
+                            break
+                        write_all(fd, SYNC_CLEAR)
+                        top, left = new_top, new_left
+                        output = LatestFrameWriter(
+                            make_diff_writer(fd, rows, cols, top, left, args.tolerance, perceptual)
+                        )
+                        output.start()
+                    else:
+                        output.repaint.set()
+
+            try:
+                item = reader.next(timeout_ms=20)
+            except OSError as err:
+                decode_error = f"reading frames failed: {err.strerror or err}"
                 break
-            if got < 0:
-                decode_error = f"reading frames failed: {os.strerror(ctypes.get_errno())}"
+            if item == "timeout":
+                if output.error:
+                    break
+                continue
+            if item is None:
                 break
             if output.error:
                 break
+            if winch_pending:
+                continue
+
+            slot, frame_index, _arrival_ns = item
             if start is None:
-                start = time.perf_counter()  # the clock starts at the first decoded frame, not before the seek
-                # Audio starts with the video clock, so the seek and decoder start-up don't put it ahead.
+                t_before = time.perf_counter()
                 sound = audio(args.video, args.start, args.duration) if args.audio else None
-            due = start + index / fps
+                t_after = time.perf_counter()
+                audio_spawn = (t_after - t_before) if sound is not None else 0.0
+                start = t_after + av_offset_s - audio_spawn
+                segment_start = start
+                segment_base_index = frame_index
+            elif segment_start is None:
+                segment_start = time.perf_counter()
+                segment_base_index = frame_index
+
+            due = segment_start + (frame_index - segment_base_index) / fps
             now = time.perf_counter()
-            # More than a frame behind the clock: skip this one to catch up rather than drift.
-            if now > due + 1 / fps:
+            if now > due + 1.0 / fps:
                 late += 1
                 continue
             if now < due:
-                time.sleep(due - now)
+                while not winch_pending:
+                    rem = due - time.perf_counter()
+                    if rem <= 0:
+                        break
+                    time.sleep(min(rem, 0.02))
+            if winch_pending:
+                continue
+
+            if not sync_shown and output.latest_shown is not None and hasattr(renderer, "sync_shown"):
+                renderer.sync_shown(output.latest_shown)
+
+            if hasattr(renderer, "graph"):
+                renderer.staging.copy_(staging_pair[slot])
+            else:
+                renderer.staging = staging_pair[slot]
+
+            if winch_pending:
+                continue
+
             t0 = time.perf_counter()
-            output.submit(renderer.render_staged())
+            cells = renderer.render_staged()
             render_ms.append((time.perf_counter() - t0) * 1e3)
             rendered += 1
+
+            if sync_shown:
+                shown = output.submit_sync(cells)
+                if shown is not None and hasattr(renderer, "sync_shown"):
+                    renderer.sync_shown(shown)
+            else:
+                output.submit(cells)
     except KeyboardInterrupt:
         pass
     finally:
@@ -172,24 +719,41 @@ def play(args, rows, cols, top, left, fps):
             for proc in (video, sound):
                 if proc and proc.poll() is None:
                     proc.kill()
+            total_reader_dropped += reader.stats().frames_dropped
+            reader.close()
             output.close()
         finally:
-            os.write(fd, LEAVE)
+            write_all(fd, LEAVE)
             signal.signal(signal.SIGWINCH, previous_winch)
+
+    total_written_sizes.extend(output.sizes)
+    total_write_ms.extend(output.write_ms)
+    total_superseded += output.superseded
+
+    stderr_msg = stderr_drain.text()
     if video.wait() not in (0, -signal.SIGKILL) and decode_error is None:
-        message = video.stderr.read().decode(errors="replace").strip()
-        decode_error = f"ffmpeg exited with {video.returncode}: {message}"
+        decode_error = f"ffmpeg exited with {video.returncode}: {stderr_msg}"
     if sound:
         sound.wait()
+
     elapsed = time.perf_counter() - start if start else 0.0
-    written = len(output.sizes)
-    report = {"grid": f"{cols}x{rows}", "tolerance": args.tolerance, "video_fps": round(fps, 3),
-              "frames_written": written,
-              "frames_rendered": rendered, "skipped_late_render": late, "skipped_terminal_busy": output.superseded,
-              "shown_fps": round(written / elapsed, 2) if elapsed else 0.0,
-              "mb_per_s": round(sum(output.sizes) / elapsed / 1e6, 2) if elapsed else 0.0,
-              "kb_per_frame_median": round(float(np.median(output.sizes)) / 1e3, 1) if written else 0,
-              **stats("render_ms", render_ms), **stats("terminal_write_ms", output.write_ms)}
+    written = len(total_written_sizes)
+    total_late = late + total_reader_dropped
+    report = {
+        "grid": f"{cols}x{rows}",
+        "tolerance": args.tolerance,
+        "video_fps": round(fps, 3),
+        "frames_written": written,
+        "frames_rendered": rendered,
+        "skipped_late_render": total_late,
+        "reader_frames_dropped": total_reader_dropped,
+        "skipped_terminal_busy": total_superseded,
+        "shown_fps": round(written / elapsed, 2) if elapsed else 0.0,
+        "mb_per_s": round(sum(total_written_sizes) / elapsed / 1e6, 2) if elapsed else 0.0,
+        "kb_per_frame_median": round(float(np.median(total_written_sizes)) / 1e3, 1) if written else 0,
+        **stats("render_ms", render_ms),
+        **stats("terminal_write_ms", total_write_ms),
+    }
     print(json.dumps(report, indent=2), file=sys.stderr)
     if args.stats:
         Path(args.stats).write_text(json.dumps(report, indent=2))
@@ -209,6 +773,12 @@ def main():
     parser.add_argument("--stats", type=Path, help="also save the end-of-run report as JSON")
     parser.add_argument("--tolerance", type=int, default=2,
                         help="reuse colours within this many levels (0-255) of what is shown; fewer bytes per frame")
+    parser.add_argument("--perceptual", action="store_true",
+                        help="use perceptual colour tolerance when supported by the encoder")
+    parser.add_argument("--av-offset", type=float, default=0.0,
+                        help="audio/video offset in milliseconds (positive delays video so audio catches up)")
+    parser.add_argument("--sync-shown", action="store_true",
+                        help="synchronously feed DiffWriter's tolerance-snapped prev_shown back into the renderer")
     args = parser.parse_args()
     try:
         fps, aspect = probe(args.video)
@@ -218,7 +788,7 @@ def main():
     rows, cols, top, left = fit_grid(size.columns, size.lines, aspect)
     if rows < MIN_ROWS:
         sys.exit(f"terminal is {size.columns}x{size.lines}; too small for a picture (zoom out or resize)")
-    play(args, rows, cols, top, left, fps)
+    play(args, rows, cols, top, left, fps, aspect=aspect)
 
 
 if __name__ == "__main__":

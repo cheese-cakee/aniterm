@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from aniterm.glyphs import CELL_H, CELL_W, MASKS
+from aniterm.glyphs import ALPHA_MASKS, CELL_H, CELL_W, MASKS
 
 
 @dataclass
@@ -17,6 +17,8 @@ class Cells:
 def split_cells(image):
     """(rows*12, cols*6, 3) image -> (rows, cols, 12, 6, 3) blocks."""
     h, w, _ = image.shape
+    if h % CELL_H or w % CELL_W:
+        raise ValueError(f"image size {(h, w)} must be divisible by cell size {(CELL_H, CELL_W)}")
     rows, cols = h // CELL_H, w // CELL_W
     return image.reshape(rows, CELL_H, cols, CELL_W, 3).transpose(0, 2, 1, 3, 4)
 
@@ -27,8 +29,14 @@ def join_cells(blocks):
     return blocks.transpose(0, 2, 1, 3, 4).reshape(rows * CELL_H, cols * CELL_W, 3)
 
 
-def render(cells):
-    """Draw cells as an ideal terminal would: each glyph mask filled with fg, the rest with bg."""
-    mask = MASKS[cells.glyph][..., None]
-    blocks = np.where(mask, cells.fg[:, :, None, None, :], cells.bg[:, :, None, None, :])
+def render(cells, alpha=True):
+    """Draw cells as an ideal terminal would: alpha-blended via ALPHA_MASKS when alpha=True, binary MASKS otherwise."""
+    if not alpha:
+        mask = MASKS[cells.glyph][..., None]
+        blocks = np.where(mask, cells.fg[:, :, None, None, :], cells.bg[:, :, None, None, :])
+        return join_cells(blocks)
+    m = ALPHA_MASKS[cells.glyph][..., None]
+    fg = cells.fg[:, :, None, None, :].astype(np.float32)
+    bg = cells.bg[:, :, None, None, :].astype(np.float32)
+    blocks = np.clip(np.rint(m * fg + (1.0 - m) * bg), 0, 255).astype(np.uint8)
     return join_cells(blocks)
