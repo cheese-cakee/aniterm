@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "aniterm"
 version = "0.3.2"
@@ -20,6 +24,9 @@ dev = ["pytest", "fonttools"]
 [project.scripts]
 aniterm = "aniterm.play:main"
 aniterm-weights = "aniterm.weights:main"
+
+[tool.setuptools]
+packages = ["aniterm"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
