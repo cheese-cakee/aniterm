@@ -98,7 +98,8 @@ def custom_glyph_tables(masks, pua_base=0xE000):
     """Build GlyphTables for a custom (N, H, W) mask array (e.g. VQ-1024 PUA), or None if it matches stock ALPHA_MASKS."""
     m = np.asarray(masks, dtype=np.float32)
     n = len(m)
-    if n <= len(ALPHA_MASKS) and m.shape[1:] == ALPHA_MASKS.shape[1:] and np.allclose(m, ALPHA_MASKS[:n], atol=1e-5):
+    # Tolerate fp16/bf16 rounding (~2.5e-4) from GraphRenderer(half=True) so stock nets never emit PUA codepoints!
+    if n <= len(ALPHA_MASKS) and m.shape[1:] == ALPHA_MASKS.shape[1:] and np.allclose(m, ALPHA_MASKS[:n], atol=2e-3):
         return None
     comp, shows = glyph_tables(m)
     chars = [" " if (i == 0 and int(shows[0]) == 2) else chr(pua_base + i) for i in range(n)]

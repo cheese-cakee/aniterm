@@ -256,6 +256,7 @@ def test_v3_keep_bias_set_lambda_sync_shown_and_custom_vocab_diffwriter():
     torch.manual_seed(11)
     net = GlyphNetV3(width=32, unet_width=48, pre_depth=1, unet_depth=2, post_depth=1, basis_dim=32, use_film=True).cuda().eval()
     assert tables_for_net(net) is None
+    assert tables_for_net(GraphRenderer(net, half=True).net) is None  # fp16 cast must still match stock vocab!
 
     # Build 3 smooth-shifting synthetic frames.
     yy, xx = np.mgrid[0:144, 0:144]
