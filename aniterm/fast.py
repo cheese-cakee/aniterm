@@ -63,6 +63,16 @@ def library():
         [pointer] * 4 + [integer, integer, pointer, integer] + [pointer] * 7 + [integer] * 3 + [pointer]
     )
     lib.aniterm_render_shown.argtypes = [pointer] * 4 + [integer, pointer] + [integer] * 3 + [pointer]
+    lib.aniterm_pick_oklab_rerank.argtypes = (
+        [pointer, pointer, integer, pointer, integer, pointer, integer, pointer, integer]
+        + [pointer, integer, pointer, pointer, integer]
+        + [pointer, pointer, pointer, pointer, integer, pointer, integer]
+        + [pointer] * 8
+        + [integer, real]
+        + [pointer] * 6
+        + [integer] * 3
+        + [pointer]
+    )
     if N_GLYPHS > lib.aniterm_max_glyphs():
         raise ValueError(f"{N_GLYPHS} glyphs exceed the kernels' limit of {lib.aniterm_max_glyphs()}")
     return lib
@@ -376,6 +386,67 @@ def pick_oklab_topk(cur, spatial_emb, err_mod, mask_basis_t, topk_idx, topk_rel,
     return glyph, fg, bg, shown
 
 
+def pick_oklab_rerank(cur, cell_h, cell_out, err_mod, cand_h, w_rel, w_inv, w_prev, topk_idx, topk_rel, prev_rel,
+                      keep, hold, prev_glyph, prev_fg, prev_bg, alpha_masks, a, b, c, inv_det, prior_scale,
+                      return_lab=False, out=None):
+    """v3.2 Fused warp-per-cell candidate-aware nonlinear reranker over Top-32 shortlist + prev_glyph."""
+    check_image(cur)
+    n, h, w, _ = cur.shape
+    cells = (n, h // CELL_H, w // CELL_W)
+    glyphs, rerank_dim = cand_h.shape
+    if glyphs != alpha_masks.shape[0]:
+        raise ValueError(f"cand_h glyphs {glyphs} != alpha_masks glyphs {alpha_masks.shape[0]}")
+    _check_float_or_half(cell_h, (*cells, rerank_dim), "cell_h")
+    _check_float_or_half(cell_out, (*cells, rerank_dim), "cell_out")
+    _check_float_or_half(err_mod, (*cells, 2), "err_mod")
+    _check_float_or_half(cand_h, (glyphs, rerank_dim), "cand_h")
+    _check_float_or_half(w_rel, (rerank_dim,), "w_rel")
+    _check_float_or_half(w_inv, (rerank_dim,), "w_inv")
+    _check_float_or_half(w_prev, (rerank_dim,), "w_prev")
+    _check_float_or_half(keep, cells, "keep")
+    _check_float_or_half(hold, cells, "hold")
+
+    if out is None:
+        glyph = torch.empty(cells, dtype=torch.int64, device=cur.device)
+        fg = torch.empty(*cells, 3, dtype=torch.uint8, device=cur.device)
+        bg = torch.empty_like(fg)
+        shown = torch.empty_like(cur)
+        fg_lab = torch.empty(*cells, 3, dtype=torch.float32, device=cur.device) if return_lab else None
+        bg_lab = torch.empty(*cells, 3, dtype=torch.float32, device=cur.device) if return_lab else None
+    else:
+        glyph, fg, bg, shown = out[:4]
+        fg_lab = out[4] if len(out) > 4 else None
+        bg_lab = out[5] if len(out) > 5 else None
+
+    fg_ptr = fg.data_ptr() if fg is not None else 0
+    bg_ptr = bg.data_ptr() if bg is not None else 0
+    shown_ptr = shown.data_ptr() if shown is not None else 0
+    fg_lab_ptr = fg_lab.data_ptr() if fg_lab is not None else 0
+    bg_lab_ptr = bg_lab.data_ptr() if bg_lab is not None else 0
+    prev_rel_ptr = prev_rel.data_ptr() if prev_rel is not None else 0
+
+    check(library().aniterm_pick_oklab_rerank(
+        cur.data_ptr(),
+        cell_h.data_ptr(), int(cell_h.dtype == torch.float16),
+        cell_out.data_ptr(), int(cell_out.dtype == torch.float16),
+        err_mod.data_ptr(), int(err_mod.dtype == torch.float16),
+        cand_h.data_ptr(), int(cand_h.dtype == torch.float16),
+        w_rel.data_ptr(), int(w_rel.dtype == torch.float16),
+        w_inv.data_ptr(), w_prev.data_ptr(), rerank_dim,
+        topk_idx.data_ptr(), topk_rel.data_ptr(), prev_rel_ptr,
+        keep.data_ptr(), int(keep.dtype == torch.float16),
+        hold.data_ptr(), int(hold.dtype == torch.float16),
+        prev_glyph.data_ptr(), prev_fg.data_ptr(), prev_bg.data_ptr(),
+        alpha_masks.data_ptr(), a.data_ptr(), b.data_ptr(), c.data_ptr(), inv_det.data_ptr(),
+        glyphs, prior_scale,
+        glyph.data_ptr(), fg_ptr, bg_ptr, shown_ptr, fg_lab_ptr, bg_lab_ptr,
+        n, h, w, stream(),
+    ))
+    if return_lab or (out is not None and len(out) > 4):
+        return glyph, fg, bg, shown, fg_lab, bg_lab
+    return glyph, fg, bg, shown
+
+
 def oklab_apply_render(glyph, fg_lab, bg_lab, d_lab, hold, prev_glyph, prev_fg, prev_bg, alpha_masks, shift_mode=0,
                        out=None):
     """Apply Oklab (d_fg, d_bg) deltas to (fg_lab, bg_lab), honour hold > 0, convert to uint8, and alpha-blend shown."""
@@ -503,6 +574,11 @@ class _V3Backbone(nn.Module):
             dim=1,
         )
         hidden, next_state = self.net.forward_trunk(enc, summary, state, lam=lam_buf)
+        if getattr(self.net, "use_rerank", False):
+            cell_h, cell_out, err_mod, keep, hold = self.net.forward_heads_sparse(hidden)
+            keep = keep + keep_bias_buf
+            return (hidden, next_state, cell_h.contiguous(), cell_out.contiguous(),
+                    err_mod.contiguous(), keep.contiguous(), hold.contiguous())
         spatial_emb, err_mod, keep, hold = self.net.forward_heads_sparse(hidden)
         keep = keep + keep_bias_buf
         return hidden, next_state, spatial_emb.contiguous(), err_mod.contiguous(), keep.contiguous(), hold.contiguous()
@@ -567,7 +643,9 @@ class FastRenderer:
             self._enc0_w = None
             self._enc0_b = None
             self._enc0_out_ch = None
-            if (hasattr(self.net, "pixel_enc") and hasattr(self.net, "glyph_spatial_head")
+            if (hasattr(self.net, "pixel_enc")
+                    and (getattr(self.net, "glyph_spatial_head", None) is not None
+                         or getattr(self.net, "use_rerank", False))
                     and hasattr(self.net, "mask_basis")):
                 pe = self.net.pixel_enc
                 fused_enc0 = (
@@ -643,9 +721,6 @@ class FastRenderer:
             )
         else:
             enc_in = pack_pix9(cur, prev_src, prev_shown, half_out=(self.dtype == torch.float16), out=out_pix9)
-        hidden, next_state, spatial_emb, err_mod, keep, hold = self._v3_backbone(
-            enc_in, stats, prev_rel, age, state, self.lambda_buf, self.keep_bias_buf,
-        )
         if out_lab is not None:
             fg_lab, bg_lab = out_lab
         else:
@@ -654,11 +729,26 @@ class FastRenderer:
         glyph_dst = out_pick[0] if out_pick else torch.empty(
             prev_glyph.shape, dtype=torch.int64, device=self.device,
         )
-        glyph, _, _, _, fg_lab, bg_lab = pick_oklab_topk(
-            cur, spatial_emb, err_mod, self._mask_basis_t, topk_idx, topk_rel, prev_rel, keep, hold,
-            prev_glyph, prev_fg, prev_bg, *self.oklab_tables, self.prior_scale,
-            out=(glyph_dst, None, None, None, fg_lab, bg_lab), return_lab=True,
-        )
+        if getattr(self.net, "use_rerank", False):
+            hidden, next_state, cell_h, cell_out, err_mod, keep, hold = self._v3_backbone(
+                enc_in, stats, prev_rel, age, state, self.lambda_buf, self.keep_bias_buf,
+            )
+            glyph, _, _, _, fg_lab, bg_lab = pick_oklab_rerank(
+                cur, cell_h, cell_out, err_mod,
+                self.net.cand_h, self.net.w_rel, self.net.w_inv, self.net.w_prev,
+                topk_idx, topk_rel, prev_rel, keep, hold,
+                prev_glyph, prev_fg, prev_bg, *self.oklab_tables, self.prior_scale,
+                out=(glyph_dst, None, None, None, fg_lab, bg_lab), return_lab=True,
+            )
+        else:
+            hidden, next_state, spatial_emb, err_mod, keep, hold = self._v3_backbone(
+                enc_in, stats, prev_rel, age, state, self.lambda_buf, self.keep_bias_buf,
+            )
+            glyph, _, _, _, fg_lab, bg_lab = pick_oklab_topk(
+                cur, spatial_emb, err_mod, self._mask_basis_t, topk_idx, topk_rel, prev_rel, keep, hold,
+                prev_glyph, prev_fg, prev_bg, *self.oklab_tables, self.prior_scale,
+                out=(glyph_dst, None, None, None, fg_lab, bg_lab), return_lab=True,
+            )
         d_lab = self._v2_refine(hidden, fg_lab, bg_lab)
         fg, bg, shown = oklab_apply_render(
             glyph, fg_lab, bg_lab, d_lab, hold, prev_glyph, prev_fg, prev_bg, self.oklab_tables[0],

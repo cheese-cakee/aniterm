@@ -691,10 +691,39 @@ static __device__ __forceinline__ float fast_cbrtf(float x) {
     return y * (y3 + 2.0f * x) * __frcp_rn(2.0f * y3 + x);
 }
 
-/* v3 Register-fused single-pass 1-term FP16 WMMA Oklab solver:
+static __device__ __forceinline__ uint32_t pack_cand_key(float rmse, uint16_t g) {
+    uint16_t rh = (rmse < 65504.0f) ? __half_as_ushort(__float2half_rn(fmaxf(rmse, 0.0f))) : (uint16_t)0x7BFFu;
+    return ((uint32_t)rh << 16) | (uint32_t)g;
+}
+
+static __device__ __forceinline__ uint32_t warp_bitonic_sort32(uint32_t v, int lane) {
+#pragma unroll
+    for (int size = 2; size <= 32; size <<= 1) {
+        int asc = ((lane & size) == 0);
+#pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            uint32_t o = __shfl_xor_sync(0xffffffff, v, stride);
+            int want_min = ((lane & stride) == 0) ? asc : !asc;
+            v = want_min ? min(v, o) : max(v, o);
+        }
+    }
+    return v;
+}
+
+static __device__ __forceinline__ uint32_t warp_bitonic_merge32(uint32_t v, int lane) {
+#pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        uint32_t o = __shfl_xor_sync(0xffffffff, v, stride);
+        v = ((lane & stride) == 0) ? min(v, o) : max(v, o);
+    }
+    return v;
+}
+
+/* v3.2 Register-fused single-pass 1-term FP16 WMMA Oklab solver:
  * - Accumulates n2 directly in WMMA accumulator registers (1 store_matrix_sync vs 3).
- * - Zero smem_rmse buffer (~17 KB constant SMEM for any glyphs <= 1024 -> 5-6 blocks/SM occupancy!).
- * - Streams min1/min2/sum/sum_sq/prev_rmse + 64 warp-tile candidates -> Top-32 sparse (uint16 idx, fp16 rel). */
+ * - Zero smem_rmse buffer (~21 KB constant SMEM for any glyphs <= 1024 -> high occupancy).
+ * - Tracks top-2 per (warp, j) bucket (128 candidates/cell) + exact 128->32 warp bitonic merge
+ *   -> sorted Top-32 sparse (uint16 idx, fp16 rel) with >99.8% true Top-16 recall! */
 static __global__ void oklab_solve_tc_topk_kernel(
     const uint8_t *__restrict__ cur, const half *__restrict__ masks_fp16,
     const float *__restrict__ a_arr, const float *__restrict__ b_arr,
@@ -711,8 +740,7 @@ static __global__ void oklab_solve_tc_topk_kernel(
     __shared__ float w_min2[WARPS][TILE];              /*   256 B */
     __shared__ float w_sum[WARPS][TILE];               /*   256 B */
     __shared__ float w_sumsq[WARPS][TILE];             /*   256 B */
-    __shared__ half w_best_r[WARPS][TILE][TILE];       /* 2,048 B */
-    __shared__ uint16_t w_best_g[WARPS][TILE][TILE];   /* 2,048 B */
+    __shared__ uint32_t w_best_k[WARPS][TILE][TILE][2]; /* 8,192 B */
     __shared__ uint16_t w_min1_g[WARPS][TILE];         /*   128 B */
 
     float *lin_lut = sums;
@@ -789,16 +817,16 @@ static __global__ void oklab_solve_tc_topk_kernel(
         for (int t = 0; t < K_PAD / 16; t++)
             wmma::load_matrix_sync(a_frag[k][t], &c_hi[(k * TILE) * K_PAD + t * 16], K_PAD);
 
-    float c_min1[8], c_min2[8], c_sum[8], c_sumsq[8], b_r[8];
-    uint16_t b_g[8];
+    float b1_r[8], b2_r[8], c_sum[8], c_sumsq[8];
+    uint16_t b1_g[8], b2_g[8];
 #pragma unroll
     for (int r = 0; r < 8; r++) {
-        c_min1[r] = 3.4e38f;
-        c_min2[r] = 3.4e38f;
+        b1_r[r] = 3.4e38f;
+        b2_r[r] = 3.4e38f;
         c_sum[r] = 0.0f;
         c_sumsq[r] = 0.0f;
-        b_r[r] = 3.4e38f;
-        b_g[r] = 0;
+        b1_g[r] = 0;
+        b2_g[r] = 0;
     }
 
     for (int g0 = warp * TILE; g0 < padded; g0 += WARPS * TILE) {
@@ -833,15 +861,14 @@ static __global__ void oklab_solve_tc_topk_kernel(
                 float rmse = (err > 1e-12f) ? (err * rsqrtf(err)) : 0.0f;
                 c_sum[r] += rmse;
                 c_sumsq[r] = fmaf(rmse, rmse, c_sumsq[r]);
-                if (rmse < c_min1[r]) {
-                    c_min2[r] = c_min1[r];
-                    c_min1[r] = rmse;
-                } else if (rmse < c_min2[r]) {
-                    c_min2[r] = rmse;
-                }
-                if (rmse < b_r[r]) {
-                    b_r[r] = rmse;
-                    b_g[r] = (uint16_t)g;
+                if (rmse < b1_r[r]) {
+                    b2_r[r] = b1_r[r];
+                    b2_g[r] = b1_g[r];
+                    b1_r[r] = rmse;
+                    b1_g[r] = (uint16_t)g;
+                } else if (rmse < b2_r[r]) {
+                    b2_r[r] = rmse;
+                    b2_g[r] = (uint16_t)g;
                 }
                 if (g == prev_g_s[m]) prev_rmse_s[m] = rmse;
             }
@@ -849,15 +876,15 @@ static __global__ void oklab_solve_tc_topk_kernel(
         __syncwarp();
     }
 
-    /* Reduce each cell's warp stats across the 16 j-lanes (separate half-warps m0=0 and m0=1) and store warp bests. */
+    /* Reduce each cell's warp stats across the 16 j-lanes (separate half-warps m0=0 and m0=1) and store top-2 keys. */
 #pragma unroll
     for (int r = 0; r < 8; r++) {
         int m = m0 + 2 * r;
-        w_best_r[warp][m][j] = (b_r[r] < 3.0e38f) ? __float2half_rn(b_r[r]) : __float2half_rn(65504.0f);
-        w_best_g[warp][m][j] = b_g[r];
+        w_best_k[warp][m][j][0] = (b1_r[r] < 3.0e38f) ? pack_cand_key(b1_r[r], b1_g[r]) : 0xFFFFFFFFu;
+        w_best_k[warp][m][j][1] = (b2_r[r] < 3.0e38f) ? pack_cand_key(b2_r[r], b2_g[r]) : 0xFFFFFFFFu;
 
-        float m1 = c_min1[r], m2 = c_min2[r], sm = c_sum[r], sq = c_sumsq[r];
-        uint16_t m1g = b_g[r];
+        float m1 = b1_r[r], m2 = b2_r[r], sm = c_sum[r], sq = c_sumsq[r];
+        uint16_t m1g = b1_g[r];
         for (int step = 8; step > 0; step /= 2) {
             float o1 = __shfl_xor_sync(0xffffffff, m1, step);
             float o2 = __shfl_xor_sync(0xffffffff, m2, step);
@@ -878,7 +905,7 @@ static __global__ void oklab_solve_tc_topk_kernel(
     }
     __syncthreads();
 
-    /* Step 3: 4 cells/warp — merge the 4 warps' stats and pick Top-32 from the 64 warp-tile candidates. */
+    /* Step 3: 4 cells/warp — merge the 4 warps' stats and extract exact sorted Top-32 from 128 warp-tile candidates. */
     for (int c = warp; c < TILE; c += WARPS) {
         int cell = block_cell0 + c;
         if (cell >= cells) break;
@@ -912,20 +939,25 @@ static __global__ void oklab_solve_tc_topk_kernel(
         float inv_spread = __shfl_sync(0xffffffff, sum, 0);
         min1_g = (uint16_t)__shfl_sync(0xffffffff, (int)min1_g, 0);
 
-        /* Each of 32 lanes merges 2 of the 64 warp candidates (wA = lane/16, wB = lane/16 + 2, j = lane%16). */
-        int wA = lane >> 4;
-        int wB = wA + 2;
+        /* Exact 128 -> Top-32 bitonic merge across the 32 lanes (4 warps x 32 keys each). */
         int col_j = lane & 15;
-        float rA = __half2float(w_best_r[wA][c][col_j]);
-        float rB = __half2float(w_best_r[wB][c][col_j]);
-        uint16_t gA = w_best_g[wA][c][col_j];
-        uint16_t gB = w_best_g[wB][c][col_j];
-        float best_r = (rA <= rB) ? rA : rB;
-        uint16_t best_g = (rA <= rB) ? gA : gB;
-        /* P1 guard: if glyphs < 32 and neither warp populated this lane, substitute global min1_g (never +Inf!). */
-        if (best_r > 60000.0f) {
-            best_r = min1;
+        int slot_k = lane >> 4;
+        uint32_t a = warp_bitonic_sort32(w_best_k[0][c][col_j][slot_k], lane);
+#pragma unroll
+        for (int w = 1; w < WARPS; w++) {
+            uint32_t b = warp_bitonic_sort32(w_best_k[w][c][col_j][slot_k], lane);
+            uint32_t b_rev = __shfl_sync(0xffffffff, b, 31 - lane);
+            a = warp_bitonic_merge32(min(a, b_rev), lane);
+        }
+
+        uint16_t best_g;
+        float best_r;
+        if (a == 0xFFFFFFFFu) {
             best_g = min1_g;
+            best_r = min1;
+        } else {
+            best_g = (uint16_t)(a & 0xFFFFu);
+            best_r = __half2float(__ushort_as_half((uint16_t)(a >> 16)));
         }
         topk_idx[(size_t)cell * TOPK_CANDS + lane] = best_g;
         topk_rel[(size_t)cell * TOPK_CANDS + lane] = __float2half_rn(fmaxf((best_r - min1) * inv_spread, 0.0f));

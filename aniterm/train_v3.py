@@ -243,8 +243,14 @@ def stage1_ste_step(net, clips, masks, probe_ids, step_frac, args, rng=None):
     total_kl_orc = clips.new_zeros(())
     total_colour = clips.new_zeros(())
     total_pop = clips.new_zeros(())
+    total_hold = clips.new_zeros(())
     total_oos = clips.new_zeros(())
     total_ent = clips.new_zeros(())
+    use_rerank = bool(getattr(net, "use_rerank", False))
+    k_total = int(getattr(args, "k_cands", 12))
+    cand_pop_w = float(getattr(args, "cand_pop_weight", 0.0))
+    hold_w = float(getattr(args, "hold_weight", 0.0))
+    hold_margin = float(getattr(args, "hold_margin", 0.002))
 
     rr_grid = torch.arange(rows, device=device)[:, None]
     cc_grid = torch.arange(cols, device=device)[None, :]
@@ -272,9 +278,27 @@ def stage1_ste_step(net, clips, masks, probe_ids, step_frac, args, rng=None):
             blocks_lab = srgb_to_oklab(blocks_srgb)
             fg_lab, bg_lab, errors_oklab = glyph_solve(blocks_lab, masks)
             relative = relative_errors(errors_oklab)
-            shortlist = build_structured_shortlist(
-                errors_oklab, blocks_lab, masks, fg_lab, bg_lab, prev_glyph, probe_ids, k_total=12,
-            )
+            if use_rerank:
+                # 100% inference-matched shortlist: top-(K-2) Oklab + ink-edge from top-32 + prev_glyph.
+                k_top = min(32, errors_oklab.shape[-1])
+                top32 = errors_oklab.topk(k_top, dim=-1, largest=False).indices
+                k_main = max(1, min(k_total - 2, k_top))
+                L_blk = blocks_lab[..., 0].reshape(b, rows, cols, CELL_H, CELL_W)
+                gx = F.pad((L_blk[..., :, 1:] - L_blk[..., :, :-1]).abs(), (0, 1))
+                gy = F.pad((L_blk[..., 1:, :] - L_blk[..., :-1, :]).abs(), (0, 0, 0, 1))
+                w_edge = (1.0 + 4.0 * (gx + gy)).reshape(b, rows, cols, 1, CELL_H * CELL_W)
+                m32 = masks[top32]
+                idx32 = top32[..., None].expand(b, rows, cols, k_top, 3)
+                pred_L = m32 * fg_lab.gather(3, idx32)[..., 0:1] + (1.0 - m32) * bg_lab.gather(3, idx32)[..., 0:1]
+                ink_pos = (w_edge * (pred_L - blocks_lab[..., 0].unsqueeze(-2)).pow(2)).sum(-1).argmin(-1, keepdim=True)
+                slot_ink = top32.gather(-1, ink_pos)
+                fb_idx = min(k_main, k_top - 1)
+                slot_prev = prev_glyph.unsqueeze(-1) if prev_glyph is not None else top32[..., fb_idx:fb_idx + 1]
+                shortlist = torch.cat([top32[..., :k_main], slot_ink, slot_prev], dim=-1)[..., :k_total]
+            else:
+                shortlist = build_structured_shortlist(
+                    errors_oklab, blocks_lab, masks, fg_lab, bg_lab, prev_glyph, probe_ids, k_total=k_total,
+                )
             k_cands = shortlist.shape[-1]
             idx_c = shortlist[..., None].expand(b, rows, cols, k_cands, 3)
             fg_lab_k = fg_lab.gather(3, idx_c)
@@ -303,19 +327,24 @@ def stage1_ste_step(net, clips, masks, probe_ids, step_frac, args, rng=None):
                 state=state, prev_glyph=pg_arg, age=age, lam=0.0,
             )
 
-        base, keep, _ = net.forward_heads(hidden, relative)
-
-        # Shift-invariant out-of-shortlist guard: prevents any out-of-shortlist glyph from overtaking top1_in.
-        if args.oos_weight > 0:
-            in_shortlist = torch.zeros_like(base, dtype=torch.bool).scatter_(-1, shortlist, True)
-            base_in = base.gather(-1, shortlist).masked_fill(dup_mask, -1e9)
-            top1_in = base_in.amax(-1)
-            max_oos = base.masked_fill(in_shortlist, -1e9).amax(-1)
-            oos_excess = F.relu(max_oos - top1_in)
-            total_oos = total_oos + (oos_excess * oos_excess).mean() / length
-
-        full_logits = with_keep(base, keep, prev_glyph)
-        cand_logits = full_logits.gather(-1, shortlist).masked_fill(dup_mask, -1e9)  # (B, R, C, K)
+        if use_rerank:
+            cell_h, cell_out, err_mod, keep, hold = net.forward_heads_sparse(hidden)
+            shortlist_rel = relative.gather(-1, shortlist)
+            cand_logits = net.score_candidates(
+                cell_h, cell_out, err_mod, keep, shortlist, shortlist_rel, prev_glyph=prev_glyph,
+            ).masked_fill(dup_mask, -1e9)
+        else:
+            base, keep, hold = net.forward_heads(hidden, relative)
+            # Shift-invariant out-of-shortlist guard: prevents any out-of-shortlist glyph from overtaking top1_in.
+            if args.oos_weight > 0:
+                in_shortlist = torch.zeros_like(base, dtype=torch.bool).scatter_(-1, shortlist, True)
+                base_in = base.gather(-1, shortlist).masked_fill(dup_mask, -1e9)
+                top1_in = base_in.amax(-1)
+                max_oos = base.masked_fill(in_shortlist, -1e9).amax(-1)
+                oos_excess = F.relu(max_oos - top1_in)
+                total_oos = total_oos + (oos_excess * oos_excess).mean() / length
+            full_logits = with_keep(base, keep, prev_glyph)
+            cand_logits = full_logits.gather(-1, shortlist).masked_fill(dup_mask, -1e9)  # (B, R, C, K)
         p_cand = F.softmax(cand_logits / tau, dim=-1)
         hard_idx = cand_logits.argmax(-1)
         chosen_glyph = shortlist.gather(-1, hard_idx.unsqueeze(-1)).squeeze(-1)  # (B, R, C)
@@ -334,7 +363,7 @@ def stage1_ste_step(net, clips, masks, probe_ids, step_frac, args, rng=None):
         step_col = torch.utils.checkpoint.checkpoint(_col_loss_s1, shown, cur, use_reentrant=False)
         total_colour = total_colour + step_col / length
 
-        # 2. Exact K=12 discrete counterfactual expectation on strided (3,5) lattice (zero Taylor bias, zero MC noise!).
+        # 2. Exact K-candidate discrete counterfactual expectation on strided (3,5) lattice (zero Taylor bias!).
         if rng is not None:
             dy = int(rng.integers(3))
             dx = int(rng.integers(5))
@@ -358,6 +387,17 @@ def stage1_ste_step(net, clips, masks, probe_ids, step_frac, args, rng=None):
                 kernel_size=(3, 5), stride=1,
             ) * 15.0  # (B, K, R, C)
             exact_L_k = vor_bk.permute(0, 2, 3, 1)  # (B, R, C, K)
+
+            # Single-stage counterfactual temporal pop cost on low-motion pixels (0 on fast motion!).
+            if t > 0 and (cand_pop_w > 0 or hold_w > 0):
+                prev_shown_blk = to_blocks(prev_shown)  # (B, R, C, 72, 3)
+                src_delta = (blocks_srgb - to_blocks(prev_src)).abs().mean(dim=-1)  # (B, R, C, 72)
+                slow_mask = (src_delta < (12.0 / 255.0)).float()
+                if cand_pop_w > 0:
+                    cand_delta = (r_k - prev_shown_blk.unsqueeze(3)).abs().mean(dim=-1)
+                    pop_k = (F.relu(cand_delta - src_delta.unsqueeze(3) - (2.0 / 255.0)) * slow_mask.unsqueeze(3)).mean(dim=-1)
+                    exact_L_k = exact_L_k + cand_pop_w * pop_k
+
             min_L = exact_L_k.masked_fill(dup_mask, 1e9).amin(-1, keepdim=True)
             regret_k = (exact_L_k - min_L).masked_fill(dup_mask, 0.0)
 
@@ -370,6 +410,39 @@ def stage1_ste_step(net, clips, masks, probe_ids, step_frac, args, rng=None):
         step_kl_orc = -(q_oracle * log_p_cand).sum(-1)[:, lat_mask].mean()
         total_kl_orc = total_kl_orc + step_kl_orc / length
 
+        # Exact binary counterfactual supervision for hold_head (freezes glyph+fg+bg on calm cells, zero lag on motion!).
+        skip_t = None
+        if t > 0 and hold_w > 0:
+            with torch.no_grad():
+                blks_hold = blocks_chosen.detach().clone()
+                blks_hold[:, lat_mask] = prev_shown_blk[:, lat_mask]
+                imgs_2 = torch.cat([shown.detach(), from_blocks(blks_hold)], dim=0)
+                cur_2 = torch.cat([cur, cur], dim=0)
+                lmap_2 = anti_goodhart_loss_map(
+                    imgs_2, cur_2,
+                    pix_w=args.glyph_pix_weight, blur_w=args.glyph_blur_weight,
+                    ink_w=args.glyph_ink_weight, vgg_w=args.glyph_vgg_weight,
+                )
+                cm_2 = cell_mean(lmap_2).view(2, b, rows, cols)
+                vor_2 = F.avg_pool2d(
+                    F.pad(cm_2.reshape(2 * b, 1, rows, cols), (2, 2, 1, 1), mode="replicate"),
+                    kernel_size=(3, 5), stride=1,
+                ).view(2, b, rows, cols) * 15.0
+                L_new_sp, L_hold_sp = vor_2[0], vor_2[1]
+                new_delta = (blocks_chosen.detach() - prev_shown_blk).abs().mean(dim=-1)
+                pop_new = (F.relu(new_delta - src_delta - (2.0 / 255.0)) * slow_mask).mean(dim=-1)
+                moving_mask = 1.0 - slow_mask
+                err_hold_px = (prev_shown_blk - blocks_srgb).abs().mean(dim=-1)
+                err_new_px = (blocks_chosen.detach() - blocks_srgb).abs().mean(dim=-1)
+                lag_hold = (F.relu(err_hold_px - err_new_px) * moving_mask).mean(dim=-1)
+                eff_pop_w = cand_pop_w if cand_pop_w > 0 else 2.0
+                cost_new = L_new_sp + eff_pop_w * pop_new
+                cost_hold = L_hold_sp + 8.0 * lag_hold + hold_margin
+                q_hold = torch.sigmoid((cost_new - cost_hold) / args.oracle_temp)
+            step_hold = F.binary_cross_entropy_with_logits(hold[:, lat_mask], q_hold[:, lat_mask])
+            total_hold = total_hold + step_hold / max(length - 1, 1)
+            skip_t = hold.detach() > 0
+
         if t > 0 and args.pop_weight > 0:
             total_pop = total_pop + args.pop_weight * pop_penalty(prev_src, cur, prev_shown.detach(), shown) / (length - 1)
 
@@ -378,15 +451,29 @@ def stage1_ste_step(net, clips, masks, probe_ids, step_frac, args, rng=None):
             ent = -(lp.exp() * lp.masked_fill(dup_mask, 0.0)).sum(-1).mean()
             total_ent = total_ent + ent / length
 
-        prev_shown = shown.detach()
-        prev_glyph = chosen_glyph.detach()
+        if skip_t is not None:
+            blks_eff = torch.where(skip_t[..., None, None], prev_shown_blk, blocks_chosen.detach())
+            prev_shown = from_blocks(blks_eff)
+            prev_glyph = torch.where(skip_t, prev_glyph, chosen_glyph.detach())
+            age = torch.where(skip_t, age + 1.0, torch.zeros_like(age))
+        else:
+            prev_shown = shown.detach()
+            prev_glyph = chosen_glyph.detach()
         state = next_state  # REAL TBPTT across unroll!
 
-    loss = args.glyph_weight * total_kl_orc + total_colour + total_pop + args.oos_weight * total_oos - ent_w * total_ent
+    loss = (
+        args.glyph_weight * total_kl_orc
+        + total_colour
+        + total_pop
+        + hold_w * total_hold
+        + (args.oos_weight * total_oos if not use_rerank else 0.0)
+        - ent_w * total_ent
+    )
     stats = {
         "kl_orc": round(float(total_kl_orc.item()), 4),
         "regret": round(float(total_regret.item()), 5),
         "col": round(float(total_colour.item()), 4),
+        "hold": round(float(total_hold.item()), 4),
         "oos": round(float(total_oos.item()), 5),
         "prior": round(float(net.prior_scale.item()), 2),
     }
@@ -475,33 +562,75 @@ def stage2_lattice_rl_step(net, ref_net, clips, masks, ansi_tables, rng, args):
                 state=state, prev_glyph=pg_arg, age=age, lam=lam_bg,
             )
 
-        base, keep, hold = net.forward_heads(hidden, relative)
-        pol_logits = with_keep(base, keep, prev_glyph)
-        policy = torch.distributions.Categorical(logits=pol_logits)
+        if getattr(net, "use_rerank", False):
+            cell_h, cell_out, err_mod, keep, hold = net.forward_heads_sparse(hidden)
+            k_top = min(32, relative.shape[-1])
+            top_rel, top_idx = relative.topk(k_top, dim=-1, largest=False)
+            if prev_glyph is not None:
+                pg_safe = prev_glyph.clamp(min=0)
+                pg_rel = relative.gather(-1, pg_safe[..., None])
+                c_idx = torch.cat([top_idx, pg_safe[..., None]], dim=-1)
+                c_rel = torch.cat([top_rel, pg_rel], dim=-1)
+                c_valid = torch.ones_like(c_idx, dtype=torch.bool)
+                c_valid[..., -1] = (prev_glyph >= 0) & ~(top_idx == pg_safe[..., None]).any(dim=-1)
+            else:
+                c_idx, c_rel = top_idx, top_rel
+                c_valid = torch.ones_like(c_idx, dtype=torch.bool)
+            pol_logits = net.score_candidates(
+                cell_h, cell_out, err_mod, keep, c_idx, c_rel, prev_glyph=prev_glyph,
+            ).masked_fill(~c_valid, -1e9)
+            policy = torch.distributions.Categorical(logits=pol_logits)
+            if ref_net is not None and args.kl > 0:
+                with torch.no_grad():
+                    rh, ref_state = ref_net.forward_features(
+                        cur, prev_src, prev_shown, errors_oklab, relative,
+                        state=ref_state, prev_glyph=prev_glyph, age=age, lam=0.0,
+                    )
+                    rch, rco, rem, rk, _ = ref_net.forward_heads_sparse(rh)
+                    ref_logits = ref_net.score_candidates(
+                        rch, rco, rem, rk, c_idx, c_rel, prev_glyph=prev_glyph,
+                    ).masked_fill(~c_valid, -1e9)
+                log_p = F.log_softmax(pol_logits, dim=-1)
+                log_q = F.log_softmax(ref_logits, dim=-1)
+                kl_sum = kl_sum + (log_p.exp() * (log_p - log_q).masked_fill(~c_valid, 0.0)).sum(-1).mean() / length
+            dy = int(rng.integers(3))
+            dx = int(rng.integers(5))
+            lat_mask = ((rr_grid % 3) == dy) & ((cc_grid % 5) == dx)
+            greedy_pos = pol_logits.argmax(-1)
+            sampled_pos = policy.sample()
+            pos = torch.where(lat_mask[None], sampled_pos, greedy_pos)
+            glyph = c_idx.gather(-1, pos.unsqueeze(-1)).squeeze(-1)
+            log_prob = policy.log_prob(pos)
+            if args.entropy > 0:
+                ent_sum = ent_sum + policy.entropy().mean() / length
+        else:
+            base, keep, hold = net.forward_heads(hidden, relative)
+            pol_logits = with_keep(base, keep, prev_glyph)
+            policy = torch.distributions.Categorical(logits=pol_logits)
 
-        # KL anchor against frozen Stage-1 ref_net on with_keep(base, keep, prev_glyph) (prevents keep runaway!).
-        if ref_net is not None and args.kl > 0:
-            with torch.no_grad():
-                rh, ref_state = ref_net.forward_features(
-                    cur, prev_src, prev_shown, errors_oklab, relative,
-                    state=ref_state, prev_glyph=prev_glyph, age=age, lam=0.0,
-                )
-                rb, rk, _ = ref_net.forward_heads(rh, relative)
-                ref_logits = with_keep(rb, rk, prev_glyph)
-            log_p = F.log_softmax(pol_logits, dim=-1)
-            log_q = F.log_softmax(ref_logits, dim=-1)
-            kl_sum = kl_sum + (log_p.exp() * (log_p - log_q)).sum(-1).mean() / length
+            # KL anchor against frozen Stage-1 ref_net on with_keep(base, keep, prev_glyph) (prevents keep runaway!).
+            if ref_net is not None and args.kl > 0:
+                with torch.no_grad():
+                    rh, ref_state = ref_net.forward_features(
+                        cur, prev_src, prev_shown, errors_oklab, relative,
+                        state=ref_state, prev_glyph=prev_glyph, age=age, lam=0.0,
+                    )
+                    rb, rk, _ = ref_net.forward_heads(rh, relative)
+                    ref_logits = with_keep(rb, rk, prev_glyph)
+                log_p = F.log_softmax(pol_logits, dim=-1)
+                log_q = F.log_softmax(ref_logits, dim=-1)
+                kl_sum = kl_sum + (log_p.exp() * (log_p - log_q)).sum(-1).mean() / length
 
-        # Strided (3, 5) exploration lattice: sample ONLY on 1/15 widely spaced cells; 14/15 take shared greedy argmax!
-        dy = int(rng.integers(3))
-        dx = int(rng.integers(5))
-        lat_mask = ((rr_grid % 3) == dy) & ((cc_grid % 5) == dx)  # (R, C) bool
-        greedy_g = pol_logits.argmax(-1)
-        sampled_g = policy.sample()
-        glyph = torch.where(lat_mask[None], sampled_g, greedy_g)
-        log_prob = policy.log_prob(glyph)
-        if args.entropy > 0:
-            ent_sum = ent_sum + policy.entropy().mean() / length
+            # Strided (3, 5) exploration lattice: sample ONLY on 1/15 widely spaced cells; 14/15 take shared greedy argmax!
+            dy = int(rng.integers(3))
+            dx = int(rng.integers(5))
+            lat_mask = ((rr_grid % 3) == dy) & ((cc_grid % 5) == dx)  # (R, C) bool
+            greedy_g = pol_logits.argmax(-1)
+            sampled_g = policy.sample()
+            glyph = torch.where(lat_mask[None], sampled_g, greedy_g)
+            log_prob = policy.log_prob(glyph)
+            if args.entropy > 0:
+                ent_sum = ent_sum + policy.entropy().mean() / length
 
         fg_lab_c = fg_lab_b[b_idx, r_idx, c_idx, glyph]
         bg_lab_c = bg_lab_b[b_idx, r_idx, c_idx, glyph]
@@ -743,6 +872,12 @@ def main():
     p.add_argument("--unet-depth", type=int, default=4)
     p.add_argument("--post-depth", type=int, default=1)
     p.add_argument("--basis-dim", type=int, default=32)
+    p.add_argument("--rerank", action="store_true", help="v3.2: shortlist-native candidate-aware nonlinear reranker")
+    p.add_argument("--rerank-dim", type=int, default=32)
+    p.add_argument("--k-cands", type=int, default=12, help="Stage 1 shortlist size (12 for v3.1, 16 for v3.2)")
+    p.add_argument("--cand-pop-weight", type=float, default=0.0, help="Stage 1 counterfactual per-candidate pop weight")
+    p.add_argument("--hold-weight", type=float, default=0.0, help="Stage 1 exact binary counterfactual hold-head weight")
+    p.add_argument("--hold-margin", type=float, default=0.002, help="Stage 1 hold margin to avoid unnecessary freezes")
     p.add_argument("--no-film", action="store_true", help="Disable FiLM lambda conditioning (pure sharp model)")
     p.add_argument("--film-lambda", action="store_true", help="Stage 2: train across FiLM lambda in [0, 0.60]")
     p.add_argument("--fixed-lambda", type=float, default=0.0, help="Stage 2: fixed lambda when --film-lambda is off")
@@ -810,6 +945,7 @@ def main():
             width=args.width, unet_width=args.unet_width, pre_depth=args.pre_depth,
             unet_depth=args.unet_depth, post_depth=args.post_depth, basis_dim=args.basis_dim,
             use_film=(not args.no_film), custom_masks=custom_masks,
+            use_rerank=args.rerank, rerank_dim=args.rerank_dim,
         ).to(device)
 
     ref_net = None
@@ -831,7 +967,7 @@ def main():
 
     print(
         f"[train_v3 stage={args.stage}] out={args.out} params={sum(p.numel() for p in net.parameters()):,} "
-        f"glyphs={net.n_glyphs} basis={net.basis_dim} film={net.use_film} corpus={loaded_names}",
+        f"glyphs={net.n_glyphs} basis={net.basis_dim} rerank={net.use_rerank} film={net.use_film} corpus={loaded_names}",
         flush=True,
     )
     (args.out / "config.json").write_text(json.dumps({k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}, indent=2))

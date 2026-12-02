@@ -855,6 +855,219 @@ static __global__ void pick_oklab_topk_kernel(
     }
 }
 
+static __device__ __forceinline__ float eval_rerank_cand(
+    const float *cell_h, const float *cell_out, const float *w_rel, const float *w_inv, const float *w_prev,
+    const void *cand_h, int cand_half, int rerank_dim, int g, float rel, int is_prev,
+    float prior_scale, float e0, float e1, float keep_val) {
+    float r_pos = fmaxf(rel, 0.0f);
+    float rc = fminf(r_pos, 10.0f);
+    float inv_r = __frcp_rn(1.0f + r_pos);
+    float dot0 = 0.0f, dot1 = 0.0f;
+    size_t brow = (size_t)g * rerank_dim;
+    if (cand_half && (rerank_dim & 1) == 0) {
+        const half2 *c2 = (const half2 *)((const half *)cand_h + brow);
+        int pairs = rerank_dim >> 1;
+        for (int p = 0; p < pairs; p++) {
+            float2 cv = __half22float2(__ldg(c2 + p));
+            int d0 = 2 * p, d1 = d0 + 1;
+            float x0 = cell_h[d0] + cv.x + w_rel[d0] * rc + w_inv[d0] * inv_r + (is_prev ? w_prev[d0] : 0.0f);
+            float x1 = cell_h[d1] + cv.y + w_rel[d1] * rc + w_inv[d1] * inv_r + (is_prev ? w_prev[d1] : 0.0f);
+            float z0 = x0 * __frcp_rn(1.0f + __expf(-x0));
+            float z1 = x1 * __frcp_rn(1.0f + __expf(-x1));
+            dot0 = fmaf(cell_out[d0], z0, dot0);
+            dot1 = fmaf(cell_out[d1], z1, dot1);
+        }
+    } else {
+        for (int d = 0; d < rerank_dim; d++) {
+            float cv = read_scalar(cand_h, cand_half, brow + d);
+            float x = cell_h[d] + cv + w_rel[d] * rc + w_inv[d] * inv_r + (is_prev ? w_prev[d] : 0.0f);
+            float z = x * __frcp_rn(1.0f + __expf(-x));
+            dot0 = fmaf(cell_out[d], z, dot0);
+        }
+    }
+    return fmaf(-prior_scale, rel, fmaf(e0, rel, e1 * inv_r + (dot0 + dot1))) + (is_prev ? keep_val : 0.0f);
+}
+
+/* v3.2 Warp-per-cell candidate-aware nonlinear reranker over Top-32 shortlist + prev_glyph. */
+static __global__ void pick_oklab_rerank_kernel(
+    const uint8_t *__restrict__ cur,
+    const void *__restrict__ cell_h, int cell_h_half,
+    const void *__restrict__ cell_out, int cell_out_half,
+    const void *__restrict__ err_mod, int err_half,
+    const void *__restrict__ cand_h, int cand_half,
+    const void *__restrict__ w_rel, int w_half,
+    const void *__restrict__ w_inv, const void *__restrict__ w_prev,
+    int rerank_dim,
+    const uint16_t *__restrict__ topk_idx, const half *__restrict__ topk_rel,
+    const float *__restrict__ prev_rel, const void *__restrict__ keep, int keep_half,
+    const void *__restrict__ hold, int hold_half, const int64_t *__restrict__ prev_glyph,
+    const uint8_t *__restrict__ prev_fg, const uint8_t *__restrict__ prev_bg, const float *__restrict__ alpha_masks,
+    const float *__restrict__ a_arr, const float *__restrict__ b_arr, const float *__restrict__ c_arr,
+    const float *__restrict__ inv_det, int glyphs, float prior_scale, int64_t *__restrict__ glyph_out,
+    uint8_t *__restrict__ fg_out, uint8_t *__restrict__ bg_out, uint8_t *__restrict__ shown,
+    float *__restrict__ fg_lab_out, float *__restrict__ bg_lab_out, int cells, int H, int W) {
+    __shared__ float lin_lut[256];
+    __shared__ float s_w_rel[MAX_BASIS_DIM];
+    __shared__ float s_w_inv[MAX_BASIS_DIM];
+    __shared__ float s_w_prev[MAX_BASIS_DIM];
+    __shared__ float s_cell_h[PICK_FUSED_WARPS][MAX_BASIS_DIM];
+    __shared__ float s_cell_out[PICK_FUSED_WARPS][MAX_BASIS_DIM];
+    __shared__ uint8_t colours[PICK_FUSED_WARPS][2][3];
+
+    if (threadIdx.x < 256) lin_lut[threadIdx.x] = c_lin_lut[threadIdx.x];
+    if (threadIdx.x < rerank_dim) {
+        s_w_rel[threadIdx.x] = read_scalar(w_rel, w_half, threadIdx.x);
+        s_w_inv[threadIdx.x] = read_scalar(w_inv, w_half, threadIdx.x);
+        s_w_prev[threadIdx.x] = read_scalar(w_prev, w_half, threadIdx.x);
+    }
+    __syncthreads();
+
+    int warp = threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+    int cell = blockIdx.x * PICK_FUSED_WARPS + warp;
+    if (cell >= cells) return;
+
+    int rows = H / CELL_H, cols = W / CELL_W;
+    int n = cell / (rows * cols), row = cell / cols % rows, col = cell % cols;
+    int64_t kept = prev_glyph[cell];
+    int held = (kept >= 0 && read_scalar(hold, hold_half, cell) > 0.0f);
+    int chosen;
+
+    if (held) {
+        chosen = (int)kept;
+        if (lane < 3) {
+            colours[warp][0][lane] = prev_fg[(size_t)cell * 3 + lane];
+            colours[warp][1][lane] = prev_bg[(size_t)cell * 3 + lane];
+        }
+        if ((fg_lab_out != nullptr || bg_lab_out != nullptr) && lane < 2) {
+            const uint8_t *src = lane == 0 ? prev_fg : prev_bg;
+            float L, A, B;
+            linear_to_oklab3_fast(lin_lut[src[(size_t)cell * 3 + 0]], lin_lut[src[(size_t)cell * 3 + 1]],
+                                  lin_lut[src[(size_t)cell * 3 + 2]], &L, &A, &B);
+            float *dst = lane == 0 ? fg_lab_out : bg_lab_out;
+            if (dst != nullptr) {
+                dst[(size_t)cell * 3 + 0] = L;
+                dst[(size_t)cell * 3 + 1] = A;
+                dst[(size_t)cell * 3 + 2] = B;
+            }
+        }
+        __syncwarp();
+    } else {
+        for (int d = lane; d < rerank_dim; d += 32) {
+            s_cell_h[warp][d] = read_scalar(cell_h, cell_h_half, (size_t)cell * rerank_dim + d);
+            s_cell_out[warp][d] = read_scalar(cell_out, cell_out_half, (size_t)cell * rerank_dim + d);
+        }
+        __syncwarp();
+        float e0 = read_scalar(err_mod, err_half, (size_t)cell * 2 + 0);
+        float e1 = read_scalar(err_mod, err_half, (size_t)cell * 2 + 1);
+        float keep_val = read_scalar(keep, keep_half, cell);
+        const uint16_t *idx_row = topk_idx + (size_t)cell * TOPK_CANDS;
+        const half *rel_row = topk_rel + (size_t)cell * TOPK_CANDS;
+
+        float top = 0.0f;
+        int top_glyph = MAX_GLYPHS;
+        int saw_kept = 0;
+
+        {
+            int g = (int)idx_row[lane];
+            float rel = __half2float(rel_row[lane]);
+            int is_prev = (g == kept) ? 1 : 0;
+            if (is_prev) saw_kept = 1;
+            float logit = eval_rerank_cand(
+                s_cell_h[warp], s_cell_out[warp], s_w_rel, s_w_inv, s_w_prev,
+                cand_h, cand_half, rerank_dim, g, rel, is_prev, prior_scale, e0, e1, keep_val);
+            if (beats(logit, g, top, top_glyph)) {
+                top = logit;
+                top_glyph = g;
+            }
+        }
+        int any_kept = __any_sync(0xffffffff, saw_kept);
+        if (!any_kept && kept >= 0 && kept < glyphs && lane == 0) {
+            int g = (int)kept;
+            float rel = (prev_rel != nullptr) ? prev_rel[cell] : 0.0f;
+            float logit = eval_rerank_cand(
+                s_cell_h[warp], s_cell_out[warp], s_w_rel, s_w_inv, s_w_prev,
+                cand_h, cand_half, rerank_dim, g, rel, 1, prior_scale, e0, e1, keep_val);
+            if (beats(logit, g, top, top_glyph)) {
+                top = logit;
+                top_glyph = g;
+            }
+        }
+        for (int step = 16; step > 0; step /= 2) {
+            float o_top = __shfl_xor_sync(0xffffffff, top, step);
+            int o_glyph = __shfl_xor_sync(0xffffffff, top_glyph, step);
+            if (beats(o_top, o_glyph, top, top_glyph)) {
+                top = o_top;
+                top_glyph = o_glyph;
+            }
+        }
+        chosen = __shfl_sync(0xffffffff, top_glyph, 0);
+
+        float pL[3], pA[3], pB[3], pm[3];
+        float sumL = 0.0f, sumA = 0.0f, sumB = 0.0f;
+        for (int it = 0; it < 3; it++) {
+            int p = lane + 32 * it;
+            if (p < PIXELS) {
+                int at = pixel_offset(n, row, col, p, H, W);
+                linear_to_oklab3_fast(lin_lut[cur[at]], lin_lut[cur[at + 1]], lin_lut[cur[at + 2]],
+                                      &pL[it], &pA[it], &pB[it]);
+                pm[it] = alpha_masks[(size_t)chosen * PIXELS + p];
+                sumL += pL[it];
+                sumA += pA[it];
+                sumB += pB[it];
+            }
+        }
+        float muL = warp_sum_float(sumL) * (1.0f / PIXELS);
+        float muA = warp_sum_float(sumA) * (1.0f / PIXELS);
+        float muB = warp_sum_float(sumB) * (1.0f / PIXELS);
+
+        float cL = 0.0f, cA = 0.0f, cB = 0.0f;
+        for (int it = 0; it < 3; it++) {
+            int p = lane + 32 * it;
+            if (p < PIXELS) {
+                cL = fmaf(pm[it], pL[it] - muL, cL);
+                cA = fmaf(pm[it], pA[it] - muA, cA);
+                cB = fmaf(pm[it], pB[it] - muB, cB);
+            }
+        }
+        float s1L = warp_sum_float(cL), s1A = warp_sum_float(cA), s1B = warp_sum_float(cB);
+        if (lane < 2) {
+            int is_bg = lane;
+            float idet = inv_det[chosen];
+            float w = idet > 0.0f ? (is_bg ? -(a_arr[chosen] + b_arr[chosen]) : (c_arr[chosen] + b_arr[chosen])) * idet
+                                  : 0.0f;
+            float l0 = muL + w * s1L, l1 = muA + w * s1A, l2 = muB + w * s1B;
+            float *lab_dst = is_bg ? bg_lab_out : fg_lab_out;
+            if (lab_dst != nullptr) {
+                lab_dst[(size_t)cell * 3 + 0] = l0;
+                lab_dst[(size_t)cell * 3 + 1] = l1;
+                lab_dst[(size_t)cell * 3 + 2] = l2;
+            }
+            if ((is_bg ? bg_out : fg_out) != nullptr || shown != nullptr) {
+                oklab_to_srgb_u8(l0, l1, l2, colours[warp][is_bg]);
+            }
+        }
+        __syncwarp();
+    }
+
+    if (glyph_out != nullptr && lane == 0) glyph_out[cell] = chosen;
+    if (fg_out != nullptr && lane < 3) fg_out[(size_t)cell * 3 + lane] = colours[warp][0][lane];
+    if (bg_out != nullptr && lane < 3) bg_out[(size_t)cell * 3 + lane] = colours[warp][1][lane];
+    if (shown != nullptr) {
+        for (int it = 0; it < 3; it++) {
+            int p = lane + 32 * it;
+            if (p < PIXELS) {
+                int at = pixel_offset(n, row, col, p, H, W);
+                float m = alpha_masks[(size_t)chosen * PIXELS + p];
+                for (int k = 0; k < 3; k++) {
+                    float blended = m * (float)colours[warp][0][k] + (1.0f - m) * (float)colours[warp][1][k];
+                    shown[at + k] = (uint8_t)fminf(fmaxf(rintf(blended), 0.0f), 255.0f);
+                }
+            }
+        }
+    }
+}
+
 /* Fused uint8 (cur, prev, shown) -> (N, H, W, 9) fp16/fp32 channels-last input pack using 256-entry LUTs. */
 static __global__ void pack_pix9_kernel(const uint8_t *__restrict__ cur, const uint8_t *__restrict__ prev,
                                         const uint8_t *__restrict__ shown, void *__restrict__ out_pix9,
@@ -1247,5 +1460,30 @@ extern "C" int aniterm_render_shown(const int64_t *glyph, const uint8_t *fg, con
     if ((long long)N * H * W * 3 > INT_MAX) return (int)cudaErrorInvalidValue;
     int cells = N * (H / CELL_H) * (W / CELL_W);
     render_shown_kernel<<<cells, PIXELS, 0, stream>>>(glyph, fg, bg, masks, is_alpha, shown, H, W);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int aniterm_pick_oklab_rerank(
+    const uint8_t *cur, const void *cell_h, int cell_h_half, const void *cell_out, int cell_out_half,
+    const void *err_mod, int err_half, const void *cand_h, int cand_half,
+    const void *w_rel, int w_half, const void *w_inv, const void *w_prev, int rerank_dim,
+    const uint16_t *topk_idx, const half *topk_rel, const float *prev_rel,
+    const void *keep, int keep_half, const void *hold, int hold_half,
+    const int64_t *prev_glyph, const uint8_t *prev_fg, const uint8_t *prev_bg,
+    const float *alpha_masks, const float *a, const float *b, const float *c, const float *inv_det,
+    int glyphs, float prior_scale, int64_t *glyph_out, uint8_t *fg_out, uint8_t *bg_out, uint8_t *shown,
+    float *fg_lab_out, float *bg_lab_out, int N, int H, int W, cudaStream_t stream) {
+    if (glyphs < 2 || glyphs > MAX_GLYPHS) return (int)cudaErrorInvalidValue;
+    if (rerank_dim < 1 || rerank_dim > MAX_BASIS_DIM) return (int)cudaErrorInvalidValue;
+    if (N < 1 || H < CELL_H || W < CELL_W || H % CELL_H || W % CELL_W) return (int)cudaErrorInvalidValue;
+    if ((long long)N * H * W * 3 > INT_MAX) return (int)cudaErrorInvalidValue;
+    int cells = N * (H / CELL_H) * (W / CELL_W);
+    int blocks = (cells + PICK_FUSED_WARPS - 1) / PICK_FUSED_WARPS;
+    pick_oklab_rerank_kernel<<<blocks, PICK_FUSED_WARPS * 32, 0, stream>>>(
+        cur, cell_h, cell_h_half, cell_out, cell_out_half, err_mod, err_half, cand_h, cand_half,
+        w_rel, w_half, w_inv, w_prev, rerank_dim, topk_idx, topk_rel, prev_rel,
+        keep, keep_half, hold, hold_half, prev_glyph, prev_fg, prev_bg,
+        alpha_masks, a, b, c, inv_det, glyphs, prior_scale,
+        glyph_out, fg_out, bg_out, shown, fg_lab_out, bg_lab_out, cells, H, W);
     return (int)cudaGetLastError();
 }

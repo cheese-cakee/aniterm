@@ -466,7 +466,8 @@ class GlyphNetV3(nn.Module):
     version = 3
 
     def __init__(self, width=64, unet_width=96, pre_depth=1, unet_depth=4, post_depth=1,
-                 basis_dim=32, n_glyphs=N_GLYPHS, use_film=True, custom_masks=None):
+                 basis_dim=32, n_glyphs=N_GLYPHS, use_film=True, custom_masks=None,
+                 use_rerank=False, rerank_dim=32):
         super().__init__()
         self.version = 3
         self.width = int(width)
@@ -476,6 +477,7 @@ class GlyphNetV3(nn.Module):
         self.post_depth = int(post_depth)
         self.depth = self.pre_depth + self.post_depth
         self.use_film = bool(use_film)
+        self.use_rerank = bool(use_rerank)
 
         if custom_masks is not None:
             m_arr = np.ascontiguousarray(custom_masks, dtype=np.float32)
@@ -508,7 +510,25 @@ class GlyphNetV3(nn.Module):
         block_widths = ([width] * self.pre_depth + [unet_width] * self.unet_depth + [width] * self.post_depth)
         self.film_lambda = FiLMLambda(block_widths) if self.use_film else None
 
-        self.glyph_spatial_head = nn.Conv2d(width, eff_basis, 1)
+        if self.use_rerank:
+            eff_rr = min(int(rerank_dim), 64)
+            self.rerank_dim = eff_rr
+            self.glyph_spatial_head = None
+            self.rerank_cell = nn.Conv2d(width, eff_rr, 1)
+            self.rerank_out = nn.Conv2d(width, eff_rr, 1)
+            cand_init = torch.zeros(self.n_glyphs, eff_rr, dtype=torch.float32)
+            k_copy = min(eff_rr, u.shape[1])
+            cand_init[:, :k_copy] = u[:, :k_copy] * (self.n_glyphs ** 0.5) * 0.5
+            self.cand_h = nn.Parameter(cand_init.contiguous())
+            self.w_rel = nn.Parameter(torch.linspace(-0.3, 0.3, eff_rr))
+            self.w_inv = nn.Parameter(torch.linspace(0.3, -0.3, eff_rr))
+            self.w_prev = nn.Parameter(torch.full((eff_rr,), 0.25))
+            _init_head(self.rerank_cell, std=0.05, bias=0.0)
+            _init_head(self.rerank_out, std=1e-3, bias=0.0)
+        else:
+            self.rerank_dim = 0
+            self.glyph_spatial_head = nn.Conv2d(width, eff_basis, 1)
+            _init_head(self.glyph_spatial_head, std=0.01, bias=0.0)
         self.err_mod_head = nn.Conv2d(width, 2, 1)
         self.keep_head = nn.Conv2d(width, 1, 1)
         self.hold_head = nn.Conv2d(width, 1, 1)
@@ -519,7 +539,6 @@ class GlyphNetV3(nn.Module):
             nn.Conv2d(colour_hidden, 6, 1),
         )
 
-        _init_head(self.glyph_spatial_head, std=0.01, bias=0.0)
         _init_head(self.err_mod_head, std=0.01, bias=0.0)
         _init_head(self.keep_head, std=0.01, bias=KEEP_INIT_V2)
         _init_head(self.hold_head, std=0.01, bias=HOLD_INIT)
@@ -614,13 +633,54 @@ class GlyphNetV3(nn.Module):
 
     def forward_heads_sparse(self, hidden):
         """Return compact per-cell heads without materializing (B, R, C, N_GLYPHS)."""
-        spatial_emb = self.glyph_spatial_head(hidden).permute(0, 2, 3, 1)
         err_mod = self.err_mod_head(hidden).permute(0, 2, 3, 1)
         keep = KEEP_MAX * torch.sigmoid(self.keep_head(hidden)[:, 0])
         hold = self.hold_head(hidden)[:, 0]
+        if self.use_rerank:
+            cell_h = self.rerank_cell(hidden).permute(0, 2, 3, 1)
+            cell_out = self.rerank_out(hidden).permute(0, 2, 3, 1)
+            return cell_h, cell_out, err_mod, keep, hold
+        spatial_emb = self.glyph_spatial_head(hidden).permute(0, 2, 3, 1)
         return spatial_emb, err_mod, keep, hold
 
+    def score_candidates(self, cell_h, cell_out, err_mod, keep, cand_idx, cand_rel, prev_glyph=None, keep_bias=0.0):
+        """Exact nonlinear candidate reranker over shortlist (B, R, C, K); matches pick_oklab_rerank_kernel."""
+        r_f = cand_rel.float()
+        r_pos = r_f.clamp(min=0.0)
+        rc = r_pos.clamp(max=10.0)
+        inv_r = 1.0 / (1.0 + r_pos)
+        ch = self.cand_h.float()[cand_idx]
+        if prev_glyph is not None:
+            is_prev = ((cand_idx == prev_glyph[..., None]) & (prev_glyph[..., None] >= 0)).float()
+        else:
+            is_prev = torch.zeros_like(r_pos)
+        x = (
+            cell_h.float().unsqueeze(-2)
+            + ch
+            + self.w_rel.float() * rc.unsqueeze(-1)
+            + self.w_inv.float() * inv_r.unsqueeze(-1)
+            + self.w_prev.float() * is_prev.unsqueeze(-1)
+        )
+        nl = (cell_out.float().unsqueeze(-2) * nn.functional.silu(x)).sum(dim=-1)
+        em = err_mod.float()
+        eff_keep = keep.float() + float(keep_bias)
+        return (
+            -self.prior_scale.float() * r_f
+            + em[..., :1] * r_f
+            + em[..., 1:2] * inv_r
+            + nl
+            + eff_keep.unsqueeze(-1) * is_prev
+        )
+
     def forward_heads(self, hidden, relative):
+        if self.use_rerank:
+            cell_h, cell_out, err_mod, keep, hold = self.forward_heads_sparse(hidden)
+            k_top = min(32, relative.shape[-1])
+            top_rel, top_idx = relative.topk(k_top, dim=-1, largest=False)
+            cand_logits = self.score_candidates(cell_h, cell_out, err_mod, keep, top_idx, top_rel, prev_glyph=None)
+            base = torch.full_like(relative, -1e4)
+            base.scatter_(-1, top_idx, cand_logits)
+            return base, keep.float(), hold.float()
         spatial_emb, err_mod, keep, hold = self.forward_heads_sparse(hidden)
         spatial_logits = torch.matmul(spatial_emb.float(), self.mask_basis.float())
         rel_f = relative.float()
@@ -657,18 +717,55 @@ class GlyphNetV3(nn.Module):
             images, prev_images, prev_shown, errors_oklab, relative,
             state=state, prev_glyph=prev_glyph, age=age, lam=lam,
         )
-        base, keep, hold = self.forward_heads(hidden, relative)
-        out = {
-            "base": base,
-            "keep": keep,
-            "hold": hold,
-            "fg_lab": fg_lab,
-            "bg_lab": bg_lab,
-            "hidden": hidden,
-            "next_state": next_state,
-            "errors": errors_oklab,
-            "relative": relative,
-        }
+        if self.use_rerank:
+            cell_h, cell_out, err_mod, keep, hold = self.forward_heads_sparse(hidden)
+            k_top = min(32, relative.shape[-1])
+            top_rel, top_idx = relative.topk(k_top, dim=-1, largest=False)
+            if prev_glyph is not None:
+                pg_safe = prev_glyph.clamp(min=0)
+                pg_rel = relative.gather(-1, pg_safe[..., None])
+                cand_idx = torch.cat([top_idx, pg_safe[..., None]], dim=-1)
+                cand_rel = torch.cat([top_rel, pg_rel], dim=-1)
+                cand_valid = torch.ones_like(cand_idx, dtype=torch.bool)
+                cand_valid[..., -1] = (prev_glyph >= 0) & ~(top_idx == pg_safe[..., None]).any(dim=-1)
+            else:
+                cand_idx, cand_rel = top_idx, top_rel
+                cand_valid = torch.ones_like(cand_idx, dtype=torch.bool)
+            cand_logits = self.score_candidates(
+                cell_h, cell_out, err_mod, keep, cand_idx, cand_rel, prev_glyph=prev_glyph,
+            )
+            cand_logits = cand_logits.masked_fill(~cand_valid, -1e9)
+            out = {
+                "base": None,
+                "cand_idx": cand_idx,
+                "cand_rel": cand_rel,
+                "cand_valid": cand_valid,
+                "cand_logits": cand_logits,
+                "cell_h": cell_h,
+                "cell_out": cell_out,
+                "err_mod": err_mod,
+                "keep": keep.float(),
+                "hold": hold.float(),
+                "fg_lab": fg_lab,
+                "bg_lab": bg_lab,
+                "hidden": hidden,
+                "next_state": next_state,
+                "errors": errors_oklab,
+                "relative": relative,
+            }
+        else:
+            base, keep, hold = self.forward_heads(hidden, relative)
+            out = {
+                "base": base,
+                "keep": keep,
+                "hold": hold,
+                "fg_lab": fg_lab,
+                "bg_lab": bg_lab,
+                "hidden": hidden,
+                "next_state": next_state,
+                "errors": errors_oklab,
+                "relative": relative,
+            }
         if return_all_srgb:
             out["fg"] = oklab_to_srgb(fg_lab).clamp(0.0, 1.0)
             out["bg"] = oklab_to_srgb(bg_lab).clamp(0.0, 1.0)
@@ -750,6 +847,8 @@ def load_net(path, device="cuda"):
                 state = dict(state)
                 state["masks"] = cand_masks.contiguous()
                 state["mask_basis"] = state["mask_basis"][:, keep].contiguous()
+                if "cand_h" in state and state["cand_h"].shape[0] == 743:
+                    state["cand_h"] = state["cand_h"][keep].contiguous()
         width = state["cell_proj.weight"].shape[0]
         unet_width = state["unet_down.weight"].shape[0]
         pre_depth = sum(k.startswith("pre_blocks.") and k.endswith(".dw.weight") for k in state)
@@ -757,10 +856,13 @@ def load_net(path, device="cuda"):
         post_depth = sum(k.startswith("post_blocks.") and k.endswith(".dw.weight") for k in state)
         basis_dim = state["mask_basis"].shape[0]
         use_film = any(k.startswith("film_lambda.") for k in state)
+        use_rerank = "rerank_cell.weight" in state
+        rerank_dim = state["rerank_cell.weight"].shape[0] if use_rerank else 32
         custom_masks = state["masks"].numpy() if "masks" in state else None
         net = GlyphNetV3(
             width=width, unet_width=unet_width, pre_depth=pre_depth, unet_depth=unet_depth,
             post_depth=post_depth, basis_dim=basis_dim, use_film=use_film, custom_masks=custom_masks,
+            use_rerank=use_rerank, rerank_dim=rerank_dim,
         ).to(device)
     elif ver == 2:
         width, depth = net_size(state)
@@ -839,9 +941,18 @@ class NetRenderer:
                 kwargs["lam"] = self.lam
             out = self.net.forward_step(images, prev_images, prev_shown, **kwargs)
             self.state = out["next_state"]
-            base, keep, hold = out["base"], out["keep"], out["hold"]
-            eff_keep = keep + self.keep_bias if self.keep_bias != 0.0 else keep
-            glyph = with_keep(base, eff_keep, prev_glyph).argmax(-1)
+            keep, hold = out["keep"], out["hold"]
+            if getattr(self.net, "use_rerank", False):
+                cand_logits = self.net.score_candidates(
+                    out["cell_h"], out["cell_out"], out["err_mod"], keep,
+                    out["cand_idx"], out["cand_rel"], prev_glyph=prev_glyph, keep_bias=self.keep_bias,
+                ).masked_fill(~out["cand_valid"], -1e9)
+                best_k = cand_logits.argmax(-1)
+                glyph = out["cand_idx"].gather(-1, best_k[..., None])[..., 0]
+            else:
+                base = out["base"]
+                eff_keep = keep + self.keep_bias if self.keep_bias != 0.0 else keep
+                glyph = with_keep(base, eff_keep, prev_glyph).argmax(-1)
             index = glyph[..., None, None].expand(*glyph.shape, 1, 3)
             fg_lab_c = out["fg_lab"].gather(3, index)[..., 0, :]
             bg_lab_c = out["bg_lab"].gather(3, index)[..., 0, :]

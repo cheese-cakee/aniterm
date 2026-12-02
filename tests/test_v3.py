@@ -317,3 +317,105 @@ def test_v3_keep_bias_set_lambda_sync_shown_and_custom_vocab_diffwriter():
     nbytes = writer.encode(c_vq)
     assert nbytes > 0
     assert np.array_equal(writer.prev[0].shape, c_vq.glyph.shape)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_v3_2_reranker_cuda_parity_save_load_and_stage1_pop_hold(tmp_path):
+    """Verify v3.2 nonlinear reranker: save/load, CUDA fp32/fp16 Graph parity, true Top-16 recall, and Stage-1 pop+hold."""
+    from aniterm.features_tc import oklab_masks, oklab_solve, oklab_solve_topk, oklab_tc_masks
+    from aniterm.glyphs import ALPHA_MASKS
+
+    torch.manual_seed(21)
+    net = GlyphNetV3(
+        width=32, unet_width=48, pre_depth=1, unet_depth=2, post_depth=1,
+        use_film=False, use_rerank=True, rerank_dim=32,
+    ).cuda().eval()
+    with torch.no_grad():
+        net.rerank_out.weight.normal_(0, 0.2)
+        net.rerank_out.bias.normal_(0, 0.1)
+        net.hold_head.bias.fill_(-0.5)
+
+    # 1. Save/load roundtrip preserves use_rerank & rerank_dim.
+    ckpt = tmp_path / "v3_2_rerank.pt"
+    torch.save(net.state_dict(), ckpt)
+    loaded = load_net(ckpt, device="cuda")
+    assert loaded.use_rerank is True and loaded.rerank_dim == 32
+
+    # 2. NetRenderer vs FastRenderer(fp32) vs GraphRenderer(fp16) parity across 3 frames + live keep_bias.
+    yy, xx = np.mgrid[0:144, 0:144]
+    f0 = np.stack([((xx * 1.7) % 255).astype(np.uint8), ((yy * 1.3) % 255).astype(np.uint8),
+                   np.where(xx > yy, 220, 30).astype(np.uint8)], axis=-1)
+    f1 = np.roll(f0, shift=2, axis=1)
+    f2 = np.roll(f1, shift=2, axis=1)
+
+    ref = NetRenderer(loaded, keep_bias=1.5)
+    fast = FastRenderer(loaded, half=False, keep_bias=1.5)
+    gr = GraphRenderer(loaded, half=True, keep_bias=1.5)
+    for f in (f0, f1, f2):
+        cr, cf, cg = ref(f), fast(f), gr(f)
+        assert np.abs(render(cr).astype(float) - render(cf).astype(float)).mean() < 0.5
+        assert np.abs(render(cr).astype(float) - render(cg).astype(float)).mean() < 1.5
+
+    # 3. True Top-16 recall & monotonic sortedness of bitonic Top-32 shortlist kernel.
+    x = torch.from_numpy(f0[None]).cuda()
+    t = oklab_masks("cuda", ALPHA_MASKS)
+    tc = oklab_tc_masks("cuda", ALPHA_MASKS)
+    rel_full, _ = oklab_solve(x, *t, masks_fp16=tc)
+    tk_idx, tk_rel, _, _ = oklab_solve_topk(x, *t, masks_fp16=tc)
+    true_top16 = rel_full.topk(16, dim=-1, largest=False).indices
+    recall16 = (true_top16[..., None] == tk_idx.to(torch.int64)[..., None, :]).any(dim=-1).float().mean().item()
+    assert recall16 > 0.98, f"True Top-16 recall too low: {recall16:.4f}"
+    assert (tk_rel[..., 1:] >= tk_rel[..., :-1] - 1e-4).all()
+
+    # 4. Stage-1 counterfactual pop + hold loss backward flows cleanly to reranker, keep_head, hold_head, and trunk.
+    net_tr = GlyphNetV3(
+        width=16, unet_width=24, pre_depth=1, unet_depth=1, post_depth=1,
+        use_film=False, use_rerank=True, rerank_dim=16,
+    ).cuda().train()
+    clips = generate_procedural_anime_clips(batch=2, length=3, crop_h=72, crop_w=72, device="cuda")
+    probe_ids = pick_dither_probes(net_tr.masks)
+
+    class Args:
+        glyph_weight = 1.0
+        oracle_temp = 0.02
+        glyph_pix_weight = 4.0
+        glyph_blur_weight = 2.0
+        glyph_ink_weight = 6.0
+        glyph_vgg_weight = 0.0
+        col_pix_weight = 10.0
+        col_blur_weight = 2.0
+        col_ink_weight = 4.0
+        col_vgg_weight = 0.0
+        pop_weight = 0.0
+        oos_weight = 0.0
+        k_cands = 16
+        cand_pop_weight = 2.0
+        hold_weight = 0.30
+        hold_margin = 0.002
+        entropy = 0.002
+
+    loss, st = stage1_ste_step(net_tr, clips, net_tr.masks, probe_ids, step_frac=0.2, args=Args)
+    assert torch.isfinite(loss) and st["hold"] >= 0.0
+    loss.backward()
+    for pname in ("rerank_cell.weight", "rerank_out.weight", "cand_h", "w_rel", "w_inv", "w_prev",
+                  "keep_head.weight", "hold_head.weight"):
+        p = dict(net_tr.named_parameters())[pname]
+        assert p.grad is not None and p.grad.abs().sum() > 0, f"missing/zero grad on {pname}"
+
+
+def test_build_vq_font_roundtrip_coverage(tmp_path):
+    """Verify tools/build_vq_font.py generates a valid monospace PUA TTF matching target alpha masks."""
+    from fontTools.ttLib import TTFont
+    from tools.build_vq_font import build_font, verify_font_coverage
+
+    rng = np.random.default_rng(42)
+    masks = rng.random((16, 12, 6)).astype(np.float32)
+    masks[0] = 0.0
+    masks[1] = 1.0
+    out_ttf = build_font(masks, tmp_path / "test_vq.ttf", family="Test VQ16")
+    assert out_ttf.exists() and out_ttf.stat().st_size > 1000
+    tt = TTFont(str(out_ttf))
+    assert tt["gasp"].gaspRange == {0xFFFF: 0x000A}
+    assert set(w for w, _ in tt["hmtx"].metrics.values()) == {600}
+    stats = verify_font_coverage(out_ttf, masks, cell_sizes=((12, 24),))
+    assert stats["12x24"]["rmse_mean"] < 0.05
