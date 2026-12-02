@@ -27,6 +27,7 @@ import torch
 from aniterm.ansi import DiffWriter, tables_for_net
 from aniterm.baselines import to_uint8
 from aniterm.cells import Cells, render
+from aniterm.controls import KeyReader, format_hud_bytes
 from aniterm.fast import GraphRenderer
 from aniterm.glyphs import CELL_H, CELL_W
 from aniterm.net import COLOUR_RANGE, NetRenderer, load_net, with_keep
@@ -364,12 +365,12 @@ class CpuRenderer:
             return cells
 
 
-def make_renderer(net_path, compile=False, lam=0.0, keep_bias=0.0):
+def make_renderer(net_path, compile=False, lam=0.0, keep_bias=0.0, offline=False):
     """The fp16 CUDA-graph renderer when a GPU is present; otherwise the CPU renderer."""
     if torch.cuda.is_available():
-        return GraphRenderer(load_net(net_path), half=True, compile=compile, lam=lam, keep_bias=keep_bias)
+        return GraphRenderer(load_net(net_path, offline=offline), half=True, compile=compile, lam=lam, keep_bias=keep_bias)
     print("no CUDA GPU: rendering on the CPU, so expect a low frame rate; a smaller window helps", file=sys.stderr)
-    return CpuRenderer(load_net(net_path, device="cpu"), lam=lam, keep_bias=keep_bias)
+    return CpuRenderer(load_net(net_path, device="cpu", offline=offline), lam=lam, keep_bias=keep_bias)
 
 
 def probe(path):
@@ -459,10 +460,12 @@ class LatestFrameWriter(threading.Thread):
     instead of holding up rendering. The C encode and write release the GIL, so this runs in parallel.
     A write error stops the thread and is kept in `error` for the main thread to raise."""
 
-    def __init__(self, writer):
+    def __init__(self, writer, hud_fn=None):
         super().__init__(daemon=True)
         self.writer, self.ready = writer, threading.Condition()
+        self.hud_fn = hud_fn
         self.pending, self.closed, self.error = None, False, None
+        self.hud_dirty = False
         self.repaint = threading.Event()
         self.sizes, self.write_ms, self.superseded = [], [], 0
         self.latest_shown = None
@@ -473,6 +476,19 @@ class LatestFrameWriter(threading.Thread):
             self.superseded += self.pending is not None
             self.pending = cells
             self.ready.notify()
+
+    def clear_pending(self):
+        """Drop any queued pre-seek frame and reset latest_shown so closed-loop sync never uses stale cells."""
+        with self.ready:
+            self.pending = None
+            self.latest_shown = None
+
+    def refresh_hud(self):
+        """Request an immediate synchronized HUD repaint (used while paused or toggling HUD/help)."""
+        with self.ready:
+            if not self.closed:
+                self.hud_dirty = True
+                self.ready.notify_all()
 
     def submit_sync(self, cells):
         """Submit cells and wait until encoded/written, returning the actual shown Cells snapshot."""
@@ -495,15 +511,30 @@ class LatestFrameWriter(threading.Thread):
             self.ready.notify_all()
         self.join(timeout)
 
+    def _emit_hud(self):
+        if self.hud_fn is None:
+            return
+        hud = self.hud_fn()
+        if not hud:
+            return
+        wfd = getattr(self.writer, "fd", None)
+        if isinstance(wfd, int) and wfd >= 0:
+            write_all(wfd, b"\x1b[?2026h" + hud + b"\x1b[?2026l")
+
     def run(self):
         while True:
             with self.ready:
-                while self.pending is None and not self.closed:
+                while self.pending is None and not self.hud_dirty and not self.closed:
                     self.ready.wait()
-                if self.pending is None:
+                if self.pending is None and not self.hud_dirty:
                     return
                 cells, self.pending = self.pending, None
+                hud_only = cells is None and self.hud_dirty
+                self.hud_dirty = False
             try:
+                if hud_only:
+                    self._emit_hud()
+                    continue
                 if self.repaint.is_set():
                     # Clear inside synchronized update (?2026h/l) and reset diff state before repainting.
                     self.repaint.clear()
@@ -515,6 +546,7 @@ class LatestFrameWriter(threading.Thread):
                 start = time.perf_counter()
                 self.sizes.append(self.writer.write(cells))
                 self.write_ms.append((time.perf_counter() - start) * 1e3)
+                self._emit_hud()
                 prev = getattr(self.writer, "prev", None)
                 shown = Cells(prev[0].copy(), prev[1].copy(), prev[2].copy()) if prev is not None else None
                 with self.ready:
@@ -550,6 +582,14 @@ def play(args, rows, cols, top, left, fps, aspect=None):
     compile_net = bool(getattr(args, "compile", False))
     lam = float(getattr(args, "lam", 0.0))
     keep_bias = float(getattr(args, "keep_bias", 0.0))
+    offline = bool(getattr(args, "offline", False))
+    quiet = bool(getattr(args, "quiet", False))
+    show_hud = bool(getattr(args, "hud", False))
+    show_help = False
+    paused = False
+    muted = False
+    step_once = False
+    user_quit = False
 
     width, height = cols * CELL_W, rows * CELL_H
     renderer_kw = {}
@@ -559,6 +599,8 @@ def play(args, rows, cols, top, left, fps, aspect=None):
         renderer_kw["lam"] = lam
     if keep_bias != 0.0:
         renderer_kw["keep_bias"] = keep_bias
+    if offline:
+        renderer_kw["offline"] = True
     renderer = make_renderer(args.net, **renderer_kw)
     custom_tables = tables_for_net(getattr(renderer, "net", None))
     renderer.staging_buffer((height, width, 3))
@@ -567,8 +609,49 @@ def play(args, rows, cols, top, left, fps, aspect=None):
     renderer.reset()
 
     fd = sys.stdout.fileno()
+    term_size = shutil.get_terminal_size((cols, rows))
+    term_rows, term_cols = term_size.lines, term_size.columns
+
+    sound, decode_error = None, None
+    render_ms, late, rendered = [], 0, 0
+    total_written_sizes, total_write_ms, total_superseded, total_reader_dropped = [], [], 0, 0
+    start, segment_start, segment_base_index = None, None, 0
+    segment_media_start = float(args.start)
+    media_pos_s = float(args.start)
+    active_play_s = 0.0
+    play_chunk_start = None
+    winch_pending = False
+
+    def _hud_bytes():
+        if not (show_hud or show_help or paused):
+            return b""
+        med_ms = float(np.median(render_ms[-32:])) if render_ms else 0.0
+        recent_sizes = output.sizes[-32:] if output.sizes else total_written_sizes[-32:]
+        med_kb = float(np.median(recent_sizes)) / 1000.0 if recent_sizes else 0.0
+        elapsed_now = active_play_s + ((time.perf_counter() - play_chunk_start) if play_chunk_start is not None else 0.0)
+        written_now = len(total_written_sizes) + len(output.sizes)
+        fps_now = written_now / elapsed_now if elapsed_now > 0.05 else fps
+        return format_hud_bytes(
+            term_rows,
+            term_cols,
+            grid_rows=rows,
+            grid_cols=cols,
+            media_pos_s=media_pos_s,
+            paused=paused,
+            muted=muted,
+            audio_enabled=bool(args.audio),
+            keep_bias=keep_bias,
+            av_offset_ms=av_offset_s * 1000.0,
+            fps_val=fps_now,
+            render_ms_med=med_ms,
+            kb_med=med_kb,
+            show_hud=show_hud,
+            show_help=show_help,
+        )
+
     output = LatestFrameWriter(
-        make_diff_writer(fd, rows, cols, top, left, args.tolerance, perceptual, custom_tables=custom_tables)
+        make_diff_writer(fd, rows, cols, top, left, args.tolerance, perceptual, custom_tables=custom_tables),
+        hud_fn=_hud_bytes,
     )
     video = decoder(args.video, args.start, args.duration, width, height, fps=fps)
     stderr_drain = StderrDrain(video.stderr)
@@ -582,28 +665,182 @@ def play(args, rows, cols, top, left, fps, aspect=None):
         drop_old=False,
     )
 
-    sound, decode_error = None, None
-    render_ms, late, rendered = [], 0, 0
-    total_written_sizes, total_write_ms, total_superseded, total_reader_dropped = [], [], 0, 0
-    start, segment_start, segment_base_index = None, None, 0
-    winch_pending = False
+    def _stop_media(stop_audio=True):
+        nonlocal total_reader_dropped, sound
+        if reader is not None:
+            total_reader_dropped += reader.stats().frames_dropped
+            reader.close()
+        if video is not None:
+            if video.poll() is None:
+                video.kill()
+            video.wait()
+        if stderr_drain is not None:
+            stderr_drain.text(timeout=0.5)
+        if stop_audio and sound is not None:
+            if sound.poll() is None:
+                sound.kill()
+            sound.wait()
+            sound = None
+
+    def _respawn_media(target_pos_s, with_audio=True):
+        nonlocal video, stderr_drain, reader, sound, segment_start, segment_base_index, segment_media_start, media_pos_s, play_chunk_start
+        target_pos_s = max(0.0, float(target_pos_s))
+        _stop_media(stop_audio=True)
+        renderer.reset()
+        output.clear_pending()
+        output.repaint.set()
+        rem_dur = max(0.0, args.duration - active_play_s) if args.duration is not None else None
+        segment_media_start = target_pos_s
+        media_pos_s = target_pos_s
+        video = decoder(args.video, target_pos_s, rem_dur, width, height, fps=fps)
+        stderr_drain = StderrDrain(video.stderr)
+        reader = DecoderReader(
+            video.stdout.fileno(),
+            frame_bytes,
+            staging_pair[0].data_ptr(),
+            staging_pair[1].data_ptr(),
+            drop_old=False,
+        )
+        t_before = time.perf_counter()
+        sound = audio(args.video, target_pos_s, rem_dur) if (with_audio and args.audio and not muted) else None
+        t_after = time.perf_counter()
+        audio_spawn = (t_after - t_before) if sound is not None else 0.0
+        segment_start = t_after + av_offset_s - audio_spawn
+        segment_base_index = 0
+        play_chunk_start = t_after
+
+    def _handle_actions(actions):
+        nonlocal paused, muted, step_once, user_quit, show_hud, show_help, keep_bias, av_offset_s
+        nonlocal active_play_s, play_chunk_start, sound
+        for act in actions:
+            if act == "quit":
+                user_quit = True
+                return True
+            if act == "pause":
+                if not paused:
+                    if play_chunk_start is not None:
+                        active_play_s += time.perf_counter() - play_chunk_start
+                        play_chunk_start = None
+                    paused = True
+                    # Kill audio cleanly on pause (never SIGSTOP ffplay over PulseAudio/WSLg).
+                    if sound is not None:
+                        if sound.poll() is None:
+                            sound.kill()
+                        sound.wait()
+                        sound = None
+                    output.refresh_hud()
+                else:
+                    paused = False
+                    step_once = False
+                    _respawn_media(media_pos_s, with_audio=True)
+                    return True
+            elif act == "step":
+                if not paused:
+                    if play_chunk_start is not None:
+                        active_play_s += time.perf_counter() - play_chunk_start
+                        play_chunk_start = None
+                    paused = True
+                    if sound is not None:
+                        if sound.poll() is None:
+                            sound.kill()
+                        sound.wait()
+                        sound = None
+                step_once = True
+                return True
+            elif act in ("seek_back_5", "seek_fwd_5", "seek_back_1", "seek_fwd_1", "seek_back_60", "seek_fwd_60"):
+                deltas = {
+                    "seek_back_5": -5.0,
+                    "seek_fwd_5": 5.0,
+                    "seek_back_1": -1.0,
+                    "seek_fwd_1": 1.0,
+                    "seek_back_60": -60.0,
+                    "seek_fwd_60": 60.0,
+                }
+                new_pos = max(0.0, media_pos_s + deltas[act])
+                if paused:
+                    _respawn_media(new_pos, with_audio=False)
+                    step_once = True
+                else:
+                    _respawn_media(new_pos, with_audio=True)
+                return True
+            elif act == "mute":
+                muted = not muted
+                if muted and sound is not None:
+                    if sound.poll() is None:
+                        sound.kill()
+                    sound.wait()
+                    sound = None
+                elif not muted and not paused and args.audio:
+                    _respawn_media(media_pos_s, with_audio=True)
+                    return True
+                output.refresh_hud()
+            elif act in ("keep_plus", "keep_minus"):
+                keep_bias = round(min(10.0, max(0.0, keep_bias + (0.5 if act == "keep_plus" else -0.5))), 2)
+                if hasattr(renderer, "set_keep_bias"):
+                    renderer.set_keep_bias(keep_bias)
+                output.refresh_hud()
+            elif act in ("av_plus", "av_minus"):
+                av_offset_s += 0.025 if act == "av_plus" else -0.025
+                if not paused and args.audio and not muted:
+                    _respawn_media(media_pos_s, with_audio=True)
+                    return True
+                output.refresh_hud()
+            elif act == "hud":
+                show_hud = not show_hud
+                if show_hud:
+                    show_help = False
+                if not (show_hud or show_help or paused):
+                    output.repaint.set()
+                else:
+                    output.refresh_hud()
+            elif act == "help":
+                show_help = not show_help
+                if not (show_hud or show_help or paused):
+                    output.repaint.set()
+                else:
+                    output.refresh_hud()
+        return False
 
     def _on_winch(*_):
         nonlocal winch_pending
         winch_pending = True
 
+    key_reader = KeyReader()
     previous_winch = signal.signal(signal.SIGWINCH, _on_winch)
+    previous_tstp = None
+    if hasattr(signal, "SIGTSTP"):
+        def _on_tstp(*_):
+            key_reader.suspend()
+            write_all(fd, LEAVE)
+            signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGTSTP)
+
+        def _on_cont(*_):
+            nonlocal winch_pending
+            signal.signal(signal.SIGTSTP, _on_tstp)
+            key_reader.resume()
+            write_all(fd, ENTER)
+            output.repaint.set()
+            winch_pending = True
+
+        previous_tstp = signal.signal(signal.SIGTSTP, _on_tstp)
+        previous_cont = signal.signal(signal.SIGCONT, _on_cont)
+    else:
+        previous_cont = None
+
     try:
+        key_reader.__enter__()
         write_all(fd, ENTER)
         output.start()
-        while True:
+        while not user_quit:
             if winch_pending:
                 winch_pending = False
                 size = shutil.get_terminal_size()
+                term_rows, term_cols = size.lines, size.columns
                 new_rows, new_cols, new_top, new_left = fit_grid(size.columns, size.lines, aspect)
                 if new_rows >= 1 and new_cols >= 1 and new_top + new_rows < 1000 and new_left + new_cols < 1000:
                     if (new_rows, new_cols) != (rows, cols):
-                        cur_elapsed = (time.perf_counter() - start) if start is not None else 0.0
+                        cur_elapsed = active_play_s + ((time.perf_counter() - play_chunk_start) if play_chunk_start is not None else 0.0)
                         total_written_sizes.extend(output.sizes)
                         total_write_ms.extend(output.write_ms)
                         total_superseded += output.superseded
@@ -612,12 +849,7 @@ def play(args, rows, cols, top, left, fps, aspect=None):
                             break
                         write_all(fd, SYNC_CLEAR)
 
-                        total_reader_dropped += reader.stats().frames_dropped
-                        reader.close()
-                        if video.poll() is None:
-                            video.kill()
-                        video.wait()
-                        stderr_drain.text(timeout=0.5)
+                        _stop_media(stop_audio=False)
 
                         if args.duration is not None and cur_elapsed >= args.duration:
                             break
@@ -633,14 +865,16 @@ def play(args, rows, cols, top, left, fps, aspect=None):
                         output = LatestFrameWriter(
                             make_diff_writer(
                                 fd, rows, cols, top, left, args.tolerance, perceptual, custom_tables=custom_tables,
-                            )
+                            ),
+                            hud_fn=_hud_bytes,
                         )
                         output.start()
-                        cur_elapsed = (time.perf_counter() - start) if start is not None else 0.0
+                        cur_elapsed = active_play_s + ((time.perf_counter() - play_chunk_start) if play_chunk_start is not None else 0.0)
                         if args.duration is not None and cur_elapsed >= args.duration:
                             break
                         rem_dur = (args.duration - cur_elapsed) if args.duration is not None else None
-                        video = decoder(args.video, args.start + cur_elapsed, rem_dur, width, height, fps=fps)
+                        segment_media_start = media_pos_s
+                        video = decoder(args.video, media_pos_s, rem_dur, width, height, fps=fps)
                         stderr_drain = StderrDrain(video.stderr)
                         reader = DecoderReader(
                             video.stdout.fileno(),
@@ -662,11 +896,23 @@ def play(args, rows, cols, top, left, fps, aspect=None):
                         output = LatestFrameWriter(
                             make_diff_writer(
                                 fd, rows, cols, top, left, args.tolerance, perceptual, custom_tables=custom_tables,
-                            )
+                            ),
+                            hud_fn=_hud_bytes,
                         )
                         output.start()
                     else:
                         output.repaint.set()
+
+            acts = key_reader.poll(0.02 if (paused and not step_once) else 0.0)
+            if acts:
+                if _handle_actions(acts):
+                    if user_quit:
+                        break
+                    continue
+            if paused and not step_once:
+                if output.error:
+                    break
+                continue
 
             try:
                 item = reader.next(timeout_ms=20)
@@ -687,29 +933,41 @@ def play(args, rows, cols, top, left, fps, aspect=None):
             slot, frame_index, _arrival_ns = item
             if start is None:
                 t_before = time.perf_counter()
-                sound = audio(args.video, args.start, args.duration) if args.audio else None
+                sound = audio(args.video, args.start, args.duration) if (args.audio and not muted) else None
                 t_after = time.perf_counter()
                 audio_spawn = (t_after - t_before) if sound is not None else 0.0
                 start = t_after + av_offset_s - audio_spawn
                 segment_start = start
                 segment_base_index = frame_index
+                play_chunk_start = t_after
             elif segment_start is None:
                 segment_start = time.perf_counter()
                 segment_base_index = frame_index
+                if play_chunk_start is None and not paused:
+                    play_chunk_start = segment_start
 
-            due = segment_start + (frame_index - segment_base_index) / fps
-            now = time.perf_counter()
-            if now > due + 1.0 / fps:
-                late += 1
-                continue
-            if now < due:
-                while not winch_pending:
-                    rem = due - time.perf_counter()
-                    if rem <= 0:
-                        break
-                    time.sleep(min(rem, 0.02))
-            if winch_pending:
-                continue
+            media_pos_s = segment_media_start + (frame_index - segment_base_index) / fps
+
+            if not paused:
+                due = segment_start + (frame_index - segment_base_index) / fps
+                now = time.perf_counter()
+                if now > due + 1.0 / fps:
+                    late += 1
+                    continue
+                if now < due:
+                    while not winch_pending and not user_quit:
+                        rem = due - time.perf_counter()
+                        if rem <= 0:
+                            break
+                        acts = key_reader.poll(min(rem, 0.02))
+                        if acts and _handle_actions(acts):
+                            break
+                        if not key_reader.active:
+                            time.sleep(min(rem, 0.02))
+                if winch_pending or user_quit or (paused and not step_once):
+                    continue
+            else:
+                step_once = False
 
             if not sync_shown and output.latest_shown is not None and hasattr(renderer, "sync_shown"):
                 renderer.sync_shown(output.latest_shown)
@@ -734,7 +992,7 @@ def play(args, rows, cols, top, left, fps, aspect=None):
             else:
                 output.submit(cells)
     except KeyboardInterrupt:
-        pass
+        user_quit = True
     finally:
         # Restoring the terminal must happen whatever else fails or is interrupted here.
         try:
@@ -745,20 +1003,27 @@ def play(args, rows, cols, top, left, fps, aspect=None):
             reader.close()
             output.close()
         finally:
+            key_reader.__exit__(None, None, None)
             write_all(fd, LEAVE)
             signal.signal(signal.SIGWINCH, previous_winch)
+            if previous_tstp is not None:
+                signal.signal(signal.SIGTSTP, previous_tstp)
+            if previous_cont is not None:
+                signal.signal(signal.SIGCONT, previous_cont)
 
     total_written_sizes.extend(output.sizes)
     total_write_ms.extend(output.write_ms)
     total_superseded += output.superseded
 
     stderr_msg = stderr_drain.text()
-    if video.wait() not in (0, -signal.SIGKILL) and decode_error is None:
+    if video.wait() not in (0, -signal.SIGKILL) and decode_error is None and not user_quit:
         decode_error = f"ffmpeg exited with {video.returncode}: {stderr_msg}"
     if sound:
         sound.wait()
 
-    elapsed = time.perf_counter() - start if start else 0.0
+    if play_chunk_start is not None:
+        active_play_s += time.perf_counter() - play_chunk_start
+    elapsed = active_play_s if active_play_s > 0.0 else (time.perf_counter() - start if start else 0.0)
     written = len(total_written_sizes)
     total_late = late + total_reader_dropped
     report = {
@@ -776,7 +1041,8 @@ def play(args, rows, cols, top, left, fps, aspect=None):
         **stats("render_ms", render_ms),
         **stats("terminal_write_ms", total_write_ms),
     }
-    print(json.dumps(report, indent=2), file=sys.stderr)
+    if not quiet:
+        print(json.dumps(report, indent=2), file=sys.stderr)
     if args.stats:
         Path(args.stats).write_text(json.dumps(report, indent=2))
     if output.error:

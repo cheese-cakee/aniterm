@@ -836,11 +836,11 @@ def load_into(net, path, device):
 _LEGACY_743_WIDE_INDICES = (521, 522, 533, 534)  # U+25FD, U+25FE, U+2B1B, U+2B1C (wcwidth=2 in Windows Terminal)
 
 
-def load_net(path, device="cuda"):
+def load_net(path, device="cuda", offline=False):
     """Auto-detect v1/v2/v3 checkpoint (.safetensors, .pt, or release preset name) and rebuild the matching network."""
     from aniterm.weights import load_state_file, resolve_net_path
 
-    state = load_state_file(resolve_net_path(path), device="cpu")
+    state = load_state_file(resolve_net_path(path, offline=offline), device="cpu")
     ver = state_version(state)
     if ver == 3:
         if "masks" in state and state["masks"].shape[0] == 743 and N_GLYPHS == 739:

@@ -22,7 +22,7 @@ dependencies = [
 dev = ["pytest", "fonttools"]
 
 [project.scripts]
-aniterm = "aniterm.play:main"
+aniterm = "aniterm.cli:main"
 aniterm-weights = "aniterm.weights:main"
 
 [tool.setuptools]

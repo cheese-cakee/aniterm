@@ -12,6 +12,8 @@ from aniterm.weights import (
     ASSETS,
     USER_AGENT,
     cache_dir,
+    cache_summary,
+    clean_cache,
     fetch_asset,
     load_state_file,
     resolve_net_path,
@@ -112,6 +114,18 @@ def test_fetch_asset_redirect_ua_sha256_and_corrupt_cache_recovery(monkeypatch, 
         with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
             fetch_asset("v3.2", cache_root=cdir, base_url=base, quiet=True)
         assert list(cdir.iterdir()) == []
+
+        # 5. Offline mode fails fast when not cached, succeeds once cached; mirror fallback works on primary 404.
+        monkeypatch.setitem(ASSETS, "v3.2", ("test.safetensors", good_sha, "test asset"))
+        with pytest.raises(RuntimeError, match="Offline mode"):
+            fetch_asset("v3.2", cache_root=cdir, base_url=base, quiet=True, offline=True)
+
+        bad_primary = f"http://127.0.0.1:{port}/missing"
+        p4 = fetch_asset("v3.2", cache_root=cdir, base_url=bad_primary, mirror_url=base, quiet=True, retries=1)
+        assert p4.read_bytes() == payload
+        assert cache_summary(cdir, verify_sha=True)["total_bytes"] == len(payload)
+        removed, freed = clean_cache(cdir)
+        assert removed == ["test.safetensors"] and freed == len(payload)
     finally:
         srv.shutdown()
         srv.server_close()

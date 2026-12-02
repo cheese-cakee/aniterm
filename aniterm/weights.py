@@ -1,14 +1,18 @@
-"""Zero-dependency weight & asset fetcher for aniterm GitHub Releases (SHA-256 verified, atomic XDG cache).
+"""Zero-dependency weight & asset fetcher for aniterm (GitHub Releases + Hugging Face mirror, SHA-256 verified, atomic XDG cache).
 
 Supports:
-  - Named presets (`v3.2`, `vq1024`, `vq1024-font`) fetched directly from
-    GitHub Releases CDN (`releases/download/<tag>/<file>`, avoiding api.github.com rate limits).
+  - Named presets (`v3.2`, `vq1024`, `vq1024-font`) fetched from GitHub Releases CDN with
+    automatic fallback to Hugging Face Hub (`cheese-cakee/aniterm`, rev `v3.2`).
+  - Zero eager `torch` import so CLI startup stays <30 ms.
   - Atomic same-filesystem writes via NamedTemporaryFile + os.replace, verified against pinned 64-hex SHA-256.
-  - Safe `.safetensors` serialization (with full backward-compatible `.pt` `weights_only=True` fallback).
+  - Zero-dependency TTY progress bar on stderr (respects `ANITERM_NO_PROGRESS`, `--quiet`, non-TTY).
+  - Offline mode via `offline=True` or `ANITERM_OFFLINE=1`.
+  - Safe `.safetensors` serialization (with backward-compatible `.pt` `weights_only=True` fallback).
 
 CLI:
-    python -m aniterm.weights --list
-    python -m aniterm.weights --download v3.2 vq1024 vq1024-font
+    aniterm weights list
+    aniterm weights download v3.2 vq1024 vq1024-font
+    aniterm weights clean
 """
 
 import argparse
@@ -17,15 +21,12 @@ import os
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
-
-import torch
 
 RELEASE_TAG = "v3.2"
 REPO_SLUG = "cheese-cakee/aniterm"
 RELEASE_BASE = f"https://github.com/{REPO_SLUG}/releases/download/{RELEASE_TAG}"
+HF_MIRROR_BASE = f"https://huggingface.co/{REPO_SLUG}/resolve/{RELEASE_TAG}"
 USER_AGENT = f"aniterm/{RELEASE_TAG.lstrip('v')}"
 
 # Pinned release manifest: name -> (filename, sha256_hex_or_None, description)
@@ -51,6 +52,10 @@ DEFAULT_PRESET = "v3.2"
 MODEL_PRESETS = ("v3.2", "vq1024")
 
 
+def _truthy_env(key):
+    return os.environ.get(key, "").strip().lower() not in ("", "0", "false", "no")
+
+
 def cache_dir(override=None):
     """Return aniterm cache directory: explicit override > $ANITERM_CACHE_DIR > $XDG_CACHE_HOME/aniterm > ~/.cache/aniterm."""
     if override is not None:
@@ -74,15 +79,60 @@ def sha256_file(path):
 
 
 def asset_url(name, base_url=None):
-    """Return the direct GitHub Releases CDN URL for a named asset."""
+    """Return the primary direct CDN URL for a named asset."""
     if name not in ASSETS:
         raise KeyError(f"unknown aniterm asset {name!r}; expected one of {sorted(ASSETS)}")
     filename = ASSETS[name][0]
-    base = (base_url or RELEASE_BASE).rstrip("/")
+    base = (base_url or os.environ.get("ANITERM_WEIGHTS_BASE_URL") or RELEASE_BASE).rstrip("/")
     return f"{base}/{filename}"
 
 
-def fetch_asset(name, cache_root=None, base_url=None, quiet=False, retries=3):
+def asset_urls(name, base_url=None, mirror_url=None):
+    """Return ordered list of download URLs (primary + HF mirror fallback unless overridden)."""
+    if name not in ASSETS:
+        raise KeyError(f"unknown aniterm asset {name!r}; expected one of {sorted(ASSETS)}")
+    filename = ASSETS[name][0]
+    env_base = os.environ.get("ANITERM_WEIGHTS_BASE_URL")
+    if base_url or env_base:
+        urls = [f"{(base_url or env_base).rstrip('/')}/{filename}"]
+        if mirror_url:
+            urls.append(f"{mirror_url.rstrip('/')}/{filename}")
+        return urls
+    mirror = (mirror_url or HF_MIRROR_BASE).rstrip("/")
+    return [f"{RELEASE_BASE.rstrip('/')}/{filename}", f"{mirror}/{filename}"]
+
+
+def _fmt_bytes(n):
+    if n >= 1 << 20:
+        return f"{n / (1 << 20):.2f} MiB"
+    if n >= 1 << 10:
+        return f"{n / (1 << 10):.1f} KiB"
+    return f"{n} B"
+
+
+def _render_progress(label, done, total, elapsed, stream):
+    rate = done / max(elapsed, 1e-3)
+    if total and total > 0:
+        frac = min(1.0, done / total)
+        bar_w = 22
+        filled = int(round(frac * bar_w))
+        bar = "#" * filled + "-" * (bar_w - filled)
+        msg = f"\r  {label:<12} [{bar}] {frac * 100:5.1f}%  {_fmt_bytes(done)}/{_fmt_bytes(total)}  {_fmt_bytes(rate)}/s   "
+    else:
+        msg = f"\r  {label:<12} {_fmt_bytes(done)}  {_fmt_bytes(rate)}/s   "
+    stream.write(msg)
+    stream.flush()
+
+
+def fetch_asset(
+    name,
+    cache_root=None,
+    base_url=None,
+    mirror_url=None,
+    quiet=False,
+    retries=2,
+    offline=False,
+):
     """Download (if missing or corrupt) and return the verified local Path for a named release asset."""
     if name not in ASSETS:
         raise KeyError(f"unknown aniterm asset {name!r}; expected one of {sorted(ASSETS)}")
@@ -97,59 +147,127 @@ def fetch_asset(name, cache_root=None, base_url=None, quiet=False, retries=3):
         if not quiet:
             print(f"[aniterm] cached {filename} checksum mismatch; re-downloading...", file=sys.stderr)
 
-    url = asset_url(name, base_url=base_url)
-    if not quiet:
-        print(f"[aniterm] downloading {filename} from {url} ...", file=sys.stderr)
+    if offline or _truthy_env("ANITERM_OFFLINE"):
+        hint = f" (sha256={expected_sha})" if expected_sha else ""
+        raise RuntimeError(
+            f"Offline mode enabled and {filename} is not cached at {dst}{hint}. "
+            f"Pre-fetch while online with: aniterm weights download {name}"
+        )
 
+    urls = asset_urls(name, base_url=base_url, mirror_url=mirror_url)
+    show_bar = (not quiet) and sys.stderr.isatty() and (not _truthy_env("ANITERM_NO_PROGRESS"))
     last_err = None
-    for attempt in range(retries):
-        tmp_path = None
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                with tempfile.NamedTemporaryFile(delete=False, dir=dst_dir, prefix=f".{filename}.") as tmp:
-                    tmp_path = Path(tmp.name)
-                    h = hashlib.sha256()
-                    while True:
-                        chunk = resp.read(1 << 18)
-                        if not chunk:
-                            break
-                        tmp.write(chunk)
-                        h.update(chunk)
-            digest = h.hexdigest()
-            if expected_sha is not None and digest != expected_sha:
-                raise RuntimeError(
-                    f"SHA-256 mismatch for {filename}: got {digest}, expected {expected_sha} (url={url})"
-                )
-            os.replace(tmp_path, dst)
+    import urllib.error
+    import urllib.request
+
+    for url in urls:
+        for attempt in range(retries):
             tmp_path = None
-            return dst
-        except (urllib.error.URLError, OSError, TimeoutError) as err:
-            last_err = err
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
-            if attempt + 1 < retries:
-                time.sleep(1.5 * (attempt + 1))
-        except Exception:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
-            raise
+            t0 = time.monotonic()
+            try:
+                if not quiet and not show_bar:
+                    print(f"[aniterm] downloading {filename} from {url} ...", file=sys.stderr)
+                req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+                with urllib.request.urlopen(req, timeout=45) as resp:
+                    clen = resp.headers.get("Content-Length")
+                    total = int(clen) if clen and clen.isdigit() else 0
+                    done = 0
+                    with tempfile.NamedTemporaryFile(delete=False, dir=dst_dir, prefix=f".{filename}.") as tmp:
+                        tmp_path = Path(tmp.name)
+                        h = hashlib.sha256()
+                        while True:
+                            chunk = resp.read(1 << 16)
+                            if not chunk:
+                                break
+                            tmp.write(chunk)
+                            h.update(chunk)
+                            done += len(chunk)
+                            if show_bar:
+                                _render_progress(name, done, total, time.monotonic() - t0, sys.stderr)
+                if show_bar:
+                    sys.stderr.write("\n")
+                    sys.stderr.flush()
+                digest = h.hexdigest()
+                if expected_sha is not None and digest != expected_sha:
+                    raise RuntimeError(
+                        f"SHA-256 mismatch for {filename}: got {digest}, expected {expected_sha} (url={url})"
+                    )
+                os.replace(tmp_path, dst)
+                tmp_path = None
+                return dst
+            except (urllib.error.URLError, OSError, TimeoutError) as err:
+                last_err = err
+                if show_bar:
+                    sys.stderr.write("\n")
+                    sys.stderr.flush()
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+                if attempt + 1 < retries:
+                    time.sleep(0.75 * (attempt + 1))
+            except Exception:
+                if show_bar:
+                    sys.stderr.write("\n")
+                    sys.stderr.flush()
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+                raise
 
     hint = f" (expected sha256={expected_sha})" if expected_sha else ""
     raise RuntimeError(
-        f"Failed to download {filename} from {url}: {last_err}. "
+        f"Failed to download {filename} (tried {', '.join(urls)}): {last_err}. "
         f"For offline use, place it at {dst}{hint} or pass --net /path/to/checkpoint."
     ) from last_err
 
 
-def resolve_net_path(spec, cache_root=None, base_url=None, quiet=False):
-    """Resolve a preset name (e.g. 'v32-sharp') or local file path to an existing checkpoint Path."""
+def resolve_net_path(spec, cache_root=None, base_url=None, quiet=False, offline=False):
+    """Resolve a preset name (e.g. 'v3.2') or local file path to an existing checkpoint Path."""
     if spec is None:
         spec = DEFAULT_PRESET
     s = str(spec)
     if s in MODEL_PRESETS and not Path(s).exists():
-        return fetch_asset(s, cache_root=cache_root, base_url=base_url, quiet=quiet)
+        return fetch_asset(s, cache_root=cache_root, base_url=base_url, quiet=quiet, offline=offline)
     return Path(s)
+
+
+def cache_summary(cache_root=None, verify_sha=False):
+    """Return structured status of every known release asset in cache_dir without network I/O."""
+    cdir = cache_dir(cache_root)
+    rows = []
+    total_bytes = 0
+    for name, (fname, expected, desc) in ASSETS.items():
+        p = cdir / fname
+        exists = p.is_file()
+        size = p.stat().st_size if exists else 0
+        total_bytes += size
+        valid = None
+        if exists and verify_sha and expected:
+            valid = sha256_file(p) == expected
+        rows.append({
+            "name": name,
+            "filename": fname,
+            "path": str(p),
+            "cached": exists,
+            "size_bytes": size,
+            "sha256_pinned": expected,
+            "sha256_valid": valid,
+            "description": desc,
+        })
+    return {"cache_dir": str(cdir), "total_bytes": total_bytes, "assets": rows}
+
+
+def clean_cache(cache_root=None):
+    """Remove all cached aniterm release assets and return (removed_files, freed_bytes)."""
+    cdir = cache_dir(cache_root)
+    removed, freed = [], 0
+    if not cdir.is_dir():
+        return removed, freed
+    known = {fname for fname, _, _ in ASSETS.values()}
+    for p in list(cdir.iterdir()):
+        if p.is_file() and (p.name in known or p.name.startswith(".")):
+            freed += p.stat().st_size
+            p.unlink(missing_ok=True)
+            removed.append(p.name)
+    return removed, freed
 
 
 def save_safetensors(state_dict, path, metadata=None):
@@ -177,29 +295,46 @@ def load_state_file(path, device="cpu"):
         if str(device) != "cpu":
             state = {k: v.to(device) for k, v in state.items()}
         return state
+    import torch
+
     return torch.load(p, map_location=device, weights_only=True)
 
 
-def main():
-    p = argparse.ArgumentParser(description="List or download verified aniterm release weights & fonts")
+def main(argv=None):
+    p = argparse.ArgumentParser(description="List, download, or clean verified aniterm release weights & fonts")
     p.add_argument("--list", action="store_true", help="List available release assets and cache status")
     p.add_argument("--download", nargs="+", metavar="ASSET", help="Download one or more assets by preset name")
+    p.add_argument("--clean", action="store_true", help="Remove cached weights & fonts")
+    p.add_argument("--dir", action="store_true", help="Print the cache directory path and exit")
+    p.add_argument("--offline", action="store_true", help="Fail instead of downloading if not cached")
     p.add_argument("--cache-dir", default=None, help="Override cache directory")
-    args = p.parse_args()
+    args = p.parse_args(argv)
 
     cdir = cache_dir(args.cache_dir)
+    if args.dir:
+        print(cdir)
+        return
+    if args.clean:
+        removed, freed = clean_cache(cdir)
+        if removed:
+            print(f"Removed {len(removed)} file(s) ({_fmt_bytes(freed)}) from {cdir}")
+        else:
+            print(f"Cache already clean ({cdir})")
+        return
     if args.download:
         for name in args.download:
-            path = fetch_asset(name, cache_root=cdir)
+            path = fetch_asset(name, cache_root=cdir, offline=args.offline)
             print(f"{name}: {path} (sha256={sha256_file(path)[:16]}...)")
     if args.list or not args.download:
+        info = cache_summary(cdir)
         print(f"Release: {RELEASE_TAG} ({RELEASE_BASE})")
-        print(f"Cache:   {cdir}")
-        for name, (fname, sha, desc) in ASSETS.items():
-            cached = (cdir / fname).is_file()
-            tag = "[cached]" if cached else "[remote]"
-            sha_s = sha[:12] if sha else "unpinned"
-            print(f"  {name:<14} {tag:<9} {fname:<40} sha={sha_s}  {desc}")
+        print(f"Mirror:  {HF_MIRROR_BASE}")
+        print(f"Cache:   {cdir} ({_fmt_bytes(info['total_bytes'])})")
+        for row in info["assets"]:
+            tag = "[cached]" if row["cached"] else "[remote]"
+            sha_s = row["sha256_pinned"][:12] if row["sha256_pinned"] else "unpinned"
+            sz = _fmt_bytes(row["size_bytes"]) if row["cached"] else "-"
+            print(f"  {row['name']:<12} {tag:<9} {row['filename']:<28} {sz:>9}  sha={sha_s}  {row['description']}")
 
 
 if __name__ == "__main__":

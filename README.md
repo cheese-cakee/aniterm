@@ -1,6 +1,12 @@
 <div align="center">
 
-# aniterm
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/banner-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/banner-light.svg">
+  <img src="docs/media/banner-dark.svg" alt="aniterm — Pure UTF-8 Neural Terminal Video" width="820">
+</picture>
+
+<br><br>
 
 Watch anime straight inside your terminal using **pure UTF-8 text and 24-bit ANSI colors** — no Sixel, no Kitty graphics, no image protocols. Runs at **222–445 fps** on a laptop RTX 4050.
 
@@ -11,7 +17,7 @@ Watch anime straight inside your terminal using **pure UTF-8 text and 24-bit ANS
 [![CUDA WMMA](https://img.shields.io/badge/CUDA-FP16%20WMMA%20%2B%20Graphs-76b900?style=flat-square)](csrc/)
 [![Weights: safetensors](https://img.shields.io/badge/weights-safetensors%20SHA--256-orange?style=flat-square)](aniterm/weights.py)
 
-[Quickstart](#quickstart) · [How It Looks](#how-it-looks) · [Benchmarks](#benchmarks-sol-levante-cc-by-40) · [Weights](#pretrained-weights) · [Custom Font (2× Sharper)](#optional-custom-font-2-lower-lpips) · [How It Works](#under-the-hood)
+[Quickstart](#quickstart) · [Live Controls](#live-playback-controls) · [How It Looks](#how-it-looks) · [Benchmarks](#benchmarks-sol-levante-cc-by-40) · [Weights](#pretrained-weights) · [Custom Font (2× Sharper)](#optional-custom-font-2-lower-lpips) · [How It Works](#under-the-hood)
 
 <br>
 
@@ -31,24 +37,48 @@ Most terminal video players pick each character cell one frame at a time with a 
 
 - **Perceptual + temporal neural rendering (`v3.2`):** Instead of greedy per-cell RGB matching, a custom CUDA Tensor-Core solver scores 739 fractional-alpha Unicode 16 glyphs in perceptual Oklab space and pulls the top 32 candidates per cell. A tiny 370k-parameter network (`GlyphNetV3`) then reranks those candidates with spatial context and temporal memory. It's trained in two stages — **Stage-1 differentiable STE** (LPIPS + Oklab + Sobel edge loss) for crisp lines, followed by **Stage-2 reinforcement learning (RLOO GRPO + frozen KL anchor)** to kill discrete pops and static flicker. On *Sol Levante* `160×45`, it hits **`0.1835` LPIPS / `0.7115` Edge F1** while cutting static flicker **~2×** (`0.036%`); at `288×81`, it hits **`0.1379` LPIPS** with **`0.001%`** flicker.
 - **Fast enough for tiny 3 pt / 6 pt grids on a laptop GPU:** On an **RTX 4050 Laptop GPU**, it renders at **445 fps** (`160×45`), **222 fps** (`288×81`, 6 pt), and **53.6 fps** (`580×163`, 3 pt) using custom 3-term Ozaki FP16 WMMA Tensor-Core kernels, a fused warp-per-cell reranker, ping-pong CUDA Graphs, and an AVX2 C ANSI encoder that cuts terminal wire bytes by **42.7%** via solid-cell canonicalization and a 4-state `\x1b[7m` reverse-video Viterbi DP.
-- **Zero-setup playback + optional custom font:** On your first run, `aniterm` automatically downloads SHA-256-verified `.safetensors` weights (`1.7 MiB`) into `~/.cache/aniterm`. If you want to push pure-text quality even further, you can install our companion `AnitermVQ1024.ttf` font (1,024 learned anime-stroke glyphs) to cut LPIPS **in half** (`0.0923` @ `160×45`, `0.0854` @ `288×81`).
+- **Built like a real CLI tool:** Instant `<80 ms` startup, zero-file `aniterm demo`, self-diagnosing `aniterm doctor` (with a visual 24-bit RGB & Unicode-16 font swatch card), safe one-command Windows Terminal profile setup (`aniterm setup --apply`), live `mpv`-style keyboard controls, and automatic SHA-256-verified `.safetensors` downloads (GitHub Releases + Hugging Face mirror).
 
 ---
 
 ## Quickstart
 
-You'll need Linux or WSL2, Python 3.12+, PyTorch (CUDA recommended, CPU fallback works too), `gcc`, `nvcc`, `ffmpeg` / `ffplay`, and a truecolor terminal using **Cascadia Mono** (ships with Windows Terminal 1.25+ and includes Unicode 16 octants & wedges).
+You'll need Linux or WSL2, Python 3.12+, PyTorch (CUDA recommended, CPU fallback works too), `gcc`, `nvcc` (optional for CUDA kernels), `ffmpeg` / `ffplay`, and a truecolor terminal using **Cascadia Mono** (built into Windows Terminal 1.25+ with Unicode 16 octants & wedges).
 
 ```bash
 git clone https://github.com/cheese-cakee/aniterm.git && cd aniterm
 pip install -e .
-PATH=/usr/local/cuda/bin:$PATH TORCH_CUDA_ARCH_LIST=8.9 make all   # set arch for your GPU
+PATH=/usr/local/cuda/bin:$PATH make all    # builds CPU + CUDA libs (auto-skips CUDA if no nvcc)
 
-# Play any video — weights download and verify automatically on first run
+# 1. Check GPU, CUDA, truecolor, and Unicode-16 font support
+aniterm doctor
+
+# 2. Try it in 5 seconds — no video file or ffmpeg needed
+aniterm demo
+
+# 3. Play any video — weights auto-download & SHA-256 verify on first run
 aniterm /path/to/video.mp4 --perceptual --audio
 ```
 
-> **Quick terminal setup tip:** Use **Cascadia Mono** in your terminal profile (e.g. `6 pt`, `cellWidth: 0.6`, `cellHeight: 1.2` for a super crisp `288×81` picture). Fonts without Unicode 16 Legacy Computing glyphs (like SF Mono or JetBrains Mono) will show missing-glyph diamonds on edges. Want calmer static scenes? Add `--keep-bias 3.0` (or `5.0`).
+> **Windows Terminal tip:** Run `aniterm setup --apply` in WSL2 to safely register a dedicated `aniterm` profile (`Cascadia Mono`, `6 pt`, `0.6 × 1.2`) via Windows Terminal's JSON Fragment system — it never touches your `settings.json`. Fonts missing Unicode 16 glyphs (like SF Mono or JetBrains Mono) will render missing-glyph diamonds on edges.
+
+---
+
+## Live Playback Controls
+
+During playback, `aniterm` supports `mpv`-style keyboard controls and a tear-free synchronized HUD:
+
+| Key | Action |
+|---|---|
+| `Space` / `p` | Pause / resume (cleanly syncs `ffmpeg` & `ffplay` on resume) |
+| `.` | Step forward +1 frame while paused |
+| `←` / `→` (`Shift+←/→`) | Seek ∓5 s (∓1 s fine seek); `↑` / `↓` seeks ±60 s |
+| `m` | Mute / unmute audio |
+| `k` / `K` | Live sharp ↔ steady `--keep-bias` dial (±0.5) |
+| `+` / `-` | Adjust A/V sync offset (±25 ms) |
+| `i` | Toggle live stats HUD (fps, render ms, KB/frame, grid, keep-bias) |
+| `?` | Toggle keybind help bar |
+| `q` / `Esc` / `Ctrl-C` | Quit cleanly and restore terminal state |
 
 ---
 
@@ -103,7 +133,7 @@ Interleaved A/B/B/A median `[IQR]` end-to-end GPU latency per frame (`GraphRende
 
 ## Pretrained Weights
 
-Weights are shipped in safe, zero-pickle `.safetensors` format on both [GitHub Releases (`v3.2`)](https://github.com/cheese-cakee/aniterm/releases/tag/v3.2) and [**Hugging Face (`cheese-cakee/aniterm`)**](https://huggingface.co/cheese-cakee/aniterm). Everything downloads atomically into `~/.cache/aniterm` (override with `$ANITERM_CACHE_DIR` or `$XDG_CACHE_HOME`) and checks against pinned 64-hex SHA-256 hashes in [`aniterm/weights.py`](aniterm/weights.py).
+Weights are shipped in safe, zero-pickle `.safetensors` format on both [GitHub Releases (`v3.2`)](https://github.com/cheese-cakee/aniterm/releases/tag/v3.2) and [**Hugging Face (`cheese-cakee/aniterm`)**](https://huggingface.co/cheese-cakee/aniterm) (automatic mirror fallback). Everything downloads atomically with a live progress bar into `~/.cache/aniterm` (override with `$ANITERM_CACHE_DIR` or `$XDG_CACHE_HOME`) and checks against pinned 64-hex SHA-256 hashes in [`aniterm/weights.py`](aniterm/weights.py).
 
 | Preset | File | Size | Params | What it's for |
 |---|---|---:|---:|---|
@@ -112,8 +142,9 @@ Weights are shipped in safe, zero-pickle `.safetensors` format on both [GitHub R
 | `vq1024-font` | `AnitermVQ1024.ttf` | 822 KiB | — | Learned 1,024-glyph monospace PUA font (`U+E000..U+E3FF`) for `--net vq1024` |
 
 ```bash
-aniterm-weights --list           # see presets & what's cached locally
-aniterm-weights --download v3.2  # grab weights ahead of time for offline use
+aniterm weights list           # see presets & what's cached locally
+aniterm weights download v3.2  # pre-fetch for offline playback (--offline)
+aniterm weights clean          # wipe local cache
 ```
 
 ---
@@ -124,15 +155,12 @@ Stock fonts only give you fixed boxes, quadrants, and octants. `AnitermVQ1024.tt
 
 1. **Download the font:**
    ```bash
-   aniterm-weights --download vq1024-font
+   aniterm weights download vq1024-font
    ```
-2. **Install it and add it as a fallback font:**
-   - **Windows Terminal:** Right-click `~/.cache/aniterm/AnitermVQ1024.ttf` → **Install**, then set your profile font in `settings.json`:
-     ```json
-     "font": { "face": "Cascadia Mono, Aniterm VQ1024" }
-     ```
+2. **Install it and configure fallback:**
+   - **Windows Terminal:** Right-click `~/.cache/aniterm/AnitermVQ1024.ttf` → **Install**, then run `aniterm setup --vq1024 --apply` (sets `"Cascadia Mono, Aniterm VQ1024"`).
    - **Linux:** Drop it into `~/.local/share/fonts/`, run `fc-cache -fv`, and add `Aniterm VQ1024` as your fallback font.
-3. **Run with `--net vq1024`:**
+3. **Play with `--net vq1024`:**
    ```bash
    aniterm video.mp4 --net vq1024 --perceptual --audio
    ```
@@ -159,38 +187,32 @@ FFmpeg rawvideo ──▶ C pthread DecoderReader (zero-copy double buffer, pipe
                AVX2 C ANSI Diff Encoder (canon_solid, 4-state 7m/27m DP, REP, redmean tol, ?2026 sync)
                         │
                         ▼
-               Truecolor Terminal (24 fps locked, SIGWINCH live refit, optional ffplay audio)
+               Truecolor Terminal (24 fps locked, SIGWINCH refit, live mpv controls & HUD, ffplay audio)
 ```
 
 - **Vocabulary & Tensor-Core Solver (`aniterm/glyphs.py`, `aniterm/oklab.py`, `csrc/features_tc.cu`):** 739 single-width (`wcwidth == 1`) Cascadia Mono Unicode 16 glyphs (excluding wide/emoji codepoints) rasterized at `20×` supersampling and solved in exact IEC sRGB ↔ Oklab space via 3-term Ozaki FP16 WMMA Tensor Cores (`err_max = 1.53e-7`), outputting a warp-sorted Top-32 shortlist per cell.
 - **Neural Policy (`aniterm/net.py`, `aniterm/train_v3.py`, `csrc/glyph_kernels.cu`):** `GlyphNetV3` (`370k` params) pairs a strided pixel encoder, 2× U-Net spatial context, `DWConvGRU` temporal state, bounded `keep` gating, and a nonlinear shortlist reranker evaluated in registers inside `pick_oklab_rerank_kernel` via ping-pong CUDA Graphs (`aniterm/fast.py`). Trained in two stages: Stage-1 multi-cell differentiable STE perceptual training, then Stage-2 strided-lattice RLOO GRPO with a frozen KL anchor.
 - **C ANSI Diff Encoder (`csrc/ansi.c`, `aniterm/ansi.py`):** collapses near-flat cells (`canon_solid`), solves a 4-state `\x1b[7m` / `\x1b[27m` reverse-video + complement Viterbi DP per row (`-42.7%` wire bytes), compresses repeats with ECMA-48 `REP`, applies integer redmean perceptual tolerance, formats SGR codes with AVX2 + lookup tables, and wraps frames in synchronized updates (`\x1b[?2026h ... \x1b[0m\x1b[?2026l`).
-- **Live Player (`csrc/player.c`, `aniterm/play.py`):** POSIX pthread double-buffered `DecoderReader`, non-blocking latest-frame PTY writer (if the terminal falls behind, stale frames are skipped cleanly instead of adding lag), live `SIGWINCH` resize handling, and optional `ffplay` audio sync.
+- **Live Player (`csrc/player.c`, `aniterm/play.py`, `aniterm/controls.py`):** POSIX pthread double-buffered `DecoderReader`, non-blocking latest-frame PTY writer (if the terminal falls behind, stale frames are skipped cleanly instead of adding lag), live `SIGWINCH` resize handling, `mpv`-style interactive controls & synchronized HUD, and optional `ffplay` audio sync.
 
 </details>
 
 <details>
-<summary><strong>CLI flags, benchmarks &amp; tests</strong></summary>
+<summary><strong>All CLI commands, tab completions &amp; tests</strong></summary>
 
 ```bash
-# Live playback flags
-aniterm video.mp4 \
-  --net v3.2 \              # preset (v3.2, vq1024) or local .safetensors/.pt file
-  --perceptual \            # integer redmean perceptual colour tolerance
-  --tolerance 2 \           # colour reuse threshold (0-255)
-  --keep-bias 0.0 \         # sharp <-> steady dial (try 3.0..5.0 for calmer backgrounds)
-  --compile \               # optional torch.compile backbone for extra FPS
-  --audio                   # synced soundtrack via ffplay
+# Subcommands
+aniterm video.mp4 -a --perceptual     # play a video (implicit `play`)
+aniterm demo --duration 10            # zero-file procedural anime demo
+aniterm doctor [--json]               # GPU/CUDA/ffmpeg/truecolor + visual Unicode-16 swatch
+aniterm setup [--apply] [--vq1024]    # safe Windows Terminal profile fragment installer
+aniterm weights [list|download|clean] # verified safetensors & font cache
+aniterm bench --net v3.2              # interleaved GPU & ANSI latency benchmark
+eval "$(aniterm completions bash)"    # static tab completions (bash/zsh/fish/powershell)
 
-# Run the full test suite (231 tests: C/CUDA parity, encoder, player, training, weights)
+# Full test suite (C/CUDA parity, encoder, player, controls, CLI, training, weights)
 pip install -e ".[dev]"
 pytest -q
-
-# Benchmark inference & C ANSI encoding latency (interleaved median + IQR)
-python -m aniterm.bench --net v3.2
-
-# Score against baselines & CLI rivals (exact, hysteresis, ema_exact, chafa, timg, notcurses)
-python -m aniterm.harness clips.json --net v3.2 --fp16 --no-video
 
 # Compile your own monospace PUA TTF from any (N, 12, 6) fractional-alpha codebook
 python tools/build_vq_font.py --masks codebook.npz --out AnitermVQ1024.ttf
@@ -203,15 +225,16 @@ python tools/build_vq_font.py --masks codebook.npz --out AnitermVQ1024.ttf
 
 | Path | What's inside |
 |---|---|
+| `aniterm/cli.py`, `aniterm/ui.py` | Fast torch-free CLI dispatcher, `NO_COLOR`/`FORCE_COLOR` styler, terminal wordmark |
+| `aniterm/doctor.py`, `aniterm/setup_wt.py`, `aniterm/demo.py` | Self-diagnostics + visual swatch, WT JSON Fragment installer, zero-file procedural demo |
+| `aniterm/controls.py`, `aniterm/play.py`, `csrc/player.c` | Live `mpv`-style controls, synchronized HUD, pthread `DecoderReader`, `SIGWINCH` refit |
 | `aniterm/glyphs.py`, `aniterm/oklab.py` | 739-glyph fractional-alpha vocabulary & exact IEC sRGB ↔ Oklab LS solver |
 | `aniterm/net.py`, `aniterm/train_v3.py` | `GlyphNetV3` architecture, Stage-1 STE perceptual training & Stage-2 lattice RL |
-| `aniterm/weights.py` | Zero-dep `.safetensors` downloader, SHA-256 checks & XDG cache |
+| `aniterm/weights.py` | Zero-dep `.safetensors` downloader (GitHub + HF mirror), progress bar, SHA-256 cache |
 | `aniterm/fast.py`, `csrc/features_tc.cu`, `csrc/glyph_kernels.cu` | FP16 WMMA Oklab solver, bitonic Top-32, fused `pick_oklab_rerank`, CUDA Graphs |
 | `aniterm/ansi.py`, `csrc/ansi.c` | AVX2 C ANSI diff encoder (`canon_solid`, 4-state `7m/27m` DP, `REP`) + Python oracle |
-| `aniterm/play.py`, `csrc/player.c` | Live terminal player, pthread `DecoderReader`, `SIGWINCH` refit, `ffplay` audio |
-| `aniterm/harness.py`, `aniterm/metrics.py`, `aniterm/bench.py` | 14-metric eval harness, CLI rivals, interleaved latency benchmarks |
-| `tools/build_vq_font.py` | Vector contour compiler for custom monospace PUA TrueType fonts |
-| `tests/` | 231 unit, C/CUDA parity, encoder, player, training & weight-fetcher tests |
+| `tools/build_vq_font.py`, `tools/build_brand_assets.py` | Custom monospace PUA TTF compiler & outlined SVG / OG card generator |
+| `tests/` | 243 unit, C/CUDA parity, encoder, player, controls, CLI, training & weight tests |
 
 </details>
 
