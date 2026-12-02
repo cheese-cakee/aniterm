@@ -1,14 +1,14 @@
 """Zero-dependency weight & asset fetcher for aniterm GitHub Releases (SHA-256 verified, atomic XDG cache).
 
 Supports:
-  - Named presets (`v32-sharp`, `v32-steady`, `vq1024-sharp`, `vq1024-font`) fetched directly from
+  - Named presets (`v3.2`, `vq1024`, `vq1024-font`) fetched directly from
     GitHub Releases CDN (`releases/download/<tag>/<file>`, avoiding api.github.com rate limits).
   - Atomic same-filesystem writes via NamedTemporaryFile + os.replace, verified against pinned 64-hex SHA-256.
   - Safe `.safetensors` serialization (with full backward-compatible `.pt` `weights_only=True` fallback).
 
 CLI:
     python -m aniterm.weights --list
-    python -m aniterm.weights --download v32-sharp vq1024-font
+    python -m aniterm.weights --download v3.2 vq1024 vq1024-font
 """
 
 import argparse
@@ -30,30 +30,25 @@ USER_AGENT = f"aniterm/{RELEASE_TAG.lstrip('v')}"
 
 # Pinned release manifest: name -> (filename, sha256_hex_or_None, description)
 ASSETS = {
-    "v32-sharp": (
-        "aniterm_v32_rerank_sharp.safetensors",
-        "589084f5b1150e9c74d09b5098771bdbe2bea13ffad3e37921655a71653b59be",
-        "GlyphNet v3.2 nonlinear reranker (stock 739 Cascadia Mono, sharpest LPIPS)",
+    "v3.2": (
+        "aniterm_v32.safetensors",
+        "708ca378470e83442f0477cf4f84522e1d3210410500c69f46c9efca6e87544f",
+        "GlyphNet v3.2 flagship (stock 739 Cascadia Mono, nonlinear reranker + Stage-2 RL)",
     ),
-    "v32-steady": (
-        "aniterm_v32_rerank_steady.safetensors",
-        "e1142707a79403de00e08691504b7ad92f4ce984a8fcc715707b768563662b86",
-        "GlyphNet v3.2 nonlinear reranker + Stage-2 RL steady pop/flicker polish (stock 739)",
-    ),
-    "vq1024-sharp": (
-        "aniterm_v3_vq1024_sharp.safetensors",
-        "7686f1b1b49542e2eaf8d51f3450e232d65c3ae8d02ebe286c4b3614b5b92edc",
-        "GlyphNet v3 VQ-1024a PUA codebook checkpoint (requires AnitermVQ1024.ttf)",
+    "vq1024": (
+        "aniterm_vq1024.safetensors",
+        "de6caadd98dccecc550fb7ced655c4a8655ee8bfab6534d06933e20fdc26460c",
+        "GlyphNet v3 VQ-1024a custom-font upgrade (requires AnitermVQ1024.ttf)",
     ),
     "vq1024-font": (
         "AnitermVQ1024.ttf",
         "14903e637cbe9b55e81542e075628daa2c024d8bb2aed03e8d91c87d767021c6",
-        "Custom monospace TrueType PUA font (U+E000..U+E3FF) for --net vq1024-sharp",
+        "Custom monospace TrueType PUA font (U+E000..U+E3FF) for --net vq1024",
     ),
 }
 
-DEFAULT_PRESET = "v32-sharp"
-MODEL_PRESETS = ("v32-sharp", "v32-steady", "vq1024-sharp")
+DEFAULT_PRESET = "v3.2"
+MODEL_PRESETS = ("v3.2", "vq1024")
 
 
 def cache_dir(override=None):

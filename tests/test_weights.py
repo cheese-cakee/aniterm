@@ -85,12 +85,12 @@ def test_fetch_asset_redirect_ua_sha256_and_corrupt_cache_recovery(monkeypatch, 
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
     try:
-        monkeypatch.setitem(ASSETS, "v32-sharp", ("test.safetensors", good_sha, "test asset"))
+        monkeypatch.setitem(ASSETS, "v3.2", ("test.safetensors", good_sha, "test asset"))
         base = f"http://127.0.0.1:{port}/release"
         cdir = tmp_path / "cache"
 
         # 1. Fresh download via 302 redirect + User-Agent + SHA-256 verification.
-        p = fetch_asset("v32-sharp", cache_root=cdir, base_url=base, quiet=True)
+        p = fetch_asset("v3.2", cache_root=cdir, base_url=base, quiet=True)
         assert p == cdir / "test.safetensors"
         assert p.read_bytes() == payload
         assert sha256_file(p) == good_sha
@@ -98,19 +98,19 @@ def test_fetch_asset_redirect_ua_sha256_and_corrupt_cache_recovery(monkeypatch, 
         assert all(ua == USER_AGENT for ua in seen_uas)
 
         # 2. Second call uses cache (zero HTTP hits).
-        p2 = resolve_net_path("v32-sharp", cache_root=cdir, base_url=base, quiet=True)
+        p2 = resolve_net_path("v3.2", cache_root=cdir, base_url=base, quiet=True)
         assert p2 == p and hits[0] == 1
 
         # 3. Corrupted cache file self-heals by re-downloading.
         p.write_bytes(b"corrupted!")
-        p3 = fetch_asset("v32-sharp", cache_root=cdir, base_url=base, quiet=True)
+        p3 = fetch_asset("v3.2", cache_root=cdir, base_url=base, quiet=True)
         assert p3.read_bytes() == payload and hits[0] == 2
 
         # 4. Bad pinned SHA-256 raises cleanly and leaves no temp files behind.
-        monkeypatch.setitem(ASSETS, "v32-sharp", ("test.safetensors", "0" * 64, "bad pin"))
+        monkeypatch.setitem(ASSETS, "v3.2", ("test.safetensors", "0" * 64, "bad pin"))
         p.unlink()
         with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
-            fetch_asset("v32-sharp", cache_root=cdir, base_url=base, quiet=True)
+            fetch_asset("v3.2", cache_root=cdir, base_url=base, quiet=True)
         assert list(cdir.iterdir()) == []
     finally:
         srv.shutdown()

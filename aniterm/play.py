@@ -38,7 +38,7 @@ ENTER = b"\x1b[?1049h\x1b[?25l\x1b[0m\x1b[2J"  # alternate screen, hide cursor, 
 CLEAR = b"\x1b[0m\x1b[2J"
 SYNC_CLEAR = b"\x1b[?2026h\x1b[0m\x1b[2J\x1b[?2026l"
 LEAVE = b"\x1b[0m\x1b[?25h\x1b[?1049l"
-DEFAULT_NET = DEFAULT_PRESET  # auto-downloads verified v32-sharp.safetensors from GitHub Releases into ~/.cache/aniterm
+DEFAULT_NET = DEFAULT_PRESET  # auto-downloads verified aniterm_v32.safetensors from GitHub Releases into ~/.cache/aniterm
 PLAYER_LIBRARY = Path(__file__).with_name("_player.so")
 STDERR_MAX_BYTES = 8192
 
