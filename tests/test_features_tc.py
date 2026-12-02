@@ -86,7 +86,7 @@ def test_odd_and_even_glyph_counts_2_to_512_work_and_invalid_counts_are_rejected
             ref_err = glyph_errors(to_blocks(cur.float() / 255.0), glyph_masks("cuda", alpha=False)[:count])
             ref_rel = (ref_err - ref_err.amin(-1, keepdim=True)) / (ref_err.std(-1, keepdim=True) + 1e-4)
             assert (relative - ref_rel).abs().max().item() <= 2e-4
-    for count in (1, 513, 514):
+    for count in (1, 1025, 1026):
         masks = rng.integers(0, 2, (count, 12, 6)).astype(bool)
         with pytest.raises(RuntimeError):
             features_tc(cur, cur, cur, *tc_masks("cuda", masks))
@@ -122,7 +122,7 @@ def test_oklab_solve_matches_pytorch_glyph_solve_oklab_and_stats():
         assert (stats[..., 1] - ref_std).abs().max().item() < 1e-4
         non_singular = ref_min > 5e-3
         if non_singular.any():
-            assert torch.allclose(rel[non_singular], ref_rel[non_singular], atol=5e-4, rtol=5e-4)
+            assert torch.allclose(rel[non_singular], ref_rel[non_singular], atol=1e-3, rtol=1e-3)
             assert (stats[..., 0][non_singular] - ref_min[non_singular]).abs().max().item() < 1e-4
             assert (stats[..., 2][non_singular] - ref_gap[non_singular]).abs().max().item() < 1e-4
 

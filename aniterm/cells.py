@@ -29,13 +29,15 @@ def join_cells(blocks):
     return blocks.transpose(0, 2, 1, 3, 4).reshape(rows * CELL_H, cols * CELL_W, 3)
 
 
-def render(cells, alpha=True):
-    """Draw cells as an ideal terminal would: alpha-blended via ALPHA_MASKS when alpha=True, binary MASKS otherwise."""
+def render(cells, alpha=True, masks=None):
+    """Draw cells as an ideal terminal would: alpha-blended via ALPHA_MASKS (or custom masks) when alpha=True."""
     if not alpha:
-        mask = MASKS[cells.glyph][..., None]
+        m_src = MASKS if masks is None else masks
+        mask = m_src[cells.glyph][..., None]
         blocks = np.where(mask, cells.fg[:, :, None, None, :], cells.bg[:, :, None, None, :])
         return join_cells(blocks)
-    m = ALPHA_MASKS[cells.glyph][..., None]
+    m_src = ALPHA_MASKS if masks is None else masks
+    m = m_src[cells.glyph][..., None]
     fg = cells.fg[:, :, None, None, :].astype(np.float32)
     bg = cells.bg[:, :, None, None, :].astype(np.float32)
     blocks = np.clip(np.rint(m * fg + (1.0 - m) * bg), 0, 255).astype(np.uint8)

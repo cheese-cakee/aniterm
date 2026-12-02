@@ -173,6 +173,11 @@ def render_video(args):
             meta["compile"] = True
         if not half:
             meta["half"] = False
+        from aniterm.ansi import tables_for_net
+        from aniterm.net import load_net
+
+        if tables_for_net(load_net(args.net, device="cpu")) is not None:
+            meta["custom_vocab"] = True
     out = CellWriter(args.out, args.rows, args.cols, fps, meta)
     for frame_cells in cells:
         out.write(frame_cells)
@@ -206,7 +211,14 @@ def show(path, video, fd, term_cols, term_rows, start=0.0, seconds=None, toleran
         raise ValueError(f"{path} does not cover {start} s")
     count = len(frames) - offset if seconds is None else min(round(seconds * fps), len(frames) - offset)
     top, left = _centered_offsets(term_rows, term_cols, rows, cols)
-    diff_writer = DiffWriter(fd, rows, cols, top, left, tolerance)
+    custom_tables = None
+    net_path = header.get("net")
+    if net_path and Path(net_path).exists() and header.get("custom_vocab"):
+        from aniterm.ansi import tables_for_net
+        from aniterm.net import load_net
+
+        custom_tables = tables_for_net(load_net(net_path, device="cpu"))
+    diff_writer = DiffWriter(fd, rows, cols, top, left, tolerance, custom_tables=custom_tables)
     output = LatestFrameWriter(diff_writer)
     late, sound, stopped_at = 0, None, None
     keyboard = termios.tcgetattr(sys.stdin)

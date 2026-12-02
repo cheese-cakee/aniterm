@@ -451,15 +451,15 @@ def grpo_loss(net, seq, masks, args, ref_net=None):
                 errors_oklab = errors_b.repeat_interleave(args.group, 0)
                 relative = rel_b.repeat_interleave(args.group, 0)
             if torch.is_grad_enabled() and seq.is_cuda:
-                def _run_features(cur_in, prev_in, shown_in, errs_in, rel_in):
+                def _run_features(cur_in, prev_in, shown_in, errs_in, rel_in, age_in, st_in=state_in, pg_in=prev_glyph):
                     with torch.autocast("cuda", torch.bfloat16):
                         h, ns = net.forward_features(
                             cur_in, prev_in, shown_in, errs_in, rel_in,
-                            state=state_in, prev_glyph=prev_glyph, age=age,
+                            state=st_in, prev_glyph=pg_in, age=age_in,
                         )
                     return h.float(), ns.float()
                 hidden, next_state = torch.utils.checkpoint.checkpoint(
-                    _run_features, seq[:, t], prev_src, prev_shown_in, errors_oklab, relative,
+                    _run_features, seq[:, t], prev_src, prev_shown_in, errors_oklab, relative, age,
                     use_reentrant=False,
                 )
             else:

@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from aniterm.ansi import DiffWriter
+from aniterm.ansi import DiffWriter, tables_for_net
 from aniterm.baselines import to_uint8
 from aniterm.cells import Cells, render
 from aniterm.fast import GraphRenderer
@@ -197,12 +197,13 @@ class StderrDrain(threading.Thread):
 class CpuRenderer:
     """Fast vectorized CPU renderer matching NetRenderer behind the staging buffer interface."""
 
-    def __init__(self, net):
+    def __init__(self, net, lam=0.0, keep_bias=0.0):
         torch.set_num_threads(min(8, os.cpu_count() or 4))
         self.net = copy.deepcopy(net).eval()
         self.version = int(getattr(self.net, "version", 1))
+        self.keep_bias = float(keep_bias)
         if self.version >= 2:
-            self.net_renderer = NetRenderer(self.net)
+            self.net_renderer = NetRenderer(self.net, lam=lam, keep_bias=keep_bias)
             self.renderer = self.net_renderer
             self.staging = None
             self.prev = None
@@ -325,7 +326,7 @@ class CpuRenderer:
             )
             hidden = self.net.blocks(self.net.stem(feats))
             base = self.net.glyph_head(hidden).permute(0, 2, 3, 1) - self.prior_scale * rel
-            keep = torch.nn.functional.softplus(self.net.keep_head(hidden))[:, 0]
+            keep = torch.nn.functional.softplus(self.net.keep_head(hidden))[:, 0] + self.keep_bias
             hold = self.net.hold_head(hidden)[:, 0]
             shift = (torch.tanh(self.net.colour_head(hidden)) * COLOUR_RANGE).permute(0, 2, 3, 1)[0]
 
@@ -362,12 +363,12 @@ class CpuRenderer:
             return cells
 
 
-def make_renderer(net_path):
+def make_renderer(net_path, compile=False, lam=0.0, keep_bias=0.0):
     """The fp16 CUDA-graph renderer when a GPU is present; otherwise the CPU renderer."""
     if torch.cuda.is_available():
-        return GraphRenderer(load_net(net_path), half=True)
+        return GraphRenderer(load_net(net_path), half=True, compile=compile, lam=lam, keep_bias=keep_bias)
     print("no CUDA GPU: rendering on the CPU, so expect a low frame rate; a smaller window helps", file=sys.stderr)
-    return CpuRenderer(load_net(net_path, device="cpu"))
+    return CpuRenderer(load_net(net_path, device="cpu"), lam=lam, keep_bias=keep_bias)
 
 
 def probe(path):
@@ -441,12 +442,15 @@ def stats(name, samples):
     return {name: {"median": round(q[1], 3), "iqr": [round(q[0], 3), round(q[2], 3)], "p99": round(q[3], 3)}}
 
 
-def make_diff_writer(fd, rows, cols, top, left, tolerance, perceptual=False):
-    """Construct DiffWriter, passing `perceptual` only if this DiffWriter build accepts it."""
+def make_diff_writer(fd, rows, cols, top, left, tolerance, perceptual=False, custom_tables=None):
+    """Construct DiffWriter, passing optional `perceptual` and `custom_tables` when supported."""
     params = inspect.signature(DiffWriter.__init__).parameters
+    kwargs = {}
     if "perceptual" in params:
-        return DiffWriter(fd, rows, cols, top, left, tolerance, perceptual=perceptual)
-    return DiffWriter(fd, rows, cols, top, left, tolerance)
+        kwargs["perceptual"] = perceptual
+    if "custom_tables" in params and custom_tables is not None:
+        kwargs["custom_tables"] = custom_tables
+    return DiffWriter(fd, rows, cols, top, left, tolerance, **kwargs)
 
 
 class LatestFrameWriter(threading.Thread):
@@ -542,16 +546,29 @@ def play(args, rows, cols, top, left, fps, aspect=None):
     perceptual = bool(getattr(args, "perceptual", False))
     av_offset_s = float(getattr(args, "av_offset", 0.0)) / 1000.0
     sync_shown = bool(getattr(args, "sync_shown", False))
+    compile_net = bool(getattr(args, "compile", False))
+    lam = float(getattr(args, "lam", 0.0))
+    keep_bias = float(getattr(args, "keep_bias", 0.0))
 
     width, height = cols * CELL_W, rows * CELL_H
-    renderer = make_renderer(args.net)
+    renderer_kw = {}
+    if compile_net:
+        renderer_kw["compile"] = True
+    if lam != 0.0:
+        renderer_kw["lam"] = lam
+    if keep_bias != 0.0:
+        renderer_kw["keep_bias"] = keep_bias
+    renderer = make_renderer(args.net, **renderer_kw)
+    custom_tables = tables_for_net(getattr(renderer, "net", None))
     renderer.staging_buffer((height, width, 3))
     # The first render pays for CUDA and cuDNN setup; do it before the clock starts, then forget it.
     renderer.render_staged()
     renderer.reset()
 
     fd = sys.stdout.fileno()
-    output = LatestFrameWriter(make_diff_writer(fd, rows, cols, top, left, args.tolerance, perceptual))
+    output = LatestFrameWriter(
+        make_diff_writer(fd, rows, cols, top, left, args.tolerance, perceptual, custom_tables=custom_tables)
+    )
     video = decoder(args.video, args.start, args.duration, width, height, fps=fps)
     stderr_drain = StderrDrain(video.stderr)
     frame_bytes = height * width * 3
@@ -613,7 +630,9 @@ def play(args, rows, cols, top, left, fps, aspect=None):
                         renderer.reset()
                         staging_pair = _alloc_staging_pair(renderer, (height, width, 3))
                         output = LatestFrameWriter(
-                            make_diff_writer(fd, rows, cols, top, left, args.tolerance, perceptual)
+                            make_diff_writer(
+                                fd, rows, cols, top, left, args.tolerance, perceptual, custom_tables=custom_tables,
+                            )
                         )
                         output.start()
                         cur_elapsed = (time.perf_counter() - start) if start is not None else 0.0
@@ -640,7 +659,9 @@ def play(args, rows, cols, top, left, fps, aspect=None):
                         write_all(fd, SYNC_CLEAR)
                         top, left = new_top, new_left
                         output = LatestFrameWriter(
-                            make_diff_writer(fd, rows, cols, top, left, args.tolerance, perceptual)
+                            make_diff_writer(
+                                fd, rows, cols, top, left, args.tolerance, perceptual, custom_tables=custom_tables,
+                            )
                         )
                         output.start()
                     else:
@@ -779,6 +800,12 @@ def main():
                         help="audio/video offset in milliseconds (positive delays video so audio catches up)")
     parser.add_argument("--sync-shown", action="store_true",
                         help="synchronously feed DiffWriter's tolerance-snapped prev_shown back into the renderer")
+    parser.add_argument("--compile", action="store_true",
+                        help="torch.compile the GraphRenderer backbone for max FPS (adds a short warmup)")
+    parser.add_argument("--keep-bias", type=float, default=0.0,
+                        help="additive temporal keep bonus (monotonic sharp<->steady pop suppression dial)")
+    parser.add_argument("--lam", type=float, default=0.0,
+                        help="FiLM rate-distortion lambda for v3 FiLM checkpoints (in-distribution: 0.0..0.30)")
     args = parser.parse_args()
     try:
         fps, aspect = probe(args.video)

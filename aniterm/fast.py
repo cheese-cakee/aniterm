@@ -11,7 +11,7 @@ from torch import nn
 
 from aniterm.cells import Cells
 from aniterm.glyphs import ALPHA_MASKS, CELL_H, CELL_W, MASKS
-from aniterm.net import COLOUR_RANGE, KEEP_MAX
+from aniterm.net import COLOUR_RANGE, KEEP_MAX, fold_bn_into_dw
 
 KERNEL_LIBRARY = Path(__file__).with_name("_glyph_kernels.so")
 N_GLYPHS, FEATURES = len(MASKS), 3 * MASKS[0].size * 3 + len(MASKS)
@@ -42,6 +42,15 @@ def library():
     lib.aniterm_pick_oklab_fused.argtypes = (
         [pointer, pointer, integer, pointer, integer, pointer, integer, integer]
         + [pointer, pointer, integer, pointer, integer]
+        + [pointer] * 8
+        + [integer, real]
+        + [pointer] * 6
+        + [integer] * 3
+        + [pointer]
+    )
+    lib.aniterm_pick_oklab_topk.argtypes = (
+        [pointer, pointer, integer, pointer, integer, pointer, integer, integer]
+        + [pointer, pointer, pointer, pointer, integer, pointer, integer]
         + [pointer] * 8
         + [integer, real]
         + [pointer] * 6
@@ -313,6 +322,60 @@ def pick_oklab_fused(cur, spatial_emb, err_mod, mask_basis, relative, keep, hold
     return glyph, fg, bg, shown
 
 
+def pick_oklab_topk(cur, spatial_emb, err_mod, mask_basis_t, topk_idx, topk_rel, prev_rel, keep, hold,
+                    prev_glyph, prev_fg, prev_bg, alpha_masks, a, b, c, inv_det, prior_scale,
+                    return_lab=False, out=None):
+    """v3 sparse Top-64 head evaluation + argmax glyph (with keep & hold) + fast Oklab fg_lab/bg_lab."""
+    check_image(cur)
+    n, h, w, _ = cur.shape
+    cells = (n, h // CELL_H, w // CELL_W)
+    glyphs, basis_dim = mask_basis_t.shape
+    if glyphs != alpha_masks.shape[0]:
+        raise ValueError(f"mask_basis_t glyphs {glyphs} != alpha_masks glyphs {alpha_masks.shape[0]}")
+    _check_float_or_half(spatial_emb, (*cells, basis_dim), "spatial_emb")
+    _check_float_or_half(err_mod, (*cells, 2), "err_mod")
+    _check_float_or_half(mask_basis_t, (glyphs, basis_dim), "mask_basis_t")
+    _check_float_or_half(keep, cells, "keep")
+    _check_float_or_half(hold, cells, "hold")
+
+    if out is None:
+        glyph = torch.empty(cells, dtype=torch.int64, device=cur.device)
+        fg = torch.empty(*cells, 3, dtype=torch.uint8, device=cur.device)
+        bg = torch.empty_like(fg)
+        shown = torch.empty_like(cur)
+        fg_lab = torch.empty(*cells, 3, dtype=torch.float32, device=cur.device) if return_lab else None
+        bg_lab = torch.empty(*cells, 3, dtype=torch.float32, device=cur.device) if return_lab else None
+    else:
+        glyph, fg, bg, shown = out[:4]
+        fg_lab = out[4] if len(out) > 4 else None
+        bg_lab = out[5] if len(out) > 5 else None
+
+    fg_ptr = fg.data_ptr() if fg is not None else 0
+    bg_ptr = bg.data_ptr() if bg is not None else 0
+    shown_ptr = shown.data_ptr() if shown is not None else 0
+    fg_lab_ptr = fg_lab.data_ptr() if fg_lab is not None else 0
+    bg_lab_ptr = bg_lab.data_ptr() if bg_lab is not None else 0
+    prev_rel_ptr = prev_rel.data_ptr() if prev_rel is not None else 0
+
+    check(library().aniterm_pick_oklab_topk(
+        cur.data_ptr(),
+        spatial_emb.data_ptr(), int(spatial_emb.dtype == torch.float16),
+        err_mod.data_ptr(), int(err_mod.dtype == torch.float16),
+        mask_basis_t.data_ptr(), int(mask_basis_t.dtype == torch.float16), basis_dim,
+        topk_idx.data_ptr(), topk_rel.data_ptr(), prev_rel_ptr,
+        keep.data_ptr(), int(keep.dtype == torch.float16),
+        hold.data_ptr(), int(hold.dtype == torch.float16),
+        prev_glyph.data_ptr(), prev_fg.data_ptr(), prev_bg.data_ptr(),
+        alpha_masks.data_ptr(), a.data_ptr(), b.data_ptr(), c.data_ptr(), inv_det.data_ptr(),
+        glyphs, prior_scale,
+        glyph.data_ptr(), fg_ptr, bg_ptr, shown_ptr, fg_lab_ptr, bg_lab_ptr,
+        n, h, w, stream(),
+    ))
+    if return_lab or (out is not None and len(out) > 4):
+        return glyph, fg, bg, shown, fg_lab, bg_lab
+    return glyph, fg, bg, shown
+
+
 def oklab_apply_render(glyph, fg_lab, bg_lab, d_lab, hold, prev_glyph, prev_fg, prev_bg, alpha_masks, shift_mode=0,
                        out=None):
     """Apply Oklab (d_fg, d_bg) deltas to (fg_lab, bg_lab), honour hold > 0, convert to uint8, and alpha-blend shown."""
@@ -420,8 +483,33 @@ class _V2Backbone(nn.Module):
         return hidden, spatial_emb, err_mod, keep, hold
 
 
+class _V3Backbone(nn.Module):
+    """V3 pixel encoder + bottleneck-recurrent ConvNeXt-v2 U-Net + Flow2x + DWConvGRU + FiLM lambda + compact heads."""
+
+    def __init__(self, net, fused_enc0=False):
+        super().__init__()
+        self.fused_enc0 = fused_enc0
+        self.pixel_enc = net.pixel_enc[2] if fused_enc0 else net.pixel_enc
+        self.net = net
+
+    def forward(self, enc_in, stats, prev_rel, age, state, lam_buf, keep_bias_buf):
+        dtype = self.net.cell_proj.weight.dtype
+        enc = self.pixel_enc(enc_in)
+        prev_rel_feat = (prev_rel.clamp(max=10.0) / 5.0).to(dtype)
+        age_feat = (torch.log1p(age.to(torch.float32).clamp(min=0.0)) / 3.0).to(dtype)
+        summary = torch.stack(
+            [stats[..., 0].to(dtype) * 10.0, stats[..., 1].to(dtype) * 10.0, stats[..., 2].to(dtype) * 10.0,
+             prev_rel_feat, age_feat],
+            dim=1,
+        )
+        hidden, next_state = self.net.forward_trunk(enc, summary, state, lam=lam_buf)
+        spatial_emb, err_mod, keep, hold = self.net.forward_heads_sparse(hidden)
+        keep = keep + keep_bias_buf
+        return hidden, next_state, spatial_emb.contiguous(), err_mod.contiguous(), keep.contiguous(), hold.contiguous()
+
+
 class _V2Refine(nn.Module):
-    """V2 colour refinement head wrapper for optional torch.compile."""
+    """V2/V3 colour refinement head wrapper for optional torch.compile."""
 
     def __init__(self, net):
         super().__init__()
@@ -435,8 +523,9 @@ class FastRenderer:
     """NetRenderer on fused kernels: uint8 frames in, cells out, history kept on the GPU.
     Always operates on a deep copy of `net` so the caller's network is never mutated in-place."""
 
-    def __init__(self, net, half=False, compile=False):
+    def __init__(self, net, half=False, compile=False, lam=0.0, keep_bias=0.0):
         self.net = copy.deepcopy(net).eval()
+        fold_bn_into_dw(self.net)
         if half:
             self.net = self.net.half()
         self.net = self.net.to(memory_format=torch.channels_last)
@@ -445,12 +534,14 @@ class FastRenderer:
         self.dtype = torch.float16 if half else torch.float32
         self.device = next(self.net.parameters()).device
         self.compile = bool(compile)
-        self.bits = glyph_bits(self.device)[:self.n_glyphs].contiguous()
+        self.bits = glyph_bits(self.device)[:min(self.n_glyphs, len(MASKS))].contiguous()
         self.tc_masks = None  # built on first use: the tensor-core kernel's module imports this one
         self.oklab_tables = None
         self.prior_scale = float(self.net.prior_scale.item())
         self.staging, self.prev = None, None
         self._sync_hosts = None
+        self.lambda_buf = torch.tensor([float(lam)], dtype=torch.float32, device=self.device)
+        self.keep_bias_buf = torch.tensor(float(keep_bias), dtype=self.dtype, device=self.device)
 
         if self.version == 1:
             self._v1_heads = _V1Heads(self.net)
@@ -459,9 +550,18 @@ class FastRenderer:
         else:
             from aniterm.features_tc import oklab_masks, oklab_tc_masks
 
-            self.oklab_tables = oklab_masks(self.device, ALPHA_MASKS[:self.n_glyphs])
-            self.oklab_tc_masks = oklab_tc_masks(self.device, ALPHA_MASKS[:self.n_glyphs])
+            if hasattr(self.net, "masks"):
+                masks_np = self.net.masks.detach().float().cpu().numpy().reshape(self.n_glyphs, CELL_H, CELL_W)
+            else:
+                masks_np = ALPHA_MASKS[:self.n_glyphs]
+            self.oklab_tables = oklab_masks(self.device, masks_np)
+            self.oklab_tc_masks = oklab_tc_masks(self.device, masks_np)
+            self._mask_basis_t = (
+                self.net.mask_basis.detach().T.contiguous()
+                if hasattr(self.net, "mask_basis") else None
+            )
             self._v2_backbone = None
+            self._v3_backbone = None
             self._v2_refine = None
             self._v2_compiled = None
             self._enc0_w = None
@@ -481,14 +581,29 @@ class FastRenderer:
                     self._enc0_w = pack_enc0_weight(pe[0])
                     self._enc0_b = pe[0].bias.detach().contiguous() if pe[0].bias is not None else None
                     self._enc0_out_ch = pe[0].out_channels
-                self._v2_backbone = _V2Backbone(self.net, fused_enc0=fused_enc0)
-                self._v2_refine = _V2Refine(self.net) if hasattr(self.net, "refine_colours_delta") else None
-                if self.compile:
-                    self._v2_backbone = torch.compile(self._v2_backbone, mode="max-autotune-no-cudagraphs")
-                    if self._v2_refine is not None:
-                        self._v2_refine = torch.compile(self._v2_refine, mode="max-autotune-no-cudagraphs")
+                if self.version >= 3:
+                    self._v3_backbone = _V3Backbone(self.net, fused_enc0=fused_enc0)
+                    self._v2_refine = _V2Refine(self.net)
+                    if self.compile:
+                        self._v3_backbone = torch.compile(self._v3_backbone, mode="max-autotune-no-cudagraphs", dynamic=False)
+                        self._v2_refine = torch.compile(self._v2_refine, mode="max-autotune-no-cudagraphs", dynamic=False)
+                else:
+                    self._v2_backbone = _V2Backbone(self.net, fused_enc0=fused_enc0)
+                    self._v2_refine = _V2Refine(self.net) if hasattr(self.net, "refine_colours_delta") else None
+                    if self.compile:
+                        self._v2_backbone = torch.compile(self._v2_backbone, mode="max-autotune-no-cudagraphs")
+                        if self._v2_refine is not None:
+                            self._v2_refine = torch.compile(self._v2_refine, mode="max-autotune-no-cudagraphs")
             elif self.compile and hasattr(self.net, "forward_backbone"):
                 self._v2_compiled = torch.compile(self.net.forward_backbone, mode="max-autotune-no-cudagraphs")
+
+    def set_lambda(self, lam):
+        """Update FiLM rate-distortion lambda in-place on GPU (zero CUDA Graph recapture)."""
+        self.lambda_buf.fill_(float(lam))
+
+    def set_keep_bias(self, keep_bias):
+        """Update additive temporal keep bias in-place on GPU (zero CUDA Graph recapture)."""
+        self.keep_bias_buf.fill_(float(keep_bias))
 
     def features(self, cur, prev_src, prev_shown, out_feats=None, out_relative=None):
         """Net input (fp16 when the net runs in fp16) and relative errors, from the tensor-core kernel."""
@@ -506,7 +621,51 @@ class FastRenderer:
 
     def heads(self, feats):
         """The net's glyph, colour, keep and hold heads, laid out per cell as the pick kernel reads them."""
-        return self._v1_heads(feats.to(self.dtype))
+        head, colour, keep, hold = self._v1_heads(feats.to(self.dtype))
+        return head, colour, (keep + self.keep_bias_buf).contiguous(), hold
+
+    def _run_v3_step(self, cur, prev_src, prev_shown, prev_glyph, prev_fg, prev_bg, state, age,
+                     out_pick=None, out_topk=None, out_stats=None, out_prev_rel=None, out_pix9=None, out_lab=None):
+        """Execute one GlyphNet v3 frame using Top-64 sparse WMMA Oklab + _V3Backbone + pick_oklab_topk."""
+        from aniterm.features_tc import oklab_solve_topk
+
+        topk_idx, topk_rel, stats, prev_rel = oklab_solve_topk(
+            cur, *self.oklab_tables, prev_glyph=prev_glyph, masks_fp16=self.oklab_tc_masks,
+            out_topk_idx=out_topk[0] if out_topk else None,
+            out_topk_rel=out_topk[1] if out_topk else None,
+            out_stats=out_stats,
+            out_prev_rel=out_prev_rel,
+        )
+        if self._enc0_w is not None:
+            enc_in = pixel_enc0(
+                cur, prev_src, prev_shown, self._enc0_w, self._enc0_b, self._enc0_out_ch,
+                half_out=(self.dtype == torch.float16), out=out_pix9,
+            )
+        else:
+            enc_in = pack_pix9(cur, prev_src, prev_shown, half_out=(self.dtype == torch.float16), out=out_pix9)
+        hidden, next_state, spatial_emb, err_mod, keep, hold = self._v3_backbone(
+            enc_in, stats, prev_rel, age, state, self.lambda_buf, self.keep_bias_buf,
+        )
+        if out_lab is not None:
+            fg_lab, bg_lab = out_lab
+        else:
+            fg_lab = torch.empty(*prev_glyph.shape, 3, dtype=torch.float32, device=self.device)
+            bg_lab = torch.empty_like(fg_lab)
+        glyph_dst = out_pick[0] if out_pick else torch.empty(
+            prev_glyph.shape, dtype=torch.int64, device=self.device,
+        )
+        glyph, _, _, _, fg_lab, bg_lab = pick_oklab_topk(
+            cur, spatial_emb, err_mod, self._mask_basis_t, topk_idx, topk_rel, prev_rel, keep, hold,
+            prev_glyph, prev_fg, prev_bg, *self.oklab_tables, self.prior_scale,
+            out=(glyph_dst, None, None, None, fg_lab, bg_lab), return_lab=True,
+        )
+        d_lab = self._v2_refine(hidden, fg_lab, bg_lab)
+        fg, bg, shown = oklab_apply_render(
+            glyph, fg_lab, bg_lab, d_lab, hold, prev_glyph, prev_fg, prev_bg, self.oklab_tables[0],
+            shift_mode=0, out=out_pick[1:4] if out_pick else None,
+        )
+        next_age = torch.where((prev_glyph >= 0) & (hold > 0), age + 1.0, torch.zeros_like(age))
+        return glyph, fg, bg, shown, next_state, next_age
 
     def _run_v2_step(self, cur, prev_src, prev_shown, prev_glyph, prev_fg, prev_bg, state, age,
                      out_pick=None, out_rel=None, out_stats=None, out_pix9=None, out_lab=None):
@@ -527,6 +686,7 @@ class FastRenderer:
             hidden, spatial_emb, err_mod, keep, hold = self._v2_backbone(
                 enc_in, stats, prev_glyph, age, state, relative,
             )
+            keep = keep + self.keep_bias_buf
             if self._v2_refine is not None:
                 if out_lab is not None:
                     fg_lab, bg_lab = out_lab
@@ -566,6 +726,7 @@ class FastRenderer:
                 cur.to(img_dtype).mul(scale_u8), prev_src.to(img_dtype).mul(scale_u8),
                 prev_shown.to(img_dtype).mul(scale_u8), stats, prev_rel, age, state, relative,
             )
+            keep = (keep + self.keep_bias_buf).contiguous()
             # forward_backbone already folds -prior_scale * relative into head, so pass prior_scale=0.0.
             if hasattr(self.net, "refine_colours_delta"):
                 fg_lab, bg_lab = out_lab if out_lab is not None else (
@@ -602,7 +763,7 @@ class FastRenderer:
         shown_f = prev_shown.float().div(255.0)
         pg_arg = prev_glyph if bool((prev_glyph >= 0).any()) else None
         out = self.net.forward_step(cur_f, prev_f, shown_f, state=state, prev_glyph=pg_arg, age=age)
-        base, keep, hold = out[0], out[1], out[2]
+        base, keep, hold = out[0], out[1] + self.keep_bias_buf.float(), out[2]
         next_state = out[5] if len(out) > 5 else state
         # base already includes -prior_scale * relative, so pass prior_scale=0.0
         glyph, fg, bg, shown = pick_oklab(
@@ -651,8 +812,8 @@ class FastRenderer:
         prev_glyph[0].copy_(hg, non_blocking=True)
         prev_fg[0].copy_(hfg, non_blocking=True)
         prev_bg[0].copy_(hbg, non_blocking=True)
-        masks = self.oklab_tables[0] if self.version == 2 else self.bits
-        render_shown_gpu(prev_glyph, prev_fg, prev_bg, masks, shown=prev_shown, alpha=(self.version == 2))
+        masks = self.oklab_tables[0] if self.version >= 2 else self.bits
+        render_shown_gpu(prev_glyph, prev_fg, prev_bg, masks, shown=prev_shown, alpha=(self.version >= 2))
 
     @torch.no_grad()
     def render_staged(self):
@@ -665,8 +826,11 @@ class FastRenderer:
                 self.prev = (cur, cur.clone(), torch.full(cells, -1, dtype=torch.int64, device=self.device),
                              no_colours, no_colours.clone())
             else:
-                width = getattr(self.net, "width", 64)
-                state = torch.zeros(1, width, cells[1], cells[2], dtype=self.dtype, device=self.device)
+                if self.version >= 3 and hasattr(self.net, "state_shape"):
+                    state_shape = self.net.state_shape(1, cells[1], cells[2])
+                else:
+                    state_shape = (1, getattr(self.net, "width", 64), cells[1], cells[2])
+                state = torch.zeros(state_shape, dtype=self.dtype, device=self.device)
                 age = torch.zeros(*cells, dtype=torch.float32, device=self.device)
                 self.prev = (cur, cur.clone(), torch.full(cells, -1, dtype=torch.int64, device=self.device),
                              no_colours, no_colours.clone(), state, age)
@@ -677,6 +841,12 @@ class FastRenderer:
             glyph, fg, bg, shown = pick(cur, head, colour, relative, keep, hold, prev_glyph, prev_fg, prev_bg,
                                         self.bits, self.prior_scale, COLOUR_RANGE)
             self.prev = (cur, shown, glyph, fg, bg)
+        elif self.version >= 3:
+            prev_src, prev_shown, prev_glyph, prev_fg, prev_bg, state, age = self.prev
+            glyph, fg, bg, shown, next_state, next_age = self._run_v3_step(
+                cur, prev_src, prev_shown, prev_glyph, prev_fg, prev_bg, state, age
+            )
+            self.prev = (cur, shown, glyph, fg, bg, next_state, next_age)
         else:
             prev_src, prev_shown, prev_glyph, prev_fg, prev_bg, state, age = self.prev
             glyph, fg, bg, shown, next_state, next_age = self._run_v2_step(
@@ -689,8 +859,8 @@ class FastRenderer:
 class GraphRenderer(FastRenderer):
     """FastRenderer recorded as ping-pong dual CUDA graphs: eliminates all GPU-to-GPU state copies per frame."""
 
-    def __init__(self, net, half=False, compile=False):
-        super().__init__(net, half=half, compile=compile)
+    def __init__(self, net, half=False, compile=False, lam=0.0, keep_bias=0.0):
+        super().__init__(net, half=half, compile=compile, lam=lam, keep_bias=keep_bias)
         self.graph = None
         self.graphs = None
         self.graph_shape = None
@@ -710,8 +880,11 @@ class GraphRenderer(FastRenderer):
             "bg": torch.zeros(1, rows, cols, 3, dtype=torch.uint8, device=self.device),
         }
         if self.version >= 2:
-            width = getattr(self.net, "width", 64)
-            buf["state"] = torch.zeros(1, width, rows, cols, dtype=self.dtype, device=self.device)
+            if self.version >= 3 and hasattr(self.net, "state_shape"):
+                state_shape = self.net.state_shape(1, rows, cols)
+            else:
+                state_shape = (1, getattr(self.net, "width", 64), rows, cols)
+            buf["state"] = torch.zeros(state_shape, dtype=self.dtype, device=self.device)
             buf["age"] = torch.zeros(1, rows, cols, dtype=torch.float32, device=self.device)
         return buf
 
@@ -731,6 +904,19 @@ class GraphRenderer(FastRenderer):
                 self.bits, self.prior_scale, COLOUR_RANGE,
                 out=(dst["glyph"], dst["fg"], dst["bg"], dst["shown"]),
             )
+        elif self.version >= 3:
+            _, _, _, _, next_state, next_age = self._run_v3_step(
+                dst["img"], src["img"], src["shown"],
+                src["glyph"], src["fg"], src["bg"], src["state"], src["age"],
+                out_pick=(dst["glyph"], dst["fg"], dst["bg"], dst["shown"]),
+                out_topk=(self._scratch_topk_idx, self._scratch_topk_rel),
+                out_stats=self._scratch_stats,
+                out_prev_rel=self._scratch_prev_rel,
+                out_pix9=self._scratch_pix9,
+                out_lab=(self._scratch_fg_lab, self._scratch_bg_lab),
+            )
+            dst["state"].copy_(next_state)
+            dst["age"].copy_(next_age)
         else:
             _, _, _, _, next_state, next_age = self._run_v2_step(
                 dst["img"], src["img"], src["shown"],
@@ -749,6 +935,8 @@ class GraphRenderer(FastRenderer):
 
     def capture(self):
         """Allocate ping-pong buffers for the staging frame's size, warm up, and record dual alternating graphs."""
+        from aniterm.features_tc import TOPK_CANDS
+
         h, w, _ = self.staging.shape
         rows, cols = h // CELL_H, w // CELL_W
         self.buf = [self._alloc_buf(h, w, rows, cols) for _ in range(2)]
@@ -756,6 +944,19 @@ class GraphRenderer(FastRenderer):
             v1_feats = 3 * MASKS[0].size * 3 + self.n_glyphs
             self._scratch_feats = torch.empty(1, rows, cols, v1_feats, dtype=self.dtype, device=self.device)
             self._scratch_rel = torch.empty(1, rows, cols, self.n_glyphs, dtype=torch.float32, device=self.device)
+        elif self.version >= 3:
+            self._scratch_topk_idx = torch.empty(1, rows, cols, TOPK_CANDS, dtype=torch.uint16, device=self.device)
+            self._scratch_topk_rel = torch.empty(1, rows, cols, TOPK_CANDS, dtype=torch.float16, device=self.device)
+            self._scratch_prev_rel = torch.empty(1, rows, cols, dtype=torch.float32, device=self.device)
+            self._scratch_stats = torch.empty(1, rows, cols, 3, dtype=torch.float32, device=self.device)
+            if self._enc0_out_ch is not None:
+                self._scratch_pix9 = torch.empty(
+                    1, h // 3, w // 3, self._enc0_out_ch, dtype=self.dtype, device=self.device,
+                )
+            else:
+                self._scratch_pix9 = torch.empty(1, h, w, 9, dtype=torch.float32 if self.dtype == torch.float32 else torch.float16, device=self.device)
+            self._scratch_fg_lab = torch.empty(1, rows, cols, 3, dtype=torch.float32, device=self.device)
+            self._scratch_bg_lab = torch.empty(1, rows, cols, 3, dtype=torch.float32, device=self.device)
         else:
             glyphs = self.oklab_tables[0].shape[0]
             self._scratch_rel = torch.empty(1, rows, cols, glyphs, dtype=torch.float32, device=self.device)
@@ -811,8 +1012,8 @@ class GraphRenderer(FastRenderer):
         b["glyph"][0].copy_(hg, non_blocking=True)
         b["fg"][0].copy_(hfg, non_blocking=True)
         b["bg"][0].copy_(hbg, non_blocking=True)
-        masks = self.oklab_tables[0] if self.version == 2 else self.bits
-        render_shown_gpu(b["glyph"], b["fg"], b["bg"], masks, shown=b["shown"], alpha=(self.version == 2))
+        masks = self.oklab_tables[0] if self.version >= 2 else self.bits
+        render_shown_gpu(b["glyph"], b["fg"], b["bg"], masks, shown=b["shown"], alpha=(self.version >= 2))
 
     @torch.no_grad()
     def render_staged(self):

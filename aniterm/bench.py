@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 import torch
 
-from aniterm.ansi import DiffWriter, to_ansi_diff, to_ansi_diff_bytes
+from aniterm.ansi import DiffWriter, to_ansi_diff, to_ansi_diff_bytes, tables_for_net
 from aniterm.baselines import exact_cells
 from aniterm.cells import render
 from aniterm.fast import FastRenderer, GraphRenderer
@@ -140,13 +140,18 @@ def checkpoint_info(net, checkpoint_path=None):
     return info
 
 
-def parity_check(graph_cells, ref_cells, pair, is_v2, tolerance=0, perceptual=False, use_rep=True):
+def parity_check(graph_cells, ref_cells, pair, is_v2, tolerance=0, perceptual=False, use_rep=True,
+                 masks=None, custom_tables=None):
     """Verify pixel parity (graph fp16 vs NetRenderer fp32) and exact C-vs-Python ANSI diff parity."""
-    g_img = render(graph_cells, alpha=is_v2).astype(np.float32)
-    r_img = render(ref_cells, alpha=is_v2).astype(np.float32)
+    g_img = render(graph_cells, alpha=is_v2, masks=masks).astype(np.float32)
+    r_img = render(ref_cells, alpha=is_v2, masks=masks).astype(np.float32)
     diff = np.abs(g_img - r_img)
-    c_bytes, c_shown = to_ansi_diff_bytes(pair[0], pair[1], tolerance=tolerance, perceptual=perceptual, use_rep=use_rep)
-    py_text, py_shown = to_ansi_diff(pair[0], pair[1], tolerance=tolerance, perceptual=perceptual, use_rep=use_rep)
+    c_bytes, c_shown = to_ansi_diff_bytes(
+        pair[0], pair[1], tolerance=tolerance, perceptual=perceptual, use_rep=use_rep, custom_tables=custom_tables,
+    )
+    py_text, py_shown = to_ansi_diff(
+        pair[0], pair[1], tolerance=tolerance, perceptual=perceptual, use_rep=use_rep, custom_tables=custom_tables,
+    )
     ansi_exact = (
         c_bytes == py_text.encode("utf-8")
         and np.array_equal(c_shown.glyph, py_shown.glyph)
@@ -183,6 +188,11 @@ def main():
 
     net = load_net(args.checkpoint)
     is_v2 = int(getattr(net, "version", 1)) >= 2
+    custom_tables = tables_for_net(net)
+    masks_np = (
+        net.masks.detach().float().cpu().numpy().reshape(-1, CELL_H, CELL_W)
+        if hasattr(net, "masks") else None
+    )
     graph_renderer = GraphRenderer(net, half=True)
     compiled_renderer = GraphRenderer(net, half=True, compile=True) if args.compile else None
     net_renderer = NetRenderer(net)
@@ -196,7 +206,10 @@ def main():
     timed_pairs = cell_pairs[max(0, args.warmup - 1):]
     rounds = max(1, min(args.rounds, len(timed_frames), len(timed_pairs)))
 
-    diff_writer = DiffWriter(-1, rows, cols, tolerance=args.tolerance, perceptual=args.perceptual, use_rep=use_rep)
+    diff_writer = DiffWriter(
+        -1, rows, cols, tolerance=args.tolerance, perceptual=args.perceptual, use_rep=use_rep,
+        custom_tables=custom_tables,
+    )
 
     # Warm up all candidates before interleaved timing (and capture last warmup output for parity verification).
     last_graph_cells = last_net_cells = None
@@ -213,12 +226,19 @@ def main():
             compiled_renderer(timed_frames[0])
     for cur, prev in warmup_pairs:
         diff_writer.encode(cur)
-        to_ansi_diff_bytes(cur, prev, tolerance=args.tolerance, perceptual=args.perceptual, use_rep=use_rep)
-        to_ansi_diff(cur, prev, tolerance=args.tolerance, perceptual=args.perceptual, use_rep=use_rep)
+        to_ansi_diff_bytes(
+            cur, prev, tolerance=args.tolerance, perceptual=args.perceptual, use_rep=use_rep,
+            custom_tables=custom_tables,
+        )
+        to_ansi_diff(
+            cur, prev, tolerance=args.tolerance, perceptual=args.perceptual, use_rep=use_rep,
+            custom_tables=custom_tables,
+        )
 
     parity = parity_check(
         last_graph_cells, last_net_cells, timed_pairs[0], is_v2=is_v2,
         tolerance=args.tolerance, perceptual=args.perceptual, use_rep=use_rep,
+        masks=masks_np, custom_tables=custom_tables,
     )
 
     frame_chunks = _chunks(timed_frames, rounds)
@@ -238,6 +258,7 @@ def main():
         "c_diff_bytes": (
             lambda pair: to_ansi_diff_bytes(
                 pair[0], pair[1], tolerance=args.tolerance, perceptual=args.perceptual, use_rep=use_rep,
+                custom_tables=custom_tables,
             ),
             pair_chunks,
             False,
@@ -245,6 +266,7 @@ def main():
         "py_diff_oracle": (
             lambda pair: to_ansi_diff(
                 pair[0], pair[1], tolerance=args.tolerance, perceptual=args.perceptual, use_rep=use_rep,
+                custom_tables=custom_tables,
             ),
             oracle_chunks,
             False,

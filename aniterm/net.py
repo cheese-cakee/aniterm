@@ -23,6 +23,8 @@ KEEP_MAX = 6.0  # upper bound on v2 keep bonus: KEEP_MAX * sigmoid(...)
 HOLD_INIT = -4.0  # hold-head bias: sigmoid(-4) is about 0.018
 OKLAB_DL_MAX = 0.08
 OKLAB_DAB_MAX = 0.05
+OKLAB_DL_MAX_V3 = 0.09
+OKLAB_DAB_MAX_V3 = 0.055
 
 
 def with_keep(base, keep, prev_glyph):
@@ -321,13 +323,389 @@ class GlyphNet(nn.Module):
         return out["base"], out["keep"], out["hold"], out["fg"], out["bg"]
 
 
+class RMSGRN(nn.Module):
+    """Resolution-invariant Global Response Normalization using spatial RMS (safe across 20x40 to 580x163)."""
+
+    def __init__(self, dim):
+        super().__init__()
+        self.gamma = nn.Parameter(torch.zeros(1, dim, 1, 1))
+        self.beta = nn.Parameter(torch.zeros(1, dim, 1, 1))
+
+    def forward(self, x):
+        gx = torch.sqrt(x.float().pow(2).mean(dim=(2, 3), keepdim=True) + 1e-6)
+        nx = gx / (gx.mean(dim=1, keepdim=True) + 1e-6)
+        return x + self.gamma * (x * nx.to(x.dtype)) + self.beta
+
+
+class ConvNeXtV2Block(nn.Module):
+    """Zero-pad 5x5 DW ConvNeXt-v2 block with resolution-invariant foldable BatchNorm2d, LayerScale, and FiLM."""
+
+    def __init__(self, width):
+        super().__init__()
+        self.dw = nn.Conv2d(width, width, 5, padding=2, groups=width, bias=False)
+        self.norm = nn.BatchNorm2d(width)
+        self.pw1 = nn.Conv2d(width, 2 * width, 1)
+        self.act = nn.SiLU()
+        self.pw2 = nn.Conv2d(2 * width, width, 1)
+        self.gamma = nn.Parameter(torch.full((width,), 0.1))
+
+    def forward(self, x, film=None):
+        y = self.pw2(self.act(self.pw1(self.norm(self.dw(x)))))
+        if film is not None:
+            scale, shift = film
+            y = y * (1.0 + scale) + shift
+        return x + self.gamma.view(1, -1, 1, 1) * y
+
+
+def fold_bn_into_dw(net):
+    """Fuse eval-mode BatchNorm2d into preceding Conv2d in-place for 0.00 ms normalization at inference."""
+    for m in net.modules():
+        if isinstance(m, ConvNeXtV2Block) and isinstance(m.norm, nn.BatchNorm2d):
+            bn = m.norm
+            dw = m.dw
+            inv_std = torch.rsqrt(bn.running_var.float() + bn.eps)
+            scale = bn.weight.float() * inv_std
+            bias = bn.bias.float() - bn.running_mean.float() * scale
+            new_dw = nn.Conv2d(
+                dw.in_channels, dw.out_channels, dw.kernel_size,
+                stride=dw.stride, padding=dw.padding, groups=dw.groups, bias=True,
+            ).to(device=dw.weight.device, dtype=dw.weight.dtype)
+            with torch.no_grad():
+                new_dw.weight.copy_((dw.weight.float() * scale.view(-1, 1, 1, 1)).to(dw.weight.dtype))
+                if dw.bias is not None:
+                    new_dw.bias.copy_((dw.bias.float() * scale + bias).to(dw.weight.dtype))
+                else:
+                    new_dw.bias.copy_(bias.to(dw.weight.dtype))
+            m.dw = new_dw
+            m.norm = nn.Identity()
+    return net
+
+
+class Flow2x(nn.Module):
+    """Bottleneck motion & cut-gate estimator warping h_{t-1} directly at 2x U-Net resolution."""
+
+    def __init__(self, width, hidden=32):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(width, hidden, 3, padding=1),
+            nn.SiLU(),
+            nn.Conv2d(hidden, 3, 3, padding=1),
+        )
+        nn.init.zeros_(self.net[-1].weight)
+        with torch.no_grad():
+            self.net[-1].bias.copy_(torch.tensor([0.0, 0.0, 2.0]))
+
+    def warp(self, u_in, state):
+        if state is None:
+            return torch.zeros_like(u_in)
+        b, _, rows_h, cols_h = u_in.shape
+        raw = self.net(u_in)
+        # +/-3 bottleneck cells = +/-6 full-res cells max per-frame camera pan.
+        dx = torch.tanh(raw[:, 0]) * (3.0 * 2.0 / max(cols_h, 1))
+        dy = torch.tanh(raw[:, 1]) * (3.0 * 2.0 / max(rows_h, 1))
+        conf = torch.sigmoid(raw[:, 2:3])
+        ys = (torch.arange(rows_h, device=u_in.device, dtype=torch.float32) + 0.5) * (2.0 / rows_h) - 1.0
+        xs = (torch.arange(cols_h, device=u_in.device, dtype=torch.float32) + 0.5) * (2.0 / cols_h) - 1.0
+        gy = ys.view(1, rows_h, 1).expand(b, rows_h, cols_h) + dy.float()
+        gx = xs.view(1, 1, cols_h).expand(b, rows_h, cols_h) + dx.float()
+        grid = torch.stack([gx, gy], dim=-1).to(state.dtype)
+        warped = nn.functional.grid_sample(state, grid, mode="bilinear", padding_mode="border", align_corners=False)
+        return warped * conf
+
+
+class DWConvGRUCell(nn.Module):
+    """3x3 depthwise-separable ConvGRU cell (zero-padded, fast cuDNN kernel, 8x fewer FLOPs than dense ConvGRU)."""
+
+    def __init__(self, width):
+        super().__init__()
+        self.dw_gates = nn.Conv2d(2 * width, 2 * width, 3, padding=1, groups=2 * width)
+        self.pw_gates = nn.Conv2d(2 * width, 2 * width, 1)
+        self.dw_cand = nn.Conv2d(2 * width, 2 * width, 3, padding=1, groups=2 * width)
+        self.pw_cand = nn.Conv2d(2 * width, width, 1)
+
+    def forward(self, x, state):
+        xh = torch.cat([x, state], dim=1)
+        z, r = torch.sigmoid(self.pw_gates(self.dw_gates(xh))).chunk(2, dim=1)
+        xrh = torch.cat([x, r * state], dim=1)
+        n = torch.tanh(self.pw_cand(self.dw_cand(xrh)))
+        return (1.0 - z) * state + z * n
+
+
+class FiLMLambda(nn.Module):
+    """Zero-overhead scalar rate-distortion FiLM generator from log1p(lambda / 0.05)."""
+
+    def __init__(self, block_widths, hidden=32):
+        super().__init__()
+        self.block_widths = tuple(block_widths)
+        total = sum(self.block_widths)
+        self.mlp = nn.Sequential(
+            nn.Linear(1, hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, 2 * total),
+        )
+        nn.init.zeros_(self.mlp[-1].weight)
+        nn.init.zeros_(self.mlp[-1].bias)
+
+    def forward(self, u):
+        # u: (B, 1) float/half tensor = log1p(lambda / 0.05)
+        raw = self.mlp(u)
+        out = []
+        off = 0
+        for w in self.block_widths:
+            scale = raw[:, off:off + w].unsqueeze(-1).unsqueeze(-1)
+            shift = raw[:, off + w:off + 2 * w].unsqueeze(-1).unsqueeze(-1)
+            out.append((scale, shift))
+            off += 2 * w
+        return out
+
+
+class GlyphNetV3(nn.Module):
+    """GlyphNet v3: bottleneck-recurrent multi-scale ConvNeXt-v2 + 2x U-Net + Flow2x + DWConvGRU +
+    rank-32 mask-basis head + optional FiLM lambda conditioning + Oklab colour refinement."""
+
+    version = 3
+
+    def __init__(self, width=64, unet_width=96, pre_depth=1, unet_depth=4, post_depth=1,
+                 basis_dim=32, n_glyphs=N_GLYPHS, use_film=True, custom_masks=None):
+        super().__init__()
+        self.version = 3
+        self.width = int(width)
+        self.unet_width = int(unet_width)
+        self.pre_depth = int(pre_depth)
+        self.unet_depth = int(unet_depth)
+        self.post_depth = int(post_depth)
+        self.depth = self.pre_depth + self.post_depth
+        self.use_film = bool(use_film)
+
+        if custom_masks is not None:
+            m_arr = np.ascontiguousarray(custom_masks, dtype=np.float32)
+            self.n_glyphs = int(m_arr.shape[0])
+            masks_t = torch.from_numpy(m_arr.reshape(self.n_glyphs, -1))
+        else:
+            self.n_glyphs = int(n_glyphs)
+            masks_t = torch.from_numpy(ALPHA_MASKS[:self.n_glyphs].reshape(self.n_glyphs, -1)).to(torch.float32)
+
+        self.register_buffer("masks", masks_t)
+        u, _, _ = torch.linalg.svd(masks_t, full_matrices=False)
+        eff_basis = min(int(basis_dim), u.shape[1])
+        self.basis_dim = eff_basis
+        self.register_buffer("mask_basis", u[:, :eff_basis].T.contiguous())
+
+        self.pixel_enc = nn.Sequential(
+            nn.Conv2d(9, max(32, width // 2), kernel_size=(3, 3), stride=(3, 3), padding=0),
+            nn.SiLU(),
+            nn.Conv2d(max(32, width // 2), width, kernel_size=(4, 2), stride=(4, 2), padding=0),
+        )
+        self.cell_proj = nn.Conv2d(width + 6, width, 1)
+        self.flow = Flow2x(unet_width)
+        self.pre_blocks = nn.ModuleList([ConvNeXtV2Block(width) for _ in range(self.pre_depth)])
+        self.unet_down = nn.Conv2d(width, unet_width, kernel_size=2, stride=2)
+        self.unet_blocks = nn.ModuleList([ConvNeXtV2Block(unet_width) for _ in range(self.unet_depth)])
+        self.unet_up = nn.Conv2d(unet_width, width, 1)
+        self.post_blocks = nn.ModuleList([ConvNeXtV2Block(width) for _ in range(self.post_depth)])
+        self.gru = DWConvGRUCell(unet_width)
+
+        block_widths = ([width] * self.pre_depth + [unet_width] * self.unet_depth + [width] * self.post_depth)
+        self.film_lambda = FiLMLambda(block_widths) if self.use_film else None
+
+        self.glyph_spatial_head = nn.Conv2d(width, eff_basis, 1)
+        self.err_mod_head = nn.Conv2d(width, 2, 1)
+        self.keep_head = nn.Conv2d(width, 1, 1)
+        self.hold_head = nn.Conv2d(width, 1, 1)
+        colour_hidden = max(48, width * 3 // 4)
+        self.colour_mlp = nn.Sequential(
+            nn.Conv2d(width + 6, colour_hidden, 1),
+            nn.SiLU(),
+            nn.Conv2d(colour_hidden, 6, 1),
+        )
+
+        _init_head(self.glyph_spatial_head, std=0.01, bias=0.0)
+        _init_head(self.err_mod_head, std=0.01, bias=0.0)
+        _init_head(self.keep_head, std=0.01, bias=KEEP_INIT_V2)
+        _init_head(self.hold_head, std=0.01, bias=HOLD_INIT)
+        _init_head(self.colour_mlp[-1], std=0.01, bias=0.0)
+        self.register_buffer(
+            "colour_scale",
+            torch.tensor([OKLAB_DL_MAX_V3, OKLAB_DAB_MAX_V3, OKLAB_DAB_MAX_V3,
+                          OKLAB_DL_MAX_V3, OKLAB_DAB_MAX_V3, OKLAB_DAB_MAX_V3], dtype=torch.float32),
+        )
+        self.prior_scale = nn.Parameter(torch.tensor(PRIOR_SCALE))
+
+    def _lambda_u(self, lam, batch, device, dtype):
+        if lam is None:
+            return torch.zeros(batch, 1, device=device, dtype=dtype)
+        if not torch.is_tensor(lam):
+            lam_t = torch.full((batch, 1), float(lam), device=device, dtype=torch.float32)
+        else:
+            lam_t = lam.to(device=device, dtype=torch.float32).reshape(-1, 1)
+            if lam_t.shape[0] == 1 and batch > 1:
+                lam_t = lam_t.expand(batch, 1)
+        return torch.log1p(lam_t.clamp(min=0.0) / 0.05).to(dtype)
+
+    def state_shape(self, batch, rows, cols):
+        """Bottleneck recurrent state shape: (B, unet_width, ceil(rows/2), ceil(cols/2))."""
+        return (batch, self.unet_width, (rows + 1) // 2, (cols + 1) // 2)
+
+    def forward_trunk(self, enc, summary, state, lam=None):
+        """Run multi-scale ConvNeXt-v2 + bottleneck-recurrent (Flow2x + DWConvGRU) U-Net trunk.
+        Returns (hidden, next_state) where next_state lives at 2x bottleneck resolution."""
+        b, _, rows, cols = enc.shape
+        dtype = enc.dtype
+        u = self._lambda_u(lam, b, enc.device, dtype)
+        u_map = u.view(b, 1, 1, 1).expand(b, 1, rows, cols)
+        x = self.cell_proj(torch.cat([enc, summary, u_map], dim=1))
+
+        films = self.film_lambda(u) if self.film_lambda is not None else None
+        fi = 0
+        for blk in self.pre_blocks:
+            x = blk(x, films[fi] if films is not None else None)
+            fi += 1
+
+        pad_r = rows % 2
+        pad_c = cols % 2
+        x_pad = nn.functional.pad(x, (0, pad_c, 0, pad_r)) if (pad_r or pad_c) else x
+        u_in = self.unet_down(x_pad)
+        warped = self.flow.warp(u_in, state)
+        u_rec = self.gru(u_in, warped)
+        u_feat = u_rec
+        for blk in self.unet_blocks:
+            u_feat = blk(u_feat, films[fi] if films is not None else None)
+            fi += 1
+        u_up = nn.functional.interpolate(self.unet_up(u_feat), size=(rows, cols), mode="bilinear", align_corners=False)
+        x = x + u_up
+
+        for blk in self.post_blocks:
+            x = blk(x, films[fi] if films is not None else None)
+            fi += 1
+
+        return x, u_rec
+
+    def forward_features(self, images, prev_images, prev_shown, errors_oklab, relative,
+                         state=None, prev_glyph=None, age=None, lam=None):
+        pix = torch.cat([images * 2.0 - 1.0, images - prev_images, images - prev_shown], dim=-1)
+        dtype = self.cell_proj.weight.dtype
+        enc = self.pixel_enc(pix.permute(0, 3, 1, 2).to(dtype))
+
+        rmse = errors_oklab.clamp(min=0).sqrt()
+        min_rmse = rmse.amin(-1)
+        std_rmse = rmse.std(-1)
+        if rmse.shape[-1] >= 2:
+            top2 = rmse.topk(2, dim=-1, largest=False).values
+            gap_to_2nd = top2[..., 1] - top2[..., 0]
+        else:
+            gap_to_2nd = torch.zeros_like(min_rmse)
+        if prev_glyph is not None:
+            prev_rel = relative.gather(-1, prev_glyph.clamp(min=0)[..., None])[..., 0]
+            prev_rel = torch.where(prev_glyph >= 0, prev_rel, torch.zeros_like(prev_rel)).clamp(max=10.0) / 5.0
+        else:
+            prev_rel = torch.zeros_like(min_rmse)
+        if age is not None:
+            age_feat = torch.log1p(age.to(torch.float32).clamp(min=0.0)) / 3.0
+        else:
+            age_feat = torch.zeros_like(min_rmse)
+
+        summary = torch.stack(
+            [min_rmse * 10.0, std_rmse * 10.0, gap_to_2nd * 10.0, prev_rel, age_feat],
+            dim=1,
+        ).to(dtype)
+        st = state.to(dtype) if state is not None else None
+        hidden, next_state = self.forward_trunk(enc, summary, st, lam=lam)
+        return hidden, next_state
+
+    def forward_heads_sparse(self, hidden):
+        """Return compact per-cell heads without materializing (B, R, C, N_GLYPHS)."""
+        spatial_emb = self.glyph_spatial_head(hidden).permute(0, 2, 3, 1)
+        err_mod = self.err_mod_head(hidden).permute(0, 2, 3, 1)
+        keep = KEEP_MAX * torch.sigmoid(self.keep_head(hidden)[:, 0])
+        hold = self.hold_head(hidden)[:, 0]
+        return spatial_emb, err_mod, keep, hold
+
+    def forward_heads(self, hidden, relative):
+        spatial_emb, err_mod, keep, hold = self.forward_heads_sparse(hidden)
+        spatial_logits = torch.matmul(spatial_emb.float(), self.mask_basis.float())
+        rel_f = relative.float()
+        em = err_mod.float()
+        err_res = em[..., :1] * rel_f + em[..., 1:2] * (1.0 / (1.0 + rel_f.clamp(min=0.0)))
+        base = -self.prior_scale.float() * rel_f + spatial_logits + err_res
+        return base, keep.float(), hold.float()
+
+    def refine_colours_delta(self, hidden, fg_lab_chosen, bg_lab_chosen):
+        dtype = hidden.dtype
+        inp = torch.cat(
+            [hidden, fg_lab_chosen.to(dtype).permute(0, 3, 1, 2), bg_lab_chosen.to(dtype).permute(0, 3, 1, 2)],
+            dim=1,
+        )
+        raw = torch.tanh(self.colour_mlp(inp)).permute(0, 2, 3, 1)
+        return (raw * self.colour_scale.to(raw.dtype)).float().contiguous()
+
+    def refine_colours(self, hidden, fg_lab_chosen, bg_lab_chosen):
+        delta = self.refine_colours_delta(hidden, fg_lab_chosen, bg_lab_chosen)
+        fg_srgb = oklab_to_srgb(fg_lab_chosen + delta[..., :3]).clamp(0.0, 1.0)
+        bg_srgb = oklab_to_srgb(bg_lab_chosen + delta[..., 3:]).clamp(0.0, 1.0)
+        return fg_srgb, bg_srgb
+
+    def forward_step(self, images, prev_images, prev_shown, state=None, prev_glyph=None, age=None,
+                     lam=None, return_all_srgb=False, precomputed=None):
+        if precomputed is not None:
+            fg_lab, bg_lab, errors_oklab, relative = precomputed
+        else:
+            with torch.no_grad():
+                blocks_lab = srgb_to_oklab(to_blocks(images))
+                fg_lab, bg_lab, errors_oklab = glyph_solve(blocks_lab, self.masks)
+                relative = relative_errors(errors_oklab)
+        hidden, next_state = self.forward_features(
+            images, prev_images, prev_shown, errors_oklab, relative,
+            state=state, prev_glyph=prev_glyph, age=age, lam=lam,
+        )
+        base, keep, hold = self.forward_heads(hidden, relative)
+        out = {
+            "base": base,
+            "keep": keep,
+            "hold": hold,
+            "fg_lab": fg_lab,
+            "bg_lab": bg_lab,
+            "hidden": hidden,
+            "next_state": next_state,
+            "errors": errors_oklab,
+            "relative": relative,
+        }
+        if return_all_srgb:
+            out["fg"] = oklab_to_srgb(fg_lab).clamp(0.0, 1.0)
+            out["bg"] = oklab_to_srgb(bg_lab).clamp(0.0, 1.0)
+        return out
+
+    def forward(self, images, prev_images, prev_shown, state=None, prev_glyph=None, age=None, lam=None):
+        out = self.forward_step(
+            images, prev_images, prev_shown,
+            state=state, prev_glyph=prev_glyph, age=age, lam=lam, return_all_srgb=True,
+        )
+        return out["base"], out["keep"], out["hold"], out["fg"], out["bg"]
+
+
+def is_v3_state(state):
+    """Whether a checkpoint state dict belongs to GlyphNetV3."""
+    return "unet_down.weight" in state or "gru.dw_gates.weight" in state
+
+
 def is_v2_state(state):
-    """Whether a checkpoint state dict belongs to GlyphNet v2 rather than legacy GlyphNetV1."""
-    return "pixel_enc.0.weight" in state or "gru.gates.weight" in state
+    """Whether a checkpoint state dict belongs to GlyphNet v2 (not v1 or v3)."""
+    return (not is_v3_state(state)) and ("pixel_enc.0.weight" in state or "gru.gates.weight" in state)
+
+
+def state_version(state):
+    if is_v3_state(state):
+        return 3
+    if is_v2_state(state):
+        return 2
+    return 1
 
 
 def net_size(state):
-    """(width, depth) of the GlyphNet (v1 or v2) a state dict was saved from."""
+    """(width, depth) of the GlyphNet (v1, v2, or v3) a state dict was saved from."""
+    if is_v3_state(state):
+        pre = sum(key.startswith("pre_blocks.") and key.endswith(".dw.weight") for key in state)
+        post = sum(key.startswith("post_blocks.") and key.endswith(".dw.weight") for key in state)
+        return state["cell_proj.weight"].shape[0], pre + post
     if is_v2_state(state):
         depth = sum(key.endswith(".dw.weight") for key in state)
         return state["cell_proj.weight"].shape[0], depth
@@ -337,11 +715,12 @@ def net_size(state):
 
 def load_state_into(net, state, path="<state>"):
     """Load an already-deserialized state dict into net, validating version and allowed missing keys."""
-    is_v2_net = getattr(net, "version", 1) >= 2
-    if is_v2_net != is_v2_state(state):
-        raise RuntimeError(f"checkpoint {path} version mismatch for {type(net).__name__}")
+    net_ver = getattr(net, "version", 1)
+    st_ver = state_version(state)
+    if net_ver != st_ver:
+        raise RuntimeError(f"checkpoint {path} version mismatch (ckpt v{st_ver} vs {type(net).__name__} v{net_ver})")
     missing, unexpected = net.load_state_dict(state, strict=False)
-    allowed_missing = () if is_v2_net else ("hold_head.",)
+    allowed_missing = ("hold_head.",) if net_ver == 1 else ()
     if unexpected or any(not key.startswith(allowed_missing) for key in missing):
         raise RuntimeError(
             f"checkpoint {path} does not fit {type(net).__name__}: missing {missing}, unexpected {unexpected}"
@@ -355,14 +734,40 @@ def load_into(net, path, device):
     return load_state_into(net, state, path)
 
 
+_LEGACY_743_WIDE_INDICES = (521, 522, 533, 534)  # U+25FD, U+25FE, U+2B1B, U+2B1C (wcwidth=2 in Windows Terminal)
+
+
 def load_net(path, device="cuda"):
-    """Auto-detect v1 vs v2 checkpoint in a single weights_only=True load and rebuild the matching network."""
+    """Auto-detect v1/v2/v3 checkpoint in a single weights_only=True load and rebuild the matching network."""
     state = torch.load(path, map_location="cpu", weights_only=True)
-    width, depth = net_size(state)
-    if is_v2_state(state):
+    ver = state_version(state)
+    if ver == 3:
+        if "masks" in state and state["masks"].shape[0] == 743 and N_GLYPHS == 739:
+            keep = [i for i in range(743) if i not in _LEGACY_743_WIDE_INDICES]
+            cand_masks = state["masks"][keep]
+            stock_flat = torch.from_numpy(ALPHA_MASKS.reshape(N_GLYPHS, -1))
+            if torch.allclose(cand_masks.float(), stock_flat, atol=1e-5):
+                state = dict(state)
+                state["masks"] = cand_masks.contiguous()
+                state["mask_basis"] = state["mask_basis"][:, keep].contiguous()
+        width = state["cell_proj.weight"].shape[0]
+        unet_width = state["unet_down.weight"].shape[0]
+        pre_depth = sum(k.startswith("pre_blocks.") and k.endswith(".dw.weight") for k in state)
+        unet_depth = sum(k.startswith("unet_blocks.") and k.endswith(".dw.weight") for k in state)
+        post_depth = sum(k.startswith("post_blocks.") and k.endswith(".dw.weight") for k in state)
+        basis_dim = state["mask_basis"].shape[0]
+        use_film = any(k.startswith("film_lambda.") for k in state)
+        custom_masks = state["masks"].numpy() if "masks" in state else None
+        net = GlyphNetV3(
+            width=width, unet_width=unet_width, pre_depth=pre_depth, unet_depth=unet_depth,
+            post_depth=post_depth, basis_dim=basis_dim, use_film=use_film, custom_masks=custom_masks,
+        ).to(device)
+    elif ver == 2:
+        width, depth = net_size(state)
         n_glyphs = state["masks"].shape[0] if "masks" in state else N_GLYPHS
         net = GlyphNet(width, depth, n_glyphs=n_glyphs).to(device)
     else:
+        width, depth = net_size(state)
         n_glyphs = state["glyph_head.weight"].shape[0]
         net = GlyphNetV1(width, depth, n_glyphs=n_glyphs).to(device)
     return load_state_into(net, state, path).eval()
@@ -373,22 +778,38 @@ def to_tensor(images, device):
 
 
 class NetRenderer:
-    """Renders a frame sequence with GlyphNet (v1 or v2), carrying ConvGRU state, staleness age,
-    and closed-loop sync_shown support."""
+    """Renders a frame sequence with GlyphNet (v1, v2, or v3), carrying recurrent state, staleness age,
+    optional FiLM lambda, custom vocab masks, and closed-loop sync_shown support."""
 
-    def __init__(self, net):
+    def __init__(self, net, lam=0.0, keep_bias=0.0):
         self.net = net
-        self.is_v2 = getattr(net, "version", 1) >= 2
+        self.version = int(getattr(net, "version", 1))
+        self.is_v2 = self.version >= 2
+        self.lam = float(lam)
+        self.keep_bias = float(keep_bias)
+        self.masks_np = (
+            net.masks.detach().cpu().numpy().reshape(-1, CELL_H, CELL_W)
+            if hasattr(net, "masks") else ALPHA_MASKS
+        )
         self.prev = None
         self.state = None
         self.age = None
         self.keep_sum, self.held, self.skipped, self.cells = 0.0, 0, 0, 0
 
+    def set_lambda(self, lam):
+        self.lam = float(lam)
+
+    def set_keep_bias(self, keep_bias):
+        self.keep_bias = float(keep_bias)
+
     def reset(self):
-        """Reset temporal history, ConvGRU hidden state, and cell staleness counters."""
+        """Reset temporal history, recurrent hidden state, and cell staleness counters."""
         self.prev = None
         self.state = None
         self.age = None
+
+    def _render_cells(self, cells):
+        return render(cells, masks=self.masks_np)
 
     @torch.no_grad()
     def sync_shown(self, shown_cells):
@@ -399,7 +820,7 @@ class NetRenderer:
         if prev_cells is None or shown_cells.glyph.shape != prev_cells.glyph.shape:
             return
         device = prev_images.device
-        prev_shown = to_tensor(render(shown_cells)[None], device)
+        prev_shown = to_tensor(self._render_cells(shown_cells)[None], device)
         prev_glyph = torch.from_numpy(np.ascontiguousarray(shown_cells.glyph, dtype=np.int64)).to(device)[None]
         self.prev = (prev_images, prev_shown, prev_glyph, shown_cells)
 
@@ -413,13 +834,14 @@ class NetRenderer:
         if self.is_v2:
             rows, cols = image.shape[0] // CELL_H, image.shape[1] // CELL_W
             age = self.age if self.age is not None else torch.zeros(1, rows, cols, device=device, dtype=torch.float32)
-            out = self.net.forward_step(
-                images, prev_images, prev_shown,
-                state=self.state, prev_glyph=prev_glyph, age=age,
-            )
+            kwargs = {"state": self.state, "prev_glyph": prev_glyph, "age": age}
+            if self.version >= 3:
+                kwargs["lam"] = self.lam
+            out = self.net.forward_step(images, prev_images, prev_shown, **kwargs)
             self.state = out["next_state"]
             base, keep, hold = out["base"], out["keep"], out["hold"]
-            glyph = with_keep(base, keep, prev_glyph).argmax(-1)
+            eff_keep = keep + self.keep_bias if self.keep_bias != 0.0 else keep
+            glyph = with_keep(base, eff_keep, prev_glyph).argmax(-1)
             index = glyph[..., None, None].expand(*glyph.shape, 1, 3)
             fg_lab_c = out["fg_lab"].gather(3, index)[..., 0, :]
             bg_lab_c = out["bg_lab"].gather(3, index)[..., 0, :]
@@ -431,7 +853,8 @@ class NetRenderer:
             )
         else:
             base, keep, hold, fg, bg = self.net(images, prev_images, prev_shown)
-            glyph = with_keep(base, keep, prev_glyph).argmax(-1)
+            eff_keep = keep + self.keep_bias if self.keep_bias != 0.0 else keep
+            glyph = with_keep(base, eff_keep, prev_glyph).argmax(-1)
             index = glyph[..., None, None].expand(*glyph.shape, 1, 3)
 
             def chosen(colours):
@@ -458,5 +881,5 @@ class NetRenderer:
         elif self.is_v2:
             self.age = age
 
-        self.prev = (images, to_tensor(render(cells)[None], images.device), glyph, cells)
+        self.prev = (images, to_tensor(self._render_cells(cells)[None], images.device), glyph, cells)
         return cells

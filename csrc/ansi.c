@@ -1,4 +1,6 @@
-/* Truecolor ANSI encoding (full frames and frame diffs, byte-identical to aniterm.ansi) and the player's fd I/O. */
+/* Truecolor ANSI encoding (full frames and frame diffs, byte-identical to aniterm.ansi) and the player's fd I/O.
+ * v3: canon_solid (fg ~= bg -> space), 4-state (orientation, reverse 7m/27m) row Viterbi DP,
+ * branchless 4-byte U8Lut decimal formatting, AVX2 fast unchanged-cell pre-scan, and batch diff API for RL. */
 
 #include <errno.h>
 #include <stddef.h>
@@ -9,9 +11,13 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
-/* Longest output per cell: a full colour code (36 bytes) plus a 4-byte UTF-8 glyph. */
-#define MAX_CELL_BYTES 40
-#define MAX_ROW_END_BYTES 5
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
+
+/* Longest output per cell: SGR with 27;38;2;...;48;2;...m (39B) + 4-byte UTF-8 glyph = 43B, rounded to 48B. */
+#define MAX_CELL_BYTES 48
+#define MAX_ROW_END_BYTES 8
 
 /* A cursor move to a row and column below 1000 is at most 10 bytes. */
 #define MAX_MOVE_BYTES 10
@@ -19,27 +25,61 @@
 /* Stack workspace threshold for per-row DP and emitted-cell tracking. */
 #define STACK_ROW_COLS 1024
 
-static char *put_u8(char *p, unsigned v) {
-    if (v >= 100) {
-        *p++ = (char)('0' + v / 100);
-        v %= 100;
-        *p++ = (char)('0' + v / 10);
-    } else if (v >= 10) {
-        *p++ = (char)('0' + v / 10);
+typedef struct {
+    char s[4];
+    uint8_t len;
+} U8Lut;
+
+static U8Lut g_u8_lut[256];
+
+__attribute__((constructor))
+static void init_u8_lut(void) {
+    for (unsigned v = 0; v < 256; v++) {
+        char *p = g_u8_lut[v].s;
+        if (v >= 100) {
+            p[0] = (char)('0' + v / 100);
+            p[1] = (char)('0' + (v / 10) % 10);
+            p[2] = (char)('0' + v % 10);
+            p[3] = ';';
+            g_u8_lut[v].len = 3;
+        } else if (v >= 10) {
+            p[0] = (char)('0' + v / 10);
+            p[1] = (char)('0' + v % 10);
+            p[2] = ';';
+            p[3] = 0;
+            g_u8_lut[v].len = 2;
+        } else {
+            p[0] = (char)('0' + v);
+            p[1] = ';';
+            p[2] = 0;
+            p[3] = 0;
+            g_u8_lut[v].len = 1;
+        }
     }
-    *p++ = (char)('0' + v % 10);
+}
+
+static inline char *put_rgb(char *p, const uint8_t *rgb) {
+    /* Branchless 4-byte copies include the trailing ';' for r and g; caller writes terminator after b. */
+    uint32_t w;
+    memcpy(&w, g_u8_lut[rgb[0]].s, 4);
+    memcpy(p, &w, 4);
+    p += g_u8_lut[rgb[0]].len + 1;
+    memcpy(&w, g_u8_lut[rgb[1]].s, 4);
+    memcpy(p, &w, 4);
+    p += g_u8_lut[rgb[1]].len + 1;
+    memcpy(&w, g_u8_lut[rgb[2]].s, 4);
+    memcpy(p, &w, 4);
+    p += g_u8_lut[rgb[2]].len;
     return p;
 }
 
-static char *put_rgb(char *p, const uint8_t *rgb) {
-    p = put_u8(p, rgb[0]);
-    *p++ = ';';
-    p = put_u8(p, rgb[1]);
-    *p++ = ';';
-    return put_u8(p, rgb[2]);
-}
-
-static char *put_uint(char *p, unsigned v) {
+static inline char *put_uint(char *p, unsigned v) {
+    if (v < 256) {
+        uint32_t w;
+        memcpy(&w, g_u8_lut[v].s, 4);
+        memcpy(p, &w, 4);
+        return p + g_u8_lut[v].len;
+    }
     char digits[10];
     int n = 0;
     do {
@@ -50,24 +90,46 @@ static char *put_uint(char *p, unsigned v) {
     return p;
 }
 
-static char *put_colours(char *p, const uint8_t *f, const uint8_t *b) {
-    memcpy(p, "\x1b[38;2;", 7);
-    p = put_rgb(p + 7, f);
-    memcpy(p, ";48;2;", 6);
-    p = put_rgb(p + 6, b);
+static inline char *put_sgr(char *p, int send_rev, int send_fg, int send_bg, const uint8_t *f, const uint8_t *b) {
+    if (!send_rev && !send_fg && !send_bg) return p;
+    *p++ = '\x1b';
+    *p++ = '[';
+    int started = 0;
+    if (send_rev) {
+        if (send_rev == 1) {
+            *p++ = '7';
+        } else {
+            *p++ = '2';
+            *p++ = '7';
+        }
+        started = 1;
+    }
+    if (send_fg) {
+        if (started) *p++ = ';';
+        memcpy(p, "38;2;", 5);
+        p = put_rgb(p + 5, f);
+        started = 1;
+    }
+    if (send_bg) {
+        if (started) *p++ = ';';
+        memcpy(p, "48;2;", 5);
+        p = put_rgb(p + 5, b);
+    }
     *p++ = 'm';
     return p;
 }
 
 size_t aniterm_ansi_diff_capacity(int rows, int cols) {
-    return (size_t)rows * cols * (MAX_MOVE_BYTES + MAX_CELL_BYTES);
+    /* +16 slack covers optional trailing \x1b[27m and branchless 4-byte LUT stores at end of buffer. */
+    return (size_t)rows * (size_t)cols * (MAX_MOVE_BYTES + MAX_CELL_BYTES) + 16;
 }
 
-static int within_colour(const uint8_t *a, const uint8_t *b, int tolerance, int perceptual) {
+static inline int within_colour(const uint8_t *a, const uint8_t *b, int tolerance, int perceptual) {
+    if (tolerance == 0) return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
     if (!perceptual) {
-        for (int k = 0; k < 3; k++)
-            if (abs((int)a[k] - (int)b[k]) > tolerance) return 0;
-        return 1;
+        return abs((int)a[0] - (int)b[0]) <= tolerance
+               && abs((int)a[1] - (int)b[1]) <= tolerance
+               && abs((int)a[2] - (int)b[2]) <= tolerance;
     }
     int dr = (int)a[0] - (int)b[0];
     int dg = (int)a[1] - (int)b[1];
@@ -77,19 +139,33 @@ static int within_colour(const uint8_t *a, const uint8_t *b, int tolerance, int 
     return d2 <= (int64_t)9 * tolerance * tolerance;
 }
 
-static int digits(unsigned v) { return v >= 1000 ? 4 : v >= 100 ? 3 : v >= 10 ? 2 : 1; }
+static inline int digits(unsigned v) { return v >= 1000 ? 4 : v >= 100 ? 3 : v >= 10 ? 2 : 1; }
 
-static int rgb_bytes(const uint8_t *c) { return digits(c[0]) + digits(c[1]) + digits(c[2]) + 2; }
+static inline int rgb_bytes(const uint8_t *c) {
+    return (int)g_u8_lut[c[0]].len + (int)g_u8_lut[c[1]].len + (int)g_u8_lut[c[2]].len + 2;
+}
 
-/* Length of the colour code that sets the requested halves: "\x1b[38;2;" + rgb (+ ";48;2;" + rgb) + "m". */
-static int colour_code_bytes(int send_fg, int send_bg, const uint8_t *f, const uint8_t *b) {
-    if (send_fg && send_bg) return 7 + rgb_bytes(f) + 6 + rgb_bytes(b) + 1;
-    if (send_fg || send_bg) return 7 + rgb_bytes(send_fg ? f : b) + 1;
-    return 0;
+/* Length of combined CSI SGR sequence: "\x1b[" + [7|27] + [38;2;rgb] + [48;2;rgb] + "m". */
+static inline int sgr_code_bytes(int send_rev, int send_fg, int send_bg, const uint8_t *f, const uint8_t *b) {
+    int n = 0, sum = 0;
+    if (send_rev) {
+        sum += send_rev; /* 1 for "7", 2 for "27" */
+        n++;
+    }
+    if (send_fg) {
+        sum += 5 + rgb_bytes(f);
+        n++;
+    }
+    if (send_bg) {
+        sum += 5 + rgb_bytes(b);
+        n++;
+    }
+    if (!n) return 0;
+    return 3 + sum + (n - 1);
 }
 
 /* Emit the shortest cursor move from `cursor` to (r, c), where cursor < 0 indicates unknown / pending-wrap. */
-static char *emit_move(char *p, long cursor, int r, int c, int cols, int top, int left) {
+static inline char *emit_move(char *p, long cursor, int r, int c, int cols, int top, int left) {
     if (cursor == (long)r * cols + c) return p;
     if (cursor >= 0) {
         int cur_r = (int)(cursor / cols);
@@ -136,7 +212,8 @@ static char *emit_move(char *p, long cursor, int r, int c, int cols, int top, in
 typedef struct {
     int cost;
     int comp;
-    int first_o;
+    int rev_cnt;
+    int first_s;
     int valid;
     int have_fg;
     int have_bg;
@@ -144,9 +221,11 @@ typedef struct {
     uint8_t bg[3];
 } DPState;
 
-static int dp_better(int cost_a, int comp_a, int first_a, int cost_b, int comp_b, int first_b) {
+static inline int dp_better(int cost_a, int comp_a, int rev_a, int first_a,
+                            int cost_b, int comp_b, int rev_b, int first_b) {
     if (cost_a != cost_b) return cost_a < cost_b;
     if (comp_a != comp_b) return comp_a < comp_b;
+    if (rev_a != rev_b) return rev_a < rev_b;
     return first_a < first_b;
 }
 
@@ -154,22 +233,37 @@ typedef struct {
     int col;
     int64_t og;
     uint8_t shows;
+    uint8_t rev;
+    uint8_t send_rev;
     uint8_t send_fg;
     uint8_t send_bg;
-    uint8_t f[3];
-    uint8_t b[3];
-    uint8_t sfg[3];
-    uint8_t sbg[3];
+    uint8_t req_f[3];
+    uint8_t req_b[3];
+    uint8_t vfg[3];
+    uint8_t vbg[3];
 } EmittedCell;
 
-/* Changed cells only, with shortest cursor moves, 2-state row Viterbi DP over {orientation 0, complement 1},
- * and REP run-length compression, for a picture whose top-left cell is at screen (top, left), zero-based.
- * Returns (size_t)-1 if any glyph index is outside [0, n_glyphs). Mirrors ansi.to_ansi_diff. */
+/* Helper: does candidate colour `cand` satisfy the cell's required colour within tolerance?
+ * For canonicalized solid cells (is_canon == 1), cand must be within tolerance of BOTH original fg and bg
+ * so every blended pixel in the cell remains strictly within tolerance. */
+static inline int colour_ok(const uint8_t *cand, const uint8_t *target, int is_canon,
+                            const uint8_t *orig_f, const uint8_t *orig_b, int tolerance, int perceptual) {
+    if (is_canon) {
+        return within_colour(cand, orig_f, tolerance, perceptual)
+               && within_colour(cand, orig_b, tolerance, perceptual);
+    }
+    return within_colour(cand, target, tolerance, perceptual);
+}
+
+/* Changed cells only, with shortest cursor moves, optional canon_solid (fg ~= bg -> space),
+ * 2-state or 4-state (orientation, reverse 7m/27m) row Viterbi DP, and REP run-length compression.
+ * Returns (size_t)-1 if any glyph index is outside [0, n_glyphs). Byte-identical to aniterm.ansi.to_ansi_diff. */
 size_t aniterm_ansi_diff(const int64_t *glyph, const uint8_t *fg, const uint8_t *bg, const int64_t *prev_glyph,
                          const uint8_t *prev_fg, const uint8_t *prev_bg, int rows, int cols, int top, int left,
-                         int tolerance, int n_glyphs, int perceptual, int use_rep, const char *glyph_utf8,
-                         const uint8_t *glyph_len, const int32_t *glyph_comp, const uint8_t *glyph_shows, char *out,
-                         int64_t *shown_glyph, uint8_t *shown_fg, uint8_t *shown_bg, int32_t *cell_bytes) {
+                         int tolerance, int n_glyphs, int perceptual, int use_rep, int use_reverse, int canon_solid,
+                         const char *glyph_utf8, const uint8_t *glyph_len, const int32_t *glyph_comp,
+                         const uint8_t *glyph_shows, char *out, int64_t *shown_glyph, uint8_t *shown_fg,
+                         uint8_t *shown_bg, int32_t *cell_bytes) {
     if (n_glyphs <= 0 || rows < 0 || cols < 0) return (size_t)-1;
     size_t total = (size_t)rows * (size_t)cols;
     for (size_t i = 0; i < total; i++) {
@@ -177,24 +271,28 @@ size_t aniterm_ansi_diff(const int64_t *glyph, const uint8_t *fg, const uint8_t 
     }
 
     int stack_changed[STACK_ROW_COLS];
-    uint8_t stack_back[STACK_ROW_COLS * 2];
+    uint8_t stack_canon[STACK_ROW_COLS];
+    uint8_t stack_back[STACK_ROW_COLS * 4];
     uint8_t stack_chosen[STACK_ROW_COLS];
     EmittedCell stack_em[STACK_ROW_COLS];
 
     int *changed_cols = stack_changed;
+    uint8_t *changed_canon = stack_canon;
     uint8_t *back = stack_back;
-    uint8_t *chosen_o = stack_chosen;
+    uint8_t *chosen_s = stack_chosen;
     EmittedCell *em = stack_em;
     int heap_alloc = 0;
     if (cols > STACK_ROW_COLS) {
         changed_cols = malloc((size_t)cols * sizeof(int));
-        back = malloc((size_t)cols * 2 * sizeof(uint8_t));
-        chosen_o = malloc((size_t)cols * sizeof(uint8_t));
+        changed_canon = malloc((size_t)cols * sizeof(uint8_t));
+        back = malloc((size_t)cols * 4 * sizeof(uint8_t));
+        chosen_s = malloc((size_t)cols * sizeof(uint8_t));
         em = malloc((size_t)cols * sizeof(EmittedCell));
-        if (!changed_cols || !back || !chosen_o || !em) {
+        if (!changed_cols || !changed_canon || !back || !chosen_s || !em) {
             free(changed_cols);
+            free(changed_canon);
             free(back);
-            free(chosen_o);
+            free(chosen_s);
             free(em);
             errno = ENOMEM;
             return (size_t)-1;
@@ -204,22 +302,69 @@ size_t aniterm_ansi_diff(const int64_t *glyph, const uint8_t *fg, const uint8_t 
 
     char *p = out;
     long cursor = -1;                 /* cell index the terminal cursor is on, or -1 if unknown / pending-wrap */
-    uint8_t cur_fg[3] = {0, 0, 0};    /* colours the terminal holds, each unknown until first set */
+    uint8_t cur_fg[3] = {0, 0, 0};    /* terminal SGR foreground/background registers */
     uint8_t cur_bg[3] = {0, 0, 0};
-    int have_fg = 0, have_bg = 0;
+    int have_fg = 0, have_bg = 0, cur_rev = 0;
+    int n_states = use_reverse ? 4 : 2;
+    int can_canon = canon_solid && (glyph_shows[0] == 2);
+    size_t last_emitted_idx = (size_t)-1;
 
     for (int r = 0; r < rows; r++) {
         int m = 0;
-        for (int c = 0; c < cols; c++) {
-            size_t i = (size_t)r * cols + c;
-            int64_t og[2] = {glyph[i], glyph_comp[glyph[i]]};
-            const uint8_t *of[2] = {fg + 3 * i, bg + 3 * i}, *ob[2] = {bg + 3 * i, fg + 3 * i};
-            int options = og[1] >= 0 ? 2 : 1, unchanged = 0;
-            for (int o = 0; prev_glyph && o < options && !unchanged; o++) {
-                int shows = glyph_shows[og[o]];
-                unchanged = og[o] == prev_glyph[i]
-                            && (!(shows & 1) || within_colour(of[o], prev_fg + 3 * i, tolerance, perceptual))
-                            && (!(shows & 2) || within_colour(ob[o], prev_bg + 3 * i, tolerance, perceptual));
+        size_t row_off = (size_t)r * (size_t)cols;
+        for (int c = 0; c < cols; ) {
+#ifdef __AVX2__
+            if (prev_glyph && c + 4 <= cols) {
+                size_t i4 = row_off + (size_t)c;
+                __m256i g4 = _mm256_loadu_si256((const __m256i *)(glyph + i4));
+                __m256i pg4 = _mm256_loadu_si256((const __m256i *)(prev_glyph + i4));
+                if (_mm256_movemask_epi8(_mm256_cmpeq_epi64(g4, pg4)) == -1
+                    && memcmp(fg + 3 * i4, prev_fg + 3 * i4, 12) == 0
+                    && memcmp(bg + 3 * i4, prev_bg + 3 * i4, 12) == 0) {
+                    memcpy(shown_glyph + i4, prev_glyph + i4, 4 * sizeof(int64_t));
+                    memcpy(shown_fg + 3 * i4, prev_fg + 3 * i4, 12);
+                    memcpy(shown_bg + 3 * i4, prev_bg + 3 * i4, 12);
+                    if (cell_bytes) memset(cell_bytes + i4, 0, 4 * sizeof(int32_t));
+                    c += 4;
+                    continue;
+                }
+            }
+#endif
+            size_t i = row_off + (size_t)c;
+            const uint8_t *fi = fg + 3 * i, *bi = bg + 3 * i;
+            int64_t g0 = glyph[i];
+            int unchanged = 0;
+            int is_canon = 0;
+
+            if (prev_glyph) {
+                int64_t pg = prev_glyph[i];
+                const uint8_t *pf = prev_fg + 3 * i, *pb = prev_bg + 3 * i;
+                int shows0 = glyph_shows[g0];
+                if (g0 == pg
+                    && (!(shows0 & 1) || within_colour(fi, pf, tolerance, perceptual))
+                    && (!(shows0 & 2) || within_colour(bi, pb, tolerance, perceptual))) {
+                    unchanged = 1;
+                } else {
+                    int64_t cg = glyph_comp[g0];
+                    if (cg >= 0 && cg == pg) {
+                        int shows1 = glyph_shows[cg];
+                        unchanged = (!(shows1 & 1) || within_colour(bi, pf, tolerance, perceptual))
+                                    && (!(shows1 & 2) || within_colour(fi, pb, tolerance, perceptual));
+                    }
+                    if (!unchanged && can_canon && shows0 == 3 && within_colour(fi, bi, tolerance, perceptual)) {
+                        is_canon = 1;
+                        int64_t space_comp = glyph_comp[0];
+                        if (pg == 0) {
+                            unchanged = within_colour(pb, fi, tolerance, perceptual)
+                                        && within_colour(pb, bi, tolerance, perceptual);
+                        } else if (space_comp >= 0 && pg == space_comp) {
+                            unchanged = within_colour(pf, fi, tolerance, perceptual)
+                                        && within_colour(pf, bi, tolerance, perceptual);
+                        }
+                    }
+                }
+            } else {
+                is_canon = can_canon && (glyph_shows[g0] == 3) && within_colour(fi, bi, tolerance, perceptual);
             }
             if (unchanged) {
                 shown_glyph[i] = prev_glyph[i];
@@ -227,113 +372,192 @@ size_t aniterm_ansi_diff(const int64_t *glyph, const uint8_t *fg, const uint8_t 
                 memcpy(shown_bg + 3 * i, prev_bg + 3 * i, 3);
                 if (cell_bytes) cell_bytes[i] = 0;
             } else {
-                changed_cols[m++] = c;
+                changed_cols[m] = c;
+                changed_canon[m] = (uint8_t)is_canon;
+                m++;
             }
+            c++;
         }
         if (m == 0) continue;
 
-        /* 2-state row Viterbi DP over {orientation 0, complement 1}. */
-        DPState dp[2] = {{0}, {0}};
+        /* 2-state or 4-state row Viterbi DP over (orientation o in {0,1}, reverse rev in {0,1}). */
+        DPState dp[4];
+        for (int s = 0; s < n_states; s++) dp[s].valid = 0;
         for (int t = 0; t < m; t++) {
-            int c = changed_cols[t];
-            size_t i = (size_t)r * cols + c;
-            int64_t og[2] = {glyph[i], glyph_comp[glyph[i]]};
-            const uint8_t *of[2] = {fg + 3 * i, bg + 3 * i}, *ob[2] = {bg + 3 * i, fg + 3 * i};
+            int col = changed_cols[t];
+            int is_canon = changed_canon[t];
+            size_t i = row_off + (size_t)col;
+            const uint8_t *fi = fg + 3 * i, *bi = bg + 3 * i;
+            uint8_t mid[3];
+            int64_t og[2];
+            const uint8_t *of[2], *ob[2];
+            if (is_canon) {
+                mid[0] = (uint8_t)(((int)fi[0] + (int)bi[0]) >> 1);
+                mid[1] = (uint8_t)(((int)fi[1] + (int)bi[1]) >> 1);
+                mid[2] = (uint8_t)(((int)fi[2] + (int)bi[2]) >> 1);
+                og[0] = 0;
+                og[1] = glyph_comp[0];
+                of[0] = ob[0] = of[1] = ob[1] = mid;
+            } else {
+                og[0] = glyph[i];
+                og[1] = glyph_comp[og[0]];
+                of[0] = fi;
+                ob[0] = bi;
+                of[1] = bi;
+                ob[1] = fi;
+            }
             int options = og[1] >= 0 ? 2 : 1;
-            DPState next_dp[2] = {{0}, {0}};
-            for (int s = 0; s < 2; s++) {
-                if (s >= options) {
+            DPState next_dp[4];
+
+            for (int s = 0; s < n_states; s++) {
+                int o = s & 1, rev = (s >> 1) & 1;
+                if (o >= options) {
                     next_dp[s].valid = 0;
-                    back[t * 2 + s] = 0;
+                    back[t * 4 + s] = 0;
                     continue;
                 }
-                int shows = glyph_shows[og[s]];
-                int glen = glyph_len[og[s]];
+                int shows = glyph_shows[og[o]];
+                int glen = glyph_len[og[o]];
+                const uint8_t *req_f = rev ? ob[o] : of[o];
+                const uint8_t *req_b = rev ? of[o] : ob[o];
+                int req_sf = (shows & (rev ? 2 : 1)) != 0;
+                int req_sb = (shows & (rev ? 1 : 2)) != 0;
+
                 if (t == 0) {
-                    int sfg = (shows & 1) && !(have_fg && within_colour(of[s], cur_fg, tolerance, perceptual));
-                    int sbg = (shows & 2) && !(have_bg && within_colour(ob[s], cur_bg, tolerance, perceptual));
-                    next_dp[s].cost = colour_code_bytes(sfg, sbg, of[s], ob[s]) + glen;
-                    next_dp[s].comp = s;
-                    next_dp[s].first_o = s;
+                    int sfg = req_sf && !(have_fg && colour_ok(cur_fg, req_f, is_canon, fi, bi, tolerance, perceptual));
+                    int sbg = req_sb && !(have_bg && colour_ok(cur_bg, req_b, is_canon, fi, bi, tolerance, perceptual));
+                    int srev = (rev == cur_rev) ? 0 : (rev ? 1 : 2);
+                    next_dp[s].cost = sgr_code_bytes(srev, sfg, sbg, req_f, req_b) + glen;
+                    next_dp[s].comp = o;
+                    next_dp[s].rev_cnt = rev;
+                    next_dp[s].first_s = s;
                     next_dp[s].valid = 1;
                     next_dp[s].have_fg = have_fg || sfg;
                     next_dp[s].have_bg = have_bg || sbg;
-                    memcpy(next_dp[s].fg, sfg ? of[s] : cur_fg, 3);
-                    memcpy(next_dp[s].bg, sbg ? ob[s] : cur_bg, 3);
-                    back[t * 2 + s] = 0;
+                    const uint8_t *nf = sfg ? req_f : cur_fg;
+                    const uint8_t *nb = sbg ? req_b : cur_bg;
+                    next_dp[s].fg[0] = nf[0]; next_dp[s].fg[1] = nf[1]; next_dp[s].fg[2] = nf[2];
+                    next_dp[s].bg[0] = nb[0]; next_dp[s].bg[1] = nb[1]; next_dp[s].bg[2] = nb[2];
+                    back[t * 4 + s] = 0;
                 } else {
                     int best_valid = 0, best_prev = 0;
-                    DPState best_state;
-                    memset(&best_state, 0, sizeof(best_state));
-                    for (int ps = 0; ps < 2; ps++) {
+                    int best_cost = 0, best_comp = 0, best_rcnt = 0, best_first = 0;
+                    int best_sfg = 0, best_sbg = 0;
+                    int f_bytes = req_sf ? (5 + rgb_bytes(req_f)) : 0;
+                    int b_bytes = req_sb ? (5 + rgb_bytes(req_b)) : 0;
+                    for (int ps = 0; ps < n_states; ps++) {
                         if (!dp[ps].valid) continue;
-                        int sfg = (shows & 1)
-                                  && !(dp[ps].have_fg && within_colour(of[s], dp[ps].fg, tolerance, perceptual));
-                        int sbg = (shows & 2)
-                                  && !(dp[ps].have_bg && within_colour(ob[s], dp[ps].bg, tolerance, perceptual));
-                        int cost = dp[ps].cost + colour_code_bytes(sfg, sbg, of[s], ob[s]) + glen;
-                        int comp = dp[ps].comp + s;
-                        int first_o = dp[ps].first_o;
+                        int prev_rev = (ps >> 1) & 1;
+                        int sfg = req_sf
+                                  && !(dp[ps].have_fg
+                                       && colour_ok(dp[ps].fg, req_f, is_canon, fi, bi, tolerance, perceptual));
+                        int sbg = req_sb
+                                  && !(dp[ps].have_bg
+                                       && colour_ok(dp[ps].bg, req_b, is_canon, fi, bi, tolerance, perceptual));
+                        int srev = (rev == prev_rev) ? 0 : (rev ? 1 : 2);
+                        int nparts = (srev != 0) + sfg + sbg;
+                        int sc = nparts ? (3 + srev + (sfg ? f_bytes : 0) + (sbg ? b_bytes : 0) + (nparts - 1)) : 0;
+                        int cost = dp[ps].cost + sc + glen;
+                        int comp = dp[ps].comp + o;
+                        int rcnt = dp[ps].rev_cnt + rev;
+                        int first_s = dp[ps].first_s;
                         if (!best_valid
-                            || dp_better(cost, comp, first_o, best_state.cost, best_state.comp, best_state.first_o)) {
+                            || dp_better(cost, comp, rcnt, first_s, best_cost, best_comp, best_rcnt, best_first)) {
                             best_valid = 1;
                             best_prev = ps;
-                            best_state.cost = cost;
-                            best_state.comp = comp;
-                            best_state.first_o = first_o;
-                            best_state.valid = 1;
-                            best_state.have_fg = dp[ps].have_fg || sfg;
-                            best_state.have_bg = dp[ps].have_bg || sbg;
-                            memcpy(best_state.fg, sfg ? of[s] : dp[ps].fg, 3);
-                            memcpy(best_state.bg, sbg ? ob[s] : dp[ps].bg, 3);
+                            best_cost = cost;
+                            best_comp = comp;
+                            best_rcnt = rcnt;
+                            best_first = first_s;
+                            best_sfg = sfg;
+                            best_sbg = sbg;
                         }
                     }
-                    next_dp[s] = best_state;
-                    back[t * 2 + s] = (uint8_t)best_prev;
+                    next_dp[s].cost = best_cost;
+                    next_dp[s].comp = best_comp;
+                    next_dp[s].rev_cnt = best_rcnt;
+                    next_dp[s].first_s = best_first;
+                    next_dp[s].valid = best_valid;
+                    next_dp[s].have_fg = dp[best_prev].have_fg || best_sfg;
+                    next_dp[s].have_bg = dp[best_prev].have_bg || best_sbg;
+                    const uint8_t *nf = best_sfg ? req_f : dp[best_prev].fg;
+                    const uint8_t *nb = best_sbg ? req_b : dp[best_prev].bg;
+                    next_dp[s].fg[0] = nf[0]; next_dp[s].fg[1] = nf[1]; next_dp[s].fg[2] = nf[2];
+                    next_dp[s].bg[0] = nb[0]; next_dp[s].bg[1] = nb[1]; next_dp[s].bg[2] = nb[2];
+                    back[t * 4 + s] = (uint8_t)best_prev;
                 }
             }
-            dp[0] = next_dp[0];
-            dp[1] = next_dp[1];
+            for (int s = 0; s < n_states; s++) dp[s] = next_dp[s];
         }
 
-        int cur_s = (dp[1].valid
-                     && (!dp[0].valid
-                         || dp_better(dp[1].cost, dp[1].comp, dp[1].first_o, dp[0].cost, dp[0].comp, dp[0].first_o)))
-                        ? 1
-                        : 0;
+        int cur_s = 0;
+        for (int s = 1; s < n_states; s++) {
+            if (dp[s].valid
+                && (!dp[cur_s].valid
+                    || dp_better(dp[s].cost, dp[s].comp, dp[s].rev_cnt, dp[s].first_s,
+                                 dp[cur_s].cost, dp[cur_s].comp, dp[cur_s].rev_cnt, dp[cur_s].first_s))) {
+                cur_s = s;
+            }
+        }
         for (int t = m - 1; t >= 0; t--) {
-            chosen_o[t] = (uint8_t)cur_s;
-            cur_s = back[t * 2 + cur_s];
+            chosen_s[t] = (uint8_t)cur_s;
+            cur_s = back[t * 4 + cur_s];
         }
 
-        /* Replay chosen orientations to populate emitted cells and terminal/shown state. */
+        /* Replay chosen (orientation, reverse) states to populate emitted cells and terminal/shown state. */
         for (int t = 0; t < m; t++) {
-            int c = changed_cols[t];
-            size_t i = (size_t)r * cols + c;
-            int o = chosen_o[t];
-            int64_t og = o == 0 ? glyph[i] : glyph_comp[glyph[i]];
-            const uint8_t *f = o == 0 ? fg + 3 * i : bg + 3 * i;
-            const uint8_t *b = o == 0 ? bg + 3 * i : fg + 3 * i;
+            int col = changed_cols[t];
+            int is_canon = changed_canon[t];
+            size_t i = row_off + (size_t)col;
+            int s = chosen_s[t], o = s & 1, rev = (s >> 1) & 1;
+            const uint8_t *fi = fg + 3 * i, *bi = bg + 3 * i;
+            uint8_t mid[3];
+            int64_t og;
+            const uint8_t *f, *b;
+            if (is_canon) {
+                mid[0] = (uint8_t)(((int)fi[0] + (int)bi[0]) >> 1);
+                mid[1] = (uint8_t)(((int)fi[1] + (int)bi[1]) >> 1);
+                mid[2] = (uint8_t)(((int)fi[2] + (int)bi[2]) >> 1);
+                og = (o == 0) ? 0 : glyph_comp[0];
+                f = mid;
+                b = mid;
+            } else {
+                og = (o == 0) ? glyph[i] : glyph_comp[glyph[i]];
+                f = (o == 0) ? fi : bi;
+                b = (o == 0) ? bi : fi;
+            }
             uint8_t shows = glyph_shows[og];
-            int sfg = (shows & 1) && !(have_fg && within_colour(f, cur_fg, tolerance, perceptual));
-            int sbg = (shows & 2) && !(have_bg && within_colour(b, cur_bg, tolerance, perceptual));
+            const uint8_t *req_f = rev ? b : f;
+            const uint8_t *req_b = rev ? f : b;
+            int req_sf = (shows & (rev ? 2 : 1)) != 0;
+            int req_sb = (shows & (rev ? 1 : 2)) != 0;
+            int sfg = req_sf && !(have_fg && colour_ok(cur_fg, req_f, is_canon, fi, bi, tolerance, perceptual));
+            int sbg = req_sb && !(have_bg && colour_ok(cur_bg, req_b, is_canon, fi, bi, tolerance, perceptual));
+            int srev = (rev == cur_rev) ? 0 : (rev ? 1 : 2);
 
-            em[t].col = c;
+            if (sfg) { memcpy(cur_fg, req_f, 3); have_fg = 1; }
+            if (sbg) { memcpy(cur_bg, req_b, 3); have_bg = 1; }
+            cur_rev = rev;
+
+            const uint8_t *vfg = (shows & 1) ? (rev ? cur_bg : cur_fg) : f;
+            const uint8_t *vbg = (shows & 2) ? (rev ? cur_fg : cur_bg) : b;
+
+            em[t].col = col;
             em[t].og = og;
             em[t].shows = shows;
+            em[t].rev = (uint8_t)rev;
+            em[t].send_rev = (uint8_t)srev;
             em[t].send_fg = (uint8_t)sfg;
             em[t].send_bg = (uint8_t)sbg;
-            memcpy(em[t].f, f, 3);
-            memcpy(em[t].b, b, 3);
-            /* A shown colour within tolerance stays the terminal's; one the glyph doesn't show is kept as given. */
-            memcpy(em[t].sfg, (shows & 1) && !sfg ? cur_fg : f, 3);
-            memcpy(em[t].sbg, (shows & 2) && !sbg ? cur_bg : b, 3);
+            memcpy(em[t].req_f, req_f, 3);
+            memcpy(em[t].req_b, req_b, 3);
+            memcpy(em[t].vfg, vfg, 3);
+            memcpy(em[t].vbg, vbg, 3);
 
             shown_glyph[i] = og;
-            memcpy(shown_fg + 3 * i, em[t].sfg, 3);
-            memcpy(shown_bg + 3 * i, em[t].sbg, 3);
-            if (sfg) memcpy(cur_fg, f, 3), have_fg = 1;
-            if (sbg) memcpy(cur_bg, b, 3), have_bg = 1;
+            memcpy(shown_fg + 3 * i, vfg, 3);
+            memcpy(shown_bg + 3 * i, vbg, 3);
+            last_emitted_idx = i;
         }
 
         /* Emit row cells with optional REP (\x1b[{k}b) run-length compression. */
@@ -345,9 +569,9 @@ size_t aniterm_ansi_diff(const int64_t *glyph, const uint8_t *fg, const uint8_t 
                     const EmittedCell *next = &em[t + run_len];
                     if (next->col != em[t + run_len - 1].col + 1) break;
                     if (next->og != em[t].og) break;
-                    if (next->send_fg || next->send_bg) break;
-                    if ((em[t].shows & 1) && memcmp(next->sfg, em[t].sfg, 3) != 0) break;
-                    if ((em[t].shows & 2) && memcmp(next->sbg, em[t].sbg, 3) != 0) break;
+                    if (next->send_rev || next->send_fg || next->send_bg || next->rev != em[t].rev) break;
+                    if ((em[t].shows & 1) && memcmp(next->vfg, em[t].vfg, 3) != 0) break;
+                    if ((em[t].shows & 2) && memcmp(next->vbg, em[t].vbg, 3) != 0) break;
                     run_len++;
                 }
             }
@@ -358,13 +582,7 @@ size_t aniterm_ansi_diff(const int64_t *glyph, const uint8_t *fg, const uint8_t 
 
             char *cell_start = p;
             p = emit_move(p, cursor, r, em[t].col, cols, top, left);
-            if (em[t].send_fg && em[t].send_bg) {
-                p = put_colours(p, em[t].f, em[t].b);
-            } else if (em[t].send_fg || em[t].send_bg) {
-                memcpy(p, em[t].send_fg ? "\x1b[38;2;" : "\x1b[48;2;", 7);
-                p = put_rgb(p + 7, em[t].send_fg ? em[t].f : em[t].b);
-                *p++ = 'm';
-            }
+            p = put_sgr(p, em[t].send_rev, em[t].send_fg, em[t].send_bg, em[t].req_f, em[t].req_b);
             memcpy(p, glyph_utf8 + 4 * em[t].og, (size_t)glen);
             p += glen;
 
@@ -378,28 +596,80 @@ size_t aniterm_ansi_diff(const int64_t *glyph, const uint8_t *fg, const uint8_t 
                 int end_col = em[t].col + run_len - 1;
                 cursor = (end_col + 1 < cols) ? (long)r * cols + end_col + 1 : -1;
                 if (cell_bytes) {
-                    cell_bytes[(size_t)r * cols + em[t].col] = (int32_t)(rep_start - cell_start);
+                    cell_bytes[row_off + (size_t)em[t].col] = (int32_t)(rep_start - cell_start);
                     int base = rep_bytes / k, rem = rep_bytes % k;
                     for (int j = 1; j <= k; j++) {
-                        cell_bytes[(size_t)r * cols + em[t + j].col] = (int32_t)(base + (j <= rem ? 1 : 0));
+                        cell_bytes[row_off + (size_t)em[t + j].col] = (int32_t)(base + (j <= rem ? 1 : 0));
                     }
                 }
                 t += run_len;
             } else {
                 cursor = (em[t].col + 1 < cols) ? (long)r * cols + em[t].col + 1 : -1;
-                if (cell_bytes) cell_bytes[(size_t)r * cols + em[t].col] = (int32_t)(p - cell_start);
+                if (cell_bytes) cell_bytes[row_off + (size_t)em[t].col] = (int32_t)(p - cell_start);
                 t += 1;
             }
         }
     }
 
+    /* Always leave terminal reverse-video attribute off at frame end so standalone diffs never leak 7m. */
+    if (cur_rev) {
+        memcpy(p, "\x1b[27m", 5);
+        p += 5;
+        if (cell_bytes && last_emitted_idx != (size_t)-1) {
+            cell_bytes[last_emitted_idx] += 5;
+        }
+    }
+
     if (heap_alloc) {
         free(changed_cols);
+        free(changed_canon);
         free(back);
-        free(chosen_o);
+        free(chosen_s);
         free(em);
     }
     return (size_t)(p - out);
+}
+
+/* Batch exact ANSI diff for Stage-2 RL: computes per-cell wire bytes and exact snapped shown cells across a batch
+ * of `batch` frames using a single reused scratch buffer. Returns 0 on success, -1 on error. */
+int aniterm_ansi_diff_batch(const int64_t *glyph, const uint8_t *fg, const uint8_t *bg,
+                            const int64_t *prev_glyph, const uint8_t *prev_fg, const uint8_t *prev_bg,
+                            int batch, int rows, int cols, int tolerance, int n_glyphs,
+                            int perceptual, int use_rep, int use_reverse, int canon_solid,
+                            const char *glyph_utf8, const uint8_t *glyph_len,
+                            const int32_t *glyph_comp, const uint8_t *glyph_shows,
+                            int64_t *shown_glyph, uint8_t *shown_fg, uint8_t *shown_bg,
+                            int32_t *cell_bytes, int64_t *frame_bytes) {
+    if (batch < 0 || rows < 0 || cols < 0 || n_glyphs <= 0) return -1;
+    if (batch == 0) return 0;
+    size_t cap = aniterm_ansi_diff_capacity(rows, cols);
+    char *scratch = malloc(cap);
+    if (!scratch) {
+        errno = ENOMEM;
+        return -1;
+    }
+    size_t cells_per = (size_t)rows * (size_t)cols;
+    for (int b = 0; b < batch; b++) {
+        size_t off = (size_t)b * cells_per;
+        size_t sz = aniterm_ansi_diff(
+            glyph + off, fg + 3 * off, bg + 3 * off,
+            prev_glyph ? prev_glyph + off : NULL,
+            prev_fg ? prev_fg + 3 * off : NULL,
+            prev_bg ? prev_bg + 3 * off : NULL,
+            rows, cols, 0, 0, tolerance, n_glyphs,
+            perceptual, use_rep, use_reverse, canon_solid,
+            glyph_utf8, glyph_len, glyph_comp, glyph_shows,
+            scratch,
+            shown_glyph + off, shown_fg + 3 * off, shown_bg + 3 * off,
+            cell_bytes ? cell_bytes + off : NULL);
+        if (sz == (size_t)-1) {
+            free(scratch);
+            return -1;
+        }
+        if (frame_bytes) frame_bytes[b] = (int64_t)sz;
+    }
+    free(scratch);
+    return 0;
 }
 
 /* Writes one frame wrapped in synchronized-update codes with a trailing SGR reset (\x1b[0m), so the terminal
@@ -472,7 +742,7 @@ int aniterm_read_exact(int fd, char *buf, size_t n) {
 }
 
 size_t aniterm_ansi_capacity(int rows, int cols) {
-    return (size_t)rows * ((size_t)cols * MAX_CELL_BYTES + MAX_ROW_END_BYTES);
+    return (size_t)rows * ((size_t)cols * MAX_CELL_BYTES + MAX_ROW_END_BYTES) + 16;
 }
 
 /* glyph_utf8 holds each glyph's UTF-8 bytes in a 4-byte slot; glyph_len gives how many are used. */

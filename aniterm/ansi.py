@@ -45,9 +45,12 @@ def c_encoder():
     lib.aniterm_ansi.restype = ctypes.c_size_t
     lib.aniterm_ansi_diff_capacity.argtypes = [ctypes.c_int, ctypes.c_int]
     lib.aniterm_ansi_diff_capacity.restype = ctypes.c_size_t
-    lib.aniterm_ansi_diff.argtypes = ([ctypes.c_void_p] * 6 + [ctypes.c_int] * 8 + [ctypes.c_char_p] * 2
+    lib.aniterm_ansi_diff.argtypes = ([ctypes.c_void_p] * 6 + [ctypes.c_int] * 10 + [ctypes.c_char_p] * 2
                                       + [ctypes.c_void_p] * 7)
     lib.aniterm_ansi_diff.restype = ctypes.c_size_t
+    lib.aniterm_ansi_diff_batch.argtypes = ([ctypes.c_void_p] * 6 + [ctypes.c_int] * 9 + [ctypes.c_char_p] * 2
+                                            + [ctypes.c_void_p] * 7)
+    lib.aniterm_ansi_diff_batch.restype = ctypes.c_int
     lib.aniterm_parse_ansi.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int,
                                        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
                                        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
@@ -58,7 +61,7 @@ def c_encoder():
     return lib
 
 
-def c_arrays(cells, shape=None, check_glyphs=True):
+def c_arrays(cells, shape=None, check_glyphs=True, n_glyphs=None):
     """Contiguous int64 glyphs and uint8 colours, checked so the C side cannot read or write past any array:
     glyph indices inside the table (when check_glyphs is True), colours (rows, cols, 3), and the grid equal
     to shape when given."""
@@ -70,20 +73,74 @@ def c_arrays(cells, shape=None, check_glyphs=True):
                          f"{fg.shape}, {bg.shape}")
     if shape is not None and glyph.shape != tuple(shape):
         raise ValueError(f"expected a {tuple(shape)} grid, got {glyph.shape}")
-    if check_glyphs and glyph.size and not 0 <= glyph.min() <= glyph.max() < len(CHARS):
+    limit = len(CHARS) if n_glyphs is None else int(n_glyphs)
+    if check_glyphs and glyph.size and not 0 <= glyph.min() <= glyph.max() < limit:
         raise ValueError("glyph index out of range")
     return glyph, fg, bg
+
+
+class GlyphTables:
+    """Custom ANSI encoding tables (UTF-8 strings, byte lengths, complement map, fg/bg visibility) for custom fonts."""
+
+    def __init__(self, chars, utf8, lens, comp, shows):
+        self.chars = tuple(chars)
+        self.utf8 = bytes(utf8)
+        self.lens = bytes(lens)
+        self.byte_len = tuple(self.lens)
+        self.comp = np.ascontiguousarray(comp, dtype=np.int32)
+        self.shows = np.ascontiguousarray(shows, dtype=np.uint8)
+        self.comp_list = self.comp.tolist()
+        self.shows_list = self.shows.tolist()
+        self.n_glyphs = len(self.chars)
+
+
+def custom_glyph_tables(masks, pua_base=0xE000):
+    """Build GlyphTables for a custom (N, H, W) mask array (e.g. VQ-1024 PUA), or None if it matches stock ALPHA_MASKS."""
+    m = np.asarray(masks, dtype=np.float32)
+    n = len(m)
+    if n <= len(ALPHA_MASKS) and m.shape[1:] == ALPHA_MASKS.shape[1:] and np.allclose(m, ALPHA_MASKS[:n], atol=1e-5):
+        return None
+    comp, shows = glyph_tables(m)
+    chars = [" " if (i == 0 and int(shows[0]) == 2) else chr(pua_base + i) for i in range(n)]
+    utf8 = b"".join(c.encode("utf-8").ljust(4, b"\0") for c in chars)
+    lens = bytes(len(c.encode("utf-8")) for c in chars)
+    return GlyphTables(chars, utf8, lens, comp, shows)
+
+
+def tables_for_net(net):
+    """Return custom GlyphTables if net uses non-stock glyph masks (e.g. VQ-1024), else None for stock Cascadia Mono."""
+    if net is None or not hasattr(net, "masks"):
+        return None
+    from aniterm.glyphs import CELL_H, CELL_W
+
+    masks_np = net.masks.detach().float().cpu().numpy().reshape(-1, CELL_H, CELL_W)
+    return custom_glyph_tables(masks_np)
 
 
 class DiffWriter:
     """Encodes each frame as a diff against the last one in C and writes it to fd, with no Python bytes."""
 
-    def __init__(self, fd, rows, cols, top=0, left=0, tolerance=0, perceptual=False, use_rep=True):
+    def __init__(self, fd, rows, cols, top=0, left=0, tolerance=0, perceptual=False, use_rep=True,
+                 use_reverse=True, canon_solid=True, custom_tables=None):
         if not (0 < rows and 0 < cols and 0 <= top and 0 <= left and top + rows < 1000 and left + cols < 1000):
             raise ValueError("picture must fit inside a 999x999-cell screen")
         self.fd, self.lib, self.prev = fd, c_encoder(), None
         self.shape, self.top, self.left, self.tolerance = (rows, cols), top, left, tolerance
         self.perceptual, self.use_rep = bool(perceptual), bool(use_rep)
+        self.use_reverse, self.canon_solid = bool(use_reverse), bool(canon_solid)
+        self.custom_tables = custom_tables
+        if custom_tables is None:
+            self._n_glyphs = len(CHARS)
+            self._glyph_utf8 = GLYPH_UTF8
+            self._glyph_len = GLYPH_LEN
+            self._glyph_comp = GLYPH_COMP
+            self._glyph_shows = GLYPH_SHOWS
+        else:
+            self._n_glyphs = custom_tables.n_glyphs
+            self._glyph_utf8 = custom_tables.utf8
+            self._glyph_len = custom_tables.lens
+            self._glyph_comp = custom_tables.comp
+            self._glyph_shows = custom_tables.shows
         self.buffer = ctypes.create_string_buffer(self.lib.aniterm_ansi_diff_capacity(rows, cols))
         self._shown_bufs = [
             (np.empty((rows, cols), dtype=np.int64),
@@ -108,9 +165,10 @@ class DiffWriter:
         size = self.lib.aniterm_ansi_diff(
             glyph.ctypes.data, fg.ctypes.data, bg.ctypes.data,
             *(None if a is None else a.ctypes.data for a in prev),
-            *glyph.shape, self.top, self.left, self.tolerance, len(CHARS),
-            int(self.perceptual), int(self.use_rep), GLYPH_UTF8, GLYPH_LEN,
-            GLYPH_COMP.ctypes.data, GLYPH_SHOWS.ctypes.data, self.buffer,
+            *glyph.shape, self.top, self.left, self.tolerance, self._n_glyphs,
+            int(self.perceptual), int(self.use_rep), int(self.use_reverse), int(self.canon_solid),
+            self._glyph_utf8, self._glyph_len,
+            self._glyph_comp.ctypes.data, self._glyph_shows.ctypes.data, self.buffer,
             shown_glyph.ctypes.data, shown_fg.ctypes.data, shown_bg.ctypes.data,
             None if cell_bytes is None else cell_bytes.ctypes.data,
         )
@@ -132,13 +190,63 @@ class DiffWriter:
         return size
 
 
-def to_ansi_diff_bytes(cells, prev=None, top=0, left=0, tolerance=0, perceptual=False, use_rep=True):
+def to_ansi_diff_bytes(cells, prev=None, top=0, left=0, tolerance=0, perceptual=False, use_rep=True,
+                       use_reverse=True, canon_solid=True, custom_tables=None):
     """The same as to_ansi_diff, with the text as UTF-8 bytes from the C encoder."""
-    writer = DiffWriter(-1, *cells.glyph.shape, top, left, tolerance, perceptual=perceptual, use_rep=use_rep)
+    writer = DiffWriter(-1, *cells.glyph.shape, top, left, tolerance, perceptual=perceptual, use_rep=use_rep,
+                        use_reverse=use_reverse, canon_solid=canon_solid, custom_tables=custom_tables)
     if prev is not None:
-        writer.prev = c_arrays(prev, cells.glyph.shape)
+        writer.prev = c_arrays(prev, cells.glyph.shape, n_glyphs=writer._n_glyphs)
     size = writer.encode(cells)
     return writer.buffer.raw[:size], Cells(*(a.copy() for a in writer.prev))
+
+
+def ansi_diff_batch(glyph, fg, bg, prev_glyph=None, prev_fg=None, prev_bg=None,
+                    tolerance=2, perceptual=True, use_rep=True, use_reverse=True, canon_solid=True,
+                    glyph_utf8=None, glyph_len=None, glyph_comp=None, glyph_shows=None,
+                    n_glyphs=None):
+    """Exact batch C ANSI diff for Stage-2 RL.
+
+    Takes contiguous (B, R, C) int64 glyphs and (B, R, C, 3) uint8 colours; returns
+    (shown_glyph, shown_fg, shown_bg, cell_bytes, frame_bytes).
+    """
+    if glyph_utf8 is None:
+        glyph_utf8 = GLYPH_UTF8
+    if glyph_len is None:
+        glyph_len = GLYPH_LEN
+    if glyph_comp is None:
+        glyph_comp = GLYPH_COMP
+    if glyph_shows is None:
+        glyph_shows = GLYPH_SHOWS
+    glyph = np.ascontiguousarray(glyph, dtype=np.int64)
+    fg = np.ascontiguousarray(fg, dtype=np.uint8)
+    bg = np.ascontiguousarray(bg, dtype=np.uint8)
+    batch, rows, cols = glyph.shape
+    if n_glyphs is None:
+        n_glyphs = len(glyph_len)
+    if prev_glyph is not None:
+        prev_glyph = np.ascontiguousarray(prev_glyph, dtype=np.int64)
+        prev_fg = np.ascontiguousarray(prev_fg, dtype=np.uint8)
+        prev_bg = np.ascontiguousarray(prev_bg, dtype=np.uint8)
+    shown_glyph = np.empty_like(glyph)
+    shown_fg = np.empty_like(fg)
+    shown_bg = np.empty_like(bg)
+    cell_bytes = np.empty((batch, rows, cols), dtype=np.int32)
+    frame_bytes = np.empty((batch,), dtype=np.int64)
+    rc = c_encoder().aniterm_ansi_diff_batch(
+        glyph.ctypes.data, fg.ctypes.data, bg.ctypes.data,
+        None if prev_glyph is None else prev_glyph.ctypes.data,
+        None if prev_fg is None else prev_fg.ctypes.data,
+        None if prev_bg is None else prev_bg.ctypes.data,
+        batch, rows, cols, int(tolerance), int(n_glyphs),
+        int(perceptual), int(use_rep), int(use_reverse), int(canon_solid),
+        glyph_utf8, glyph_len, glyph_comp.ctypes.data, glyph_shows.ctypes.data,
+        shown_glyph.ctypes.data, shown_fg.ctypes.data, shown_bg.ctypes.data,
+        cell_bytes.ctypes.data, frame_bytes.ctypes.data,
+    )
+    if rc != 0:
+        raise ValueError("aniterm_ansi_diff_batch failed (invalid glyph index or OOM)")
+    return shown_glyph, shown_fg, shown_bg, cell_bytes, frame_bytes
 
 
 def to_ansi_bytes(cells):
@@ -208,20 +316,41 @@ def colour_code(send_fg, send_bg, f, b):
     return BG_CODE % tuple(b) if send_bg else ""
 
 
-def _colour_code_bytes(send_fg, send_bg, f, b):
-    if send_fg and send_bg:
-        return (7 + (3 if f[0] >= 100 else 2 if f[0] >= 10 else 1)
-                + (3 if f[1] >= 100 else 2 if f[1] >= 10 else 1)
-                + (3 if f[2] >= 100 else 2 if f[2] >= 10 else 1) + 2
-                + 6 + (3 if b[0] >= 100 else 2 if b[0] >= 10 else 1)
-                + (3 if b[1] >= 100 else 2 if b[1] >= 10 else 1)
-                + (3 if b[2] >= 100 else 2 if b[2] >= 10 else 1) + 2 + 1)
-    if send_fg or send_bg:
-        c = f if send_fg else b
-        return (7 + (3 if c[0] >= 100 else 2 if c[0] >= 10 else 1)
-                + (3 if c[1] >= 100 else 2 if c[1] >= 10 else 1)
-                + (3 if c[2] >= 100 else 2 if c[2] >= 10 else 1) + 2 + 1)
-    return 0
+def sgr_code(send_rev, send_fg, send_bg, f, b):
+    parts = []
+    if send_rev:
+        parts.append("7" if send_rev == 1 else "27")
+    if send_fg:
+        parts.append("38;2;%d;%d;%d" % tuple(f))
+    if send_bg:
+        parts.append("48;2;%d;%d;%d" % tuple(b))
+    return ("\x1b[" + ";".join(parts) + "m") if parts else ""
+
+
+def _sgr_code_bytes(send_rev, send_fg, send_bg, f, b):
+    n = 0
+    total = 0
+    if send_rev:
+        total += send_rev
+        n += 1
+    if send_fg:
+        total += (5 + (3 if f[0] >= 100 else 2 if f[0] >= 10 else 1)
+                  + (3 if f[1] >= 100 else 2 if f[1] >= 10 else 1)
+                  + (3 if f[2] >= 100 else 2 if f[2] >= 10 else 1) + 2)
+        n += 1
+    if send_bg:
+        total += (5 + (3 if b[0] >= 100 else 2 if b[0] >= 10 else 1)
+                  + (3 if b[1] >= 100 else 2 if b[1] >= 10 else 1)
+                  + (3 if b[2] >= 100 else 2 if b[2] >= 10 else 1) + 2)
+        n += 1
+    return (3 + total + (n - 1)) if n else 0
+
+
+def _colour_ok(cand, target, is_canon, orig_f, orig_b, tolerance, perceptual):
+    if is_canon:
+        return (within_colour(cand, orig_f, tolerance, perceptual)
+                and within_colour(cand, orig_b, tolerance, perceptual))
+    return within_colour(cand, target, tolerance, perceptual)
 
 
 def _emit_move(cursor, r, c, top, left):
@@ -243,113 +372,172 @@ def _emit_move(cursor, r, c, top, left):
     return f"\x1b[{top + r + 1};{left + c + 1}H"
 
 
-def to_ansi_diff(cells, prev=None, top=0, left=0, tolerance=0, perceptual=False, use_rep=True):
+def to_ansi_diff(cells, prev=None, top=0, left=0, tolerance=0, perceptual=False, use_rep=True,
+                 use_reverse=True, canon_solid=True, custom_tables=None):
     """(ANSI text, cells as shown) turning a screen that shows prev into cells: changed cells only, with cursor moves.
 
     The picture's top-left cell sits at screen (top, left), zero-based; prev None means nothing is shown yet.
-    Uses shortest ECMA-48/VT cursor moves, 2-state row Viterbi DP over {orientation 0, complement 1}, and optional
-    REP (\x1b[{k}b) run-length compression. Byte-identical to aniterm_ansi_diff in C.
+    Uses shortest ECMA-48/VT cursor moves, optional canon_solid (fg ~= bg -> space), 2-state or 4-state
+    (orientation, reverse 7m/27m) row Viterbi DP, and optional REP (\x1b[{k}b) run-length compression.
+    Byte-identical to aniterm_ansi_diff in C.
     """
     rows, cols = cells.glyph.shape
     glyph, fg, bg = cells.glyph.tolist(), cells.fg.tolist(), cells.bg.tolist()
     shown_glyph, shown_fg, shown_bg = [row[:] for row in glyph], [row[:] for row in fg], [row[:] for row in bg]
     if prev is not None:
         prev_glyph, prev_fg, prev_bg = prev.glyph.tolist(), prev.fg.tolist(), prev.bg.tolist()
-    parts, cursor, cur_fg, cur_bg = [], None, None, None
-    comp_list, shows_list, glen_list = _GLYPH_COMP_LIST, _GLYPH_SHOWS_LIST, GLYPH_BYTE_LEN
+    parts, cursor, cur_fg, cur_bg, cur_rev = [], None, None, None, 0
+    if custom_tables is None:
+        chars_table, comp_list, shows_list, glen_list = CHARS, _GLYPH_COMP_LIST, _GLYPH_SHOWS_LIST, GLYPH_BYTE_LEN
+    else:
+        chars_table = custom_tables.chars
+        comp_list = custom_tables.comp_list
+        shows_list = custom_tables.shows_list
+        glen_list = custom_tables.byte_len
+    n_states = 4 if use_reverse else 2
+    can_canon = canon_solid and (shows_list[0] == 2)
 
     for r in range(rows):
         changed_cols = []
+        changed_canon = []
         for c in range(cols):
             g = glyph[r][c]
-            options = [(g, fg[r][c], bg[r][c])]
-            cg = comp_list[g]
-            if cg >= 0:
-                options.append((cg, bg[r][c], fg[r][c]))
-            if prev is not None and any(
-                    og == prev_glyph[r][c]
-                    and (not (shows_list[og] & 1) or within_colour(of, prev_fg[r][c], tolerance, perceptual))
-                    and (not (shows_list[og] & 2) or within_colour(ob, prev_bg[r][c], tolerance, perceptual))
-                    for og, of, ob in options):
+            fi, bi = fg[r][c], bg[r][c]
+            is_canon = can_canon and shows_list[g] == 3 and within_colour(fi, bi, tolerance, perceptual)
+            unchanged = False
+            if prev is not None:
+                pg, pf, pb = prev_glyph[r][c], prev_fg[r][c], prev_bg[r][c]
+                options = [(g, fi, bi)]
+                cg = comp_list[g]
+                if cg >= 0:
+                    options.append((cg, bi, fi))
+                unchanged = any(
+                    og == pg
+                    and (not (shows_list[og] & 1) or within_colour(of, pf, tolerance, perceptual))
+                    and (not (shows_list[og] & 2) or within_colour(ob, pb, tolerance, perceptual))
+                    for og, of, ob in options
+                )
+                if not unchanged and is_canon:
+                    sc = comp_list[0]
+                    if pg == 0:
+                        unchanged = (within_colour(pb, fi, tolerance, perceptual)
+                                     and within_colour(pb, bi, tolerance, perceptual))
+                    elif sc >= 0 and pg == sc:
+                        unchanged = (within_colour(pf, fi, tolerance, perceptual)
+                                     and within_colour(pf, bi, tolerance, perceptual))
+            if unchanged:
                 shown_glyph[r][c], shown_fg[r][c], shown_bg[r][c] = prev_glyph[r][c], prev_fg[r][c], prev_bg[r][c]
             else:
                 changed_cols.append(c)
+                changed_canon.append(is_canon)
 
         m = len(changed_cols)
         if m == 0:
             continue
 
-        # 2-state row Viterbi DP over {orientation 0, complement 1}.
-        dp = [None, None]
-        back = [[0, 0] for _ in range(m)]
-        for t, c in enumerate(changed_cols):
-            g = glyph[r][c]
-            options = [(g, fg[r][c], bg[r][c])]
-            cg = comp_list[g]
-            if cg >= 0:
-                options.append((cg, bg[r][c], fg[r][c]))
-            next_dp = [None, None]
-            for s, (og, of, ob) in enumerate(options):
+        # 2-state or 4-state row Viterbi DP over (orientation o, reverse rev).
+        dp = [None] * n_states
+        back = [[0] * n_states for _ in range(m)]
+        for t, (c, is_canon) in enumerate(zip(changed_cols, changed_canon)):
+            fi, bi = fg[r][c], bg[r][c]
+            if is_canon:
+                mid = [(fi[0] + bi[0]) >> 1, (fi[1] + bi[1]) >> 1, (fi[2] + bi[2]) >> 1]
+                options = [(0, mid, mid)]
+                if comp_list[0] >= 0:
+                    options.append((comp_list[0], mid, mid))
+            else:
+                g = glyph[r][c]
+                options = [(g, fi, bi)]
+                cg = comp_list[g]
+                if cg >= 0:
+                    options.append((cg, bi, fi))
+            next_dp = [None] * n_states
+            for s in range(n_states):
+                o, rev = s & 1, (s >> 1) & 1
+                if o >= len(options):
+                    continue
+                og, of, ob = options[o]
                 shows = shows_list[og]
                 glen = glen_list[og]
+                req_f, req_b = (ob, of) if rev else (of, ob)
+                req_sf = bool(shows & (2 if rev else 1))
+                req_sb = bool(shows & (1 if rev else 2))
                 if t == 0:
-                    sfg = bool(shows & 1) and not (cur_fg is not None and within_colour(of, cur_fg, tolerance, perceptual))
-                    sbg = bool(shows & 2) and not (cur_bg is not None and within_colour(ob, cur_bg, tolerance, perceptual))
-                    cost = _colour_code_bytes(sfg, sbg, of, ob) + glen
-                    next_dp[s] = ((cost, s, s), of if sfg else cur_fg, ob if sbg else cur_bg)
+                    sfg = req_sf and not (cur_fg is not None and _colour_ok(cur_fg, req_f, is_canon, fi, bi, tolerance, perceptual))
+                    sbg = req_sb and not (cur_bg is not None and _colour_ok(cur_bg, req_b, is_canon, fi, bi, tolerance, perceptual))
+                    srev = 0 if rev == cur_rev else (1 if rev else 2)
+                    cost = _sgr_code_bytes(srev, sfg, sbg, req_f, req_b) + glen
+                    next_dp[s] = ((cost, o, rev, s), req_f if sfg else cur_fg, req_b if sbg else cur_bg)
                     back[0][s] = 0
                 else:
                     best = None
                     best_prev = 0
-                    for ps in (0, 1):
+                    for ps in range(n_states):
                         if dp[ps] is None:
                             continue
-                        (pcost, pcomp, pfirst), pfg, pbg = dp[ps]
-                        sfg = bool(shows & 1) and not (pfg is not None and within_colour(of, pfg, tolerance, perceptual))
-                        sbg = bool(shows & 2) and not (pbg is not None and within_colour(ob, pbg, tolerance, perceptual))
-                        cand_key = (pcost + _colour_code_bytes(sfg, sbg, of, ob) + glen, pcomp + s, pfirst)
+                        (pcost, pcomp, prev_rcnt, pfirst), pfg, pbg = dp[ps]
+                        prev_rev = (ps >> 1) & 1
+                        sfg = req_sf and not (pfg is not None and _colour_ok(pfg, req_f, is_canon, fi, bi, tolerance, perceptual))
+                        sbg = req_sb and not (pbg is not None and _colour_ok(pbg, req_b, is_canon, fi, bi, tolerance, perceptual))
+                        srev = 0 if rev == prev_rev else (1 if rev else 2)
+                        cand_key = (pcost + _sgr_code_bytes(srev, sfg, sbg, req_f, req_b) + glen,
+                                    pcomp + o, prev_rcnt + rev, pfirst)
                         if best is None or cand_key < best[0]:
-                            best = (cand_key, of if sfg else pfg, ob if sbg else pbg)
+                            best = (cand_key, req_f if sfg else pfg, req_b if sbg else pbg)
                             best_prev = ps
                     next_dp[s] = best
                     back[t][s] = best_prev
             dp = next_dp
 
-        cur_s = 1 if (dp[1] is not None and (dp[0] is None or dp[1][0] < dp[0][0])) else 0
-        chosen_o = [0] * m
+        cur_s = 0
+        for s in range(1, n_states):
+            if dp[s] is not None and (dp[cur_s] is None or dp[s][0] < dp[cur_s][0]):
+                cur_s = s
+        chosen_s = [0] * m
         for t in range(m - 1, -1, -1):
-            chosen_o[t] = cur_s
+            chosen_s[t] = cur_s
             cur_s = back[t][cur_s]
 
-        # Replay chosen orientations to populate emitted records and terminal/shown state.
+        # Replay chosen states to populate emitted records and terminal/shown state.
         em = []
-        for t, c in enumerate(changed_cols):
-            o = chosen_o[t]
-            g = glyph[r][c]
-            og, f, b = (g, fg[r][c], bg[r][c]) if o == 0 else (comp_list[g], bg[r][c], fg[r][c])
+        for t, (c, is_canon) in enumerate(zip(changed_cols, changed_canon)):
+            s = chosen_s[t]
+            o, rev = s & 1, (s >> 1) & 1
+            fi, bi = fg[r][c], bg[r][c]
+            if is_canon:
+                mid = [(fi[0] + bi[0]) >> 1, (fi[1] + bi[1]) >> 1, (fi[2] + bi[2]) >> 1]
+                og, f, b = (0 if o == 0 else comp_list[0]), mid, mid
+            else:
+                g = glyph[r][c]
+                og, f, b = (g, fi, bi) if o == 0 else (comp_list[g], bi, fi)
             shows = shows_list[og]
-            sfg = bool(shows & 1) and not (cur_fg is not None and within_colour(f, cur_fg, tolerance, perceptual))
-            sbg = bool(shows & 2) and not (cur_bg is not None and within_colour(b, cur_bg, tolerance, perceptual))
-            eff_fg = cur_fg if (shows & 1) and not sfg else f
-            eff_bg = cur_bg if (shows & 2) and not sbg else b
-            shown_glyph[r][c], shown_fg[r][c], shown_bg[r][c] = og, eff_fg, eff_bg
+            req_f, req_b = (b, f) if rev else (f, b)
+            req_sf = bool(shows & (2 if rev else 1))
+            req_sb = bool(shows & (1 if rev else 2))
+            sfg = req_sf and not (cur_fg is not None and _colour_ok(cur_fg, req_f, is_canon, fi, bi, tolerance, perceptual))
+            sbg = req_sb and not (cur_bg is not None and _colour_ok(cur_bg, req_b, is_canon, fi, bi, tolerance, perceptual))
+            srev = 0 if rev == cur_rev else (1 if rev else 2)
             if sfg:
-                cur_fg = f
+                cur_fg = req_f
             if sbg:
-                cur_bg = b
-            em.append((c, og, shows, sfg, sbg, f, b, eff_fg, eff_bg))
+                cur_bg = req_b
+            cur_rev = rev
+            eff_fg = (cur_bg if rev else cur_fg) if (shows & 1) else f
+            eff_bg = (cur_fg if rev else cur_bg) if (shows & 2) else b
+            shown_glyph[r][c], shown_fg[r][c], shown_bg[r][c] = og, eff_fg, eff_bg
+            em.append((c, og, shows, rev, srev, sfg, sbg, req_f, req_b, eff_fg, eff_bg))
 
         # Emit row cells with optional REP (\x1b[{k}b) run-length compression.
         t = 0
         while t < m:
-            c0, og0, shows0, sfg0, sbg0, f0, b0, eff_fg0, eff_bg0 = em[t]
+            c0, og0, shows0, rev0, srev0, sfg0, sbg0, req_f0, req_b0, eff_fg0, eff_bg0 = em[t]
             run_len = 1
             if use_rep:
                 while t + run_len < m:
-                    cn, ogn, _, sfgn, sbgn, _, _, eff_fgn, eff_bgn = em[t + run_len]
+                    cn, ogn, _, revn, srevn, sfgn, sbgn, _, _, eff_fgn, eff_bgn = em[t + run_len]
                     if cn != em[t + run_len - 1][0] + 1:
                         break
-                    if ogn != og0 or sfgn or sbgn:
+                    if ogn != og0 or srevn or sfgn or sbgn or revn != rev0:
                         break
                     if (shows0 & 1) and eff_fgn != eff_fg0:
                         break
@@ -363,8 +551,8 @@ def to_ansi_diff(cells, prev=None, top=0, left=0, tolerance=0, perceptual=False,
             do_rep = use_rep and run_len >= 2 and rep_cost < k * glen
 
             parts.append(_emit_move(cursor, r, c0, top, left))
-            parts.append(colour_code(sfg0, sbg0, f0, b0))
-            parts.append(CHARS[og0])
+            parts.append(sgr_code(srev0, sfg0, sbg0, req_f0, req_b0))
+            parts.append(chars_table[og0])
             if do_rep:
                 parts.append(f"\x1b[{k if k > 1 else ''}b")
                 end_col = c0 + run_len - 1
@@ -373,6 +561,9 @@ def to_ansi_diff(cells, prev=None, top=0, left=0, tolerance=0, perceptual=False,
             else:
                 cursor = (r, c0 + 1) if c0 + 1 < cols else None
                 t += 1
+
+    if cur_rev:
+        parts.append("\x1b[27m")
 
     shown = Cells(np.array(shown_glyph, np.int64), np.array(shown_fg, np.uint8).reshape(cells.fg.shape),
                   np.array(shown_bg, np.uint8).reshape(cells.bg.shape))

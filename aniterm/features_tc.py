@@ -11,7 +11,7 @@ from aniterm.fast import FEATURES, N_GLYPHS, check, check_image, stream
 from aniterm.glyphs import ALPHA_MASKS, CELL_H, CELL_W, MASKS
 
 KERNEL_LIBRARY = Path(__file__).with_name("_features_tc.so")
-K_PAD, TILE = 80, 16  # the kernel's pixel and glyph padding to WMMA tile sizes
+K_PAD, TILE, TOPK_CANDS = 80, 16, 32  # WMMA tile sizes and v3 sparse Top-32 shortlist width
 _OKLAB_TC_CACHE = {}
 
 
@@ -23,6 +23,8 @@ def library():
     lib.aniterm_features_tc.argtypes = [pointer] * 5 + [integer] + [pointer] * 2 + [integer] * 5 + [pointer]
     lib.aniterm_oklab_solve.argtypes = [pointer] * 6 + [integer] + [pointer] * 3 + [integer] * 3 + [pointer]
     lib.aniterm_oklab_solve_tc.argtypes = [pointer] * 6 + [integer] + [pointer] * 3 + [integer] * 3 + [pointer]
+    lib.aniterm_oklab_solve_tc_topk.argtypes = ([pointer] * 7 + [integer] + [pointer] * 4
+                                                + [integer] * 3 + [pointer])
     if N_GLYPHS > lib.aniterm_features_tc_max_glyphs():
         raise ValueError(f"{N_GLYPHS} glyphs exceed the kernel's limit of {lib.aniterm_features_tc_max_glyphs()}")
     return lib
@@ -134,3 +136,39 @@ def oklab_solve(cur, alpha_masks, a, b, c, inv_det, return_errors=False, out_rel
                                            c.data_ptr(), inv_det.data_ptr(), glyphs, relative.data_ptr(),
                                            stats.data_ptr(), err_ptr, n, h, w, stream()))
     return (relative, stats, errors) if return_errors else (relative, stats)
+
+
+def oklab_solve_topk(cur, alpha_masks, a, b, c, inv_det, prev_glyph=None, masks_fp16=None,
+                     out_topk_idx=None, out_topk_rel=None, out_stats=None, out_prev_rel=None):
+    """v3 fast 1-term FP16 WMMA Oklab solver returning sparse Top-64 candidates (uint16 idx, fp16 rel),
+    stats [min_rmse, std_rmse, gap_to_2nd], and exact prev_rel for prev_glyph."""
+    check_image(cur)
+    glyphs = alpha_masks.shape[0]
+    if masks_fp16 is None:
+        key = (alpha_masks.data_ptr(), glyphs, str(alpha_masks.device))
+        cached = _OKLAB_TC_CACHE.get(key)
+        if cached is not None and cached[0] is alpha_masks:
+            masks_fp16 = cached[1]
+        else:
+            masks_fp16 = _pack_oklab_tc_masks(alpha_masks)
+            if len(_OKLAB_TC_CACHE) >= 8:
+                _OKLAB_TC_CACHE.clear()
+            _OKLAB_TC_CACHE[key] = (alpha_masks, masks_fp16)
+
+    n, h, w, _ = cur.shape
+    cells = (n, h // CELL_H, w // CELL_W)
+    topk_idx = (out_topk_idx if out_topk_idx is not None
+                else torch.empty(*cells, TOPK_CANDS, dtype=torch.uint16, device=cur.device))
+    topk_rel = (out_topk_rel if out_topk_rel is not None
+                else torch.empty(*cells, TOPK_CANDS, dtype=torch.float16, device=cur.device))
+    stats = (out_stats if out_stats is not None
+             else torch.empty(*cells, 3, dtype=torch.float32, device=cur.device))
+    prev_rel = (out_prev_rel if out_prev_rel is not None
+                else torch.empty(*cells, dtype=torch.float32, device=cur.device))
+    pg_ptr = prev_glyph.data_ptr() if prev_glyph is not None else 0
+    check(library().aniterm_oklab_solve_tc_topk(
+        cur.data_ptr(), masks_fp16.data_ptr(), a.data_ptr(), b.data_ptr(), c.data_ptr(), inv_det.data_ptr(),
+        pg_ptr, glyphs, topk_idx.data_ptr(), topk_rel.data_ptr(), stats.data_ptr(), prev_rel.data_ptr(),
+        n, h, w, stream(),
+    ))
+    return topk_idx, topk_rel, stats, prev_rel

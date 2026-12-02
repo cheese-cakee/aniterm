@@ -6,8 +6,9 @@ import re
 import numpy as np
 import pytest
 
-from aniterm.ansi import (DiffWriter, _parse_ansi_py, apply_sgr, c_encoder, glyph_tables, parse_ansi, to_ansi,
-                          to_ansi_bytes, to_ansi_diff, to_ansi_diff_bytes, within_colour)
+from aniterm.ansi import (DiffWriter, _parse_ansi_py, ansi_diff_batch, apply_sgr, c_encoder, custom_glyph_tables,
+                          glyph_tables, parse_ansi, to_ansi, to_ansi_bytes, to_ansi_diff, to_ansi_diff_bytes,
+                          within_colour)
 from aniterm.cells import Cells, render
 from aniterm.glyphs import CHARS, INDEX, MASKS
 from tests.test_baselines import random_cells
@@ -85,17 +86,18 @@ def changed_copy(cells, rng, fraction):
 
 
 def screen_after(screen, text, top=0, left=0):
-    """Apply ECMA-48 cursor moves (CUP, CUF, CUD, HPA, \\r, \\n), REP, truecolor SGR and glyphs to a
-    (glyph, fg, bg) screen, including pending-wrap at cols - 1, as a terminal would."""
+    """Apply ECMA-48 cursor moves (CUP, CUF, CUD, HPA, \\r, \\n), REP, truecolor SGR (incl. 7/27 reverse)
+    and glyphs to a (glyph, fg, bg) screen, including pending-wrap at cols - 1, as a terminal would."""
     glyph, fg, bg = (a.copy() for a in screen)
     rows, cols = glyph.shape
     r = c = 0
     pending_wrap = False
     cur_fg = cur_bg = None
+    cur_rev = False
     last_char = None
     pattern = (
         r"\x1b\[(\d+);(\d+)H"
-        r"|\x1b\[(38|48);2;(\d+);(\d+);(\d+)(?:;48;2;(\d+);(\d+);(\d+))?m"
+        r"|\x1b\[([0-9;]*)m"
         r"|\x1b\[(\d*)C"
         r"|\x1b\[(\d*)B"
         r"|\x1b\[(\d*)G"
@@ -108,26 +110,41 @@ def screen_after(screen, text, top=0, left=0):
             c = int(match.group(2)) - 1 - left
             pending_wrap = False
         elif match.group(3) is not None:
-            first = [int(v) for v in match.group(4, 5, 6)]
-            if match.group(7) is not None:
-                cur_fg, cur_bg = first, [int(v) for v in match.group(7, 8, 9)]
-            elif match.group(3) == "38":
-                cur_fg = first
-            else:
-                cur_bg = first
-        elif match.group(10) is not None:
+            params = match.group(3)
+            codes = [int(p) for p in params.split(";")] if params else [0]
+            i = 0
+            while i < len(codes):
+                code = codes[i]
+                if code == 0:
+                    cur_fg, cur_bg, cur_rev = None, None, False
+                elif code == 7:
+                    cur_rev = True
+                elif code == 27:
+                    cur_rev = False
+                elif code in (38, 48):
+                    assert i + 4 < len(codes) and codes[i + 1] == 2
+                    col_rgb = [codes[i + 2], codes[i + 3], codes[i + 4]]
+                    if code == 38:
+                        cur_fg = col_rgb
+                    else:
+                        cur_bg = col_rgb
+                    i += 4
+                else:
+                    raise AssertionError(f"unexpected SGR code {code}")
+                i += 1
+        elif match.group(4) is not None:
             assert not pending_wrap
-            c += int(match.group(10) or 1)
-        elif match.group(11) is not None:
+            c += int(match.group(4) or 1)
+        elif match.group(5) is not None:
             assert not pending_wrap
-            r += int(match.group(11) or 1)
-        elif match.group(12) is not None:
+            r += int(match.group(5) or 1)
+        elif match.group(6) is not None:
             assert not pending_wrap
-            c = int(match.group(12) or 1) - 1 - left
-        elif match.group(13) is not None:
+            c = int(match.group(6) or 1) - 1 - left
+        elif match.group(7) is not None:
             assert not pending_wrap
             assert last_char is not None
-            count = int(match.group(13) or 1)
+            count = int(match.group(7) or 1)
             for _ in range(count):
                 if pending_wrap:
                     r += 1
@@ -135,37 +152,40 @@ def screen_after(screen, text, top=0, left=0):
                     pending_wrap = False
                 assert 0 <= r < rows and 0 <= c < cols
                 glyph[r, c] = INDEX[last_char]
-                if cur_fg is not None:
-                    fg[r, c] = cur_fg
-                if cur_bg is not None:
-                    bg[r, c] = cur_bg
+                vfg, vbg = (cur_bg, cur_fg) if cur_rev else (cur_fg, cur_bg)
+                if vfg is not None:
+                    fg[r, c] = vfg
+                if vbg is not None:
+                    bg[r, c] = vbg
                 if c + 1 < cols:
                     c += 1
                 else:
                     pending_wrap = True
-        elif match.group(14) is not None:
+        elif match.group(8) is not None:
             assert not pending_wrap
             c = -left
-        elif match.group(15) is not None:
+        elif match.group(9) is not None:
             assert not pending_wrap
             r += 1
         else:
-            ch = match.group(16)
+            ch = match.group(10)
             if pending_wrap:
                 r += 1
                 c = 0
                 pending_wrap = False
             assert 0 <= r < rows and 0 <= c < cols
             glyph[r, c] = INDEX[ch]
-            if cur_fg is not None:
-                fg[r, c] = cur_fg
-            if cur_bg is not None:
-                bg[r, c] = cur_bg
+            vfg, vbg = (cur_bg, cur_fg) if cur_rev else (cur_fg, cur_bg)
+            if vfg is not None:
+                fg[r, c] = vfg
+            if vbg is not None:
+                bg[r, c] = vbg
             last_char = ch
             if c + 1 < cols:
                 c += 1
             else:
                 pending_wrap = True
+    assert not cur_rev, "reverse video attribute leaked at end of diff frame"
     return glyph, fg, bg
 
 
@@ -508,3 +528,124 @@ def test_fuzz_c_matches_python_and_screen_replay_is_within_tolerance(tol, percep
             s_px = rendered_screen.reshape(-1, 3).tolist()
             c_px = render(cells).reshape(-1, 3).tolist()
             assert all(within_colour(a, b, tol, perceptual=True) for a, b in zip(s_px, c_px))
+
+
+def test_canon_solid_and_4state_reverse_cut_wire_bytes_with_exact_parity():
+    # Non-complement anti-aliased glyph (diagonal wedge) with alternating swapped colours triggers 4-state 7m/27m DP.
+    from aniterm.ansi import GLYPH_COMP, GLYPH_SHOWS
+    nocomp = next(i for i in range(len(CHARS)) if GLYPH_COMP[i] == -1 and GLYPH_SHOWS[i] == 3)
+    c1, c2 = [210, 40, 20], [20, 60, 220]
+    cols = 12
+    g = np.full((2, cols), nocomp, np.int64)
+    fg = np.empty((2, cols, 3), np.uint8)
+    bg = np.empty((2, cols, 3), np.uint8)
+    # Row 0: alternating (c1, c2) and (c2, c1) -> 4-state 7m saves big over sending both colours each time.
+    for col in range(cols):
+        fg[0, col] = c1 if col % 2 == 0 else c2
+        bg[0, col] = c2 if col % 2 == 0 else c1
+    # Row 1: flat cells where fg ~= bg (within tol=2) -> canon_solid collapses to spaces + REP.
+    fg[1, :] = [100, 120, 140]
+    bg[1, :] = [101, 120, 139]
+    cells = Cells(g, fg, bg)
+
+    b_v2, _ = to_ansi_diff_bytes(cells, tolerance=2, perceptual=True, use_reverse=False, canon_solid=False)
+    b_v3, shown_v3 = to_ansi_diff_bytes(cells, tolerance=2, perceptual=True, use_reverse=True, canon_solid=True)
+    t_v3, shown_py = to_ansi_diff(cells, tolerance=2, perceptual=True, use_reverse=True, canon_solid=True)
+    assert b_v3 == t_v3.encode()
+    assert len(b_v3) < len(b_v2) * 0.55
+    assert "\x1b[7" in t_v3
+    assert np.array_equal(shown_v3.glyph, shown_py.glyph)
+    assert np.array_equal(shown_v3.fg, shown_py.fg)
+    assert np.array_equal(shown_v3.bg, shown_py.bg)
+    screen = (np.zeros((2, cols), np.int64), np.zeros((2, cols, 3), np.uint8), np.zeros((2, cols, 3), np.uint8))
+    screen = screen_after(screen, t_v3)
+    assert np.array_equal(render(Cells(*screen)), render(shown_v3))
+
+
+def test_ansi_diff_batch_matches_single_frame_diff_and_cell_bytes():
+    rng = np.random.default_rng(2026)
+    B, rows, cols = 4, 12, 20
+    prev_list = [random_cells(rows=rows, cols=cols, seed=300 + b) for b in range(B)]
+    cur_list = [nudged(changed_copy(p, rng, 0.35), rng, 3) for p in prev_list]
+
+    g = np.stack([c.glyph for c in cur_list])
+    fg = np.stack([c.fg for c in cur_list])
+    bg = np.stack([c.bg for c in cur_list])
+    pg = np.stack([c.glyph for c in prev_list])
+    pfg = np.stack([c.fg for c in prev_list])
+    pbg = np.stack([c.bg for c in prev_list])
+
+    sg, sfg, sbg, cb, fb = ansi_diff_batch(g, fg, bg, pg, pfg, pbg, tolerance=2, perceptual=True)
+    for b in range(B):
+        writer = DiffWriter(-1, rows, cols, tolerance=2, perceptual=True)
+        writer.prev = (prev_list[b].glyph, prev_list[b].fg, prev_list[b].bg)
+        cb_single = np.empty((rows, cols), np.int32)
+        nbytes = writer.encode(cur_list[b], cell_bytes=cb_single)
+        assert int(fb[b]) == nbytes
+        assert np.array_equal(cb[b], cb_single)
+        assert np.array_equal(sg[b], writer.prev[0])
+        assert np.array_equal(sfg[b], writer.prev[1])
+        assert np.array_equal(sbg[b], writer.prev[2])
+
+
+def test_custom_glyph_tables_1024_pua_c_python_parity_and_solid_slot0():
+    """Verify 1024-glyph PUA custom tables work end-to-end in DiffWriter, to_ansi_diff_bytes, and Python oracle."""
+    rng = np.random.default_rng(1024)
+    masks = rng.random((1024, 12, 6)).astype(np.float32)
+    masks[0] = 0.0   # solid bg -> should map to space ' '
+    masks[1] = 1.0   # solid fg -> complement of slot 0
+    masks[900] = 1.0 - masks[899]  # exact high-index complement pair (> stock 739)
+
+    tables = custom_glyph_tables(masks)
+    assert tables is not None and tables.n_glyphs == 1024
+    assert tables.chars[0] == " " and tables.shows[0] == 2 and tables.comp[0] == 1
+    assert tables.chars[900] == chr(0xE000 + 900) and tables.comp[900] == 899
+
+    rows, cols = 6, 12
+    g0 = rng.integers(0, 1024, (rows, cols), dtype=np.int64)
+    g0[0, :4] = 0
+    g0[1, 0:2] = [899, 900]
+    g0[2, :] = 1023  # highest PUA glyph index
+    fg0 = rng.integers(0, 256, (rows, cols, 3), dtype=np.uint8)
+    bg0 = rng.integers(0, 256, (rows, cols, 3), dtype=np.uint8)
+    fg0[2, :] = [120, 120, 120]
+    bg0[2, :] = [121, 120, 120]  # near-flat -> canon_solid collapses to slot 0 (' ')
+    f0 = Cells(g0, fg0, bg0)
+    f1 = nudged(Cells(np.where(rng.random((rows, cols)) < 0.3, rng.integers(0, 1024, (rows, cols)), g0),
+                      fg0.copy(), bg0.copy()), rng, 4)
+
+    for tol in (0, 2):
+        writer = DiffWriter(-1, rows, cols, tolerance=tol, perceptual=True, use_rep=True,
+                            use_reverse=True, canon_solid=True, custom_tables=tables)
+        shown_py = shown_bytes = None
+        for cells in (f0, f1):
+            text, shown_py = to_ansi_diff(cells, shown_py, tolerance=tol, perceptual=True, use_rep=True,
+                                          use_reverse=True, canon_solid=True, custom_tables=tables)
+            raw_b, shown_bytes = to_ansi_diff_bytes(cells, shown_bytes, tolerance=tol, perceptual=True, use_rep=True,
+                                                    use_reverse=True, canon_solid=True, custom_tables=tables)
+            cb = np.zeros((rows, cols), np.int32)
+            n = writer.encode(cells, cell_bytes=cb)
+            raw_w = writer.buffer.raw[:n]
+            assert raw_w == text.encode()
+            assert raw_b == raw_w
+            assert int(cb.sum()) == n
+            assert np.array_equal(writer.prev[0], shown_py.glyph)
+            assert np.array_equal(writer.prev[1], shown_py.fg)
+            assert np.array_equal(writer.prev[2], shown_py.bg)
+            assert np.array_equal(shown_bytes.glyph, shown_py.glyph)
+            if tol == 0:
+                assert np.array_equal(render(shown_py, masks=masks), render(cells, masks=masks))
+
+    # Non-solid slot 0 must NOT map to space and must NOT be rewritten by canon_solid.
+    m_ns = np.zeros((8, 12, 6), dtype=np.float32)
+    m_ns[0, :6, :] = 1.0  # half-block in slot 0
+    m_ns[1] = 0.0
+    m_ns[2] = 1.0
+    t_ns = custom_glyph_tables(m_ns)
+    assert t_ns.chars[0] == chr(0xE000) and t_ns.shows[0] == 3
+    c_ns = Cells(np.full((2, 4), 2, np.int64), np.full((2, 4, 3), 80, np.uint8), np.full((2, 4, 3), 80, np.uint8))
+    b_ns, s_ns = to_ansi_diff_bytes(c_ns, tolerance=0, canon_solid=True, custom_tables=t_ns)
+    t_txt, s_py = to_ansi_diff(c_ns, tolerance=0, canon_solid=True, custom_tables=t_ns)
+    assert b_ns == t_txt.encode()
+    assert np.array_equal(s_ns.glyph, s_py.glyph)
+    assert (s_ns.glyph == 2).all()

@@ -10,7 +10,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from aniterm.ansi import to_ansi_diff_bytes
+from aniterm.ansi import tables_for_net, to_ansi_diff_bytes
 from aniterm.baselines import (
     EmaExactRenderer,
     HysteresisRenderer,
@@ -60,7 +60,8 @@ HYSTERESIS_TOL = 0.008  # Oklab RMSE (0-1) on 414-glyph alpha masks
 class MethodScore:
     """Running spatial, perceptual, temporal, and bitrate totals for one renderer."""
 
-    def __init__(self):
+    def __init__(self, custom_tables=None):
+        self.custom_tables = custom_tables
         self.edges = np.zeros(4)
         self.lpips = []
         self.oklab_de = []
@@ -82,7 +83,9 @@ class MethodScore:
         self.ssim.append(ssim(source, out, ignore))
         self.psnr.append(psnr(source, out, ignore))
         prev_screen = self.screen
-        text, self.screen = to_ansi_diff_bytes(cells, prev_screen, tolerance=2, perceptual=True)
+        text, self.screen = to_ansi_diff_bytes(
+            cells, prev_screen, tolerance=2, perceptual=True, custom_tables=self.custom_tables,
+        )
         if prev_screen is not None:
             self.sent_bytes += len(text)
             self.diff_cells += cells.glyph.size
@@ -142,7 +145,15 @@ def evaluate(name, clip, out_dir, lpips, methods, write_video=True):
     """Score every method on one manifest clip; overlays in clip['ignore'] are left out of all metrics."""
     methods = _instantiate_methods(methods)
     ignore = ignore_mask(clip.get("ignore", []), HEIGHT, WIDTH)
-    scores = {m: MethodScore() for m in methods}
+    method_masks = {}
+    scores = {}
+    for m, fn in methods.items():
+        m_net = getattr(fn, "net", None)
+        scores[m] = MethodScore(custom_tables=tables_for_net(m_net))
+        method_masks[m] = (
+            m_net.masks.detach().float().cpu().numpy().reshape(-1, CELL_H, CELL_W)
+            if m_net is not None and hasattr(m_net, "masks") else None
+        )
     writer = None
     if write_video:
         per_row = (len(methods) + 2) // 2
@@ -161,7 +172,7 @@ def evaluate(name, clip, out_dir, lpips, methods, write_video=True):
     prev_src, prev_out, n_frames = None, {}, 0
     for idx, source in enumerate(frames_iter):
         frame_cells = {m: seq_outputs[m][idx] if m in seq_outputs else fn(source) for m, fn in methods.items()}
-        rendered = {m: render(c) for m, c in frame_cells.items()}
+        rendered = {m: render(c, masks=method_masks[m]) for m, c in frame_cells.items()}
         for m, out in rendered.items():
             scores[m].add_frame(source, out, frame_cells[m], ignore, lpips)
             if prev_src is not None:

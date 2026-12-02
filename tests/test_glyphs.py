@@ -1,3 +1,7 @@
+import ctypes
+import locale
+import unicodedata
+
 import numpy as np
 import pytest
 
@@ -5,7 +9,7 @@ from aniterm import glyphs
 from aniterm.base_glyphs import BASE_CHARS, BASE_MASKS
 from aniterm.glyphs import ALPHA_MASKS, CHARS, INDEX, MASKS, sextant_char
 
-EXPECTED_GLYPH_COUNT = 414
+EXPECTED_GLYPH_COUNT = 739
 
 
 def octant_bits(mask):
@@ -20,7 +24,7 @@ def is_octant_mask(mask):
 
 def test_glyph_table_has_expected_size_base_preservation_and_unique_alpha_masks():
     assert len(set(CHARS)) == len(CHARS) == EXPECTED_GLYPH_COUNT
-    assert len(CHARS) <= 512 and len(CHARS) % 2 == 0
+    assert len(CHARS) <= 1024
     assert CHARS[: len(BASE_CHARS)] == BASE_CHARS
     assert np.array_equal(MASKS[: len(BASE_CHARS)], BASE_MASKS)
     assert np.array_equal(ALPHA_MASKS[: len(BASE_CHARS)], BASE_MASKS.astype(np.float32))
@@ -28,6 +32,9 @@ def test_glyph_table_has_expected_size_base_preservation_and_unique_alpha_masks(
     assert float(ALPHA_MASKS.min()) == 0.0 and float(ALPHA_MASKS.max()) == 1.0
     quantized = {np.rint(m * 255.0).astype(np.uint8).tobytes() for m in ALPHA_MASKS}
     assert len(quantized) == len(ALPHA_MASKS)
+    # v3 curved discs & Unicode-16 1/16th blocks are present.
+    for cp in (0x1FBE8, 0x1FBEF, 0x1CE90):
+        assert chr(cp) in INDEX
 
 
 def test_octants_are_unions_of_the_2x4_sub_cells():
@@ -95,3 +102,15 @@ def test_missing_mosaic_table_is_an_error_not_a_smaller_glyph_set(tmp_path, monk
     monkeypatch.setattr(glyphs, "MOSAIC_MASKS_FILE", tmp_path / "absent.npz")
     with pytest.raises(FileNotFoundError):
         glyphs.mosaic_glyphs()
+
+
+def test_no_double_width_or_combining_glyphs():
+    """Every glyph in CHARS must advance the terminal cursor by 1 column (never East Asian Wide/Fullwidth)."""
+    locale.setlocale(locale.LC_ALL, "")
+    libc = ctypes.CDLL("libc.so.6")
+    libc.wcwidth.argtypes = [ctypes.c_int]
+    libc.wcwidth.restype = ctypes.c_int
+    for i, ch in enumerate(CHARS):
+        assert unicodedata.east_asian_width(ch) not in ("W", "F"), f"wide glyph [{i}] U+{ord(ch):04X}"
+        assert unicodedata.category(ch) not in ("Mn", "Mc", "Me", "Cc", "Cf"), f"non-spacing glyph [{i}] U+{ord(ch):04X}"
+        assert libc.wcwidth(ord(ch)) != 2, f"wcwidth=2 glyph [{i}] U+{ord(ch):04X}"

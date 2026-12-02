@@ -16,7 +16,8 @@ using namespace nvcuda;
 #define K_PAD 80 /* PIXELS rounded up to the 16-wide WMMA k step */
 #define CELL_VALUES (PIXELS * 3)
 #define ROW_BYTES (CELL_W * 3)
-#define MAX_GLYPHS 512
+#define MAX_GLYPHS 1024
+#define TOPK_CANDS 32 /* 1 best per lane across 32 lanes (merged from 64 warp-tile candidates) */
 #define TILE 16 /* cells per block and glyphs per WMMA tile */
 #define WARPS 4
 #define GLYPH_PAIRS_PER_LANE (MAX_GLYPHS / 64)
@@ -683,6 +684,254 @@ static __global__ void oklab_solve_tc_kernel(const uint8_t *__restrict__ cur, co
     oklab_finish_norm<WARPS>(smem_rmse, rmse_stride, block_cell0, glyphs, cells, relative, stats);
 }
 
+static __device__ __forceinline__ float fast_cbrtf(float x) {
+    if (x <= 1e-12f) return 0.0f;
+    float y = __expf(__logf(x) * 0.3333333432674408f);
+    float y3 = y * y * y;
+    return y * (y3 + 2.0f * x) * __frcp_rn(2.0f * y3 + x);
+}
+
+/* v3 Register-fused single-pass 1-term FP16 WMMA Oklab solver:
+ * - Accumulates n2 directly in WMMA accumulator registers (1 store_matrix_sync vs 3).
+ * - Zero smem_rmse buffer (~17 KB constant SMEM for any glyphs <= 1024 -> 5-6 blocks/SM occupancy!).
+ * - Streams min1/min2/sum/sum_sq/prev_rmse + 64 warp-tile candidates -> Top-32 sparse (uint16 idx, fp16 rel). */
+static __global__ void oklab_solve_tc_topk_kernel(
+    const uint8_t *__restrict__ cur, const half *__restrict__ masks_fp16,
+    const float *__restrict__ a_arr, const float *__restrict__ b_arr,
+    const float *__restrict__ c_arr, const float *__restrict__ inv_det,
+    const int64_t *__restrict__ prev_glyph, int glyphs,
+    uint16_t *__restrict__ topk_idx, half *__restrict__ topk_rel,
+    float *__restrict__ stats, float *__restrict__ prev_rel_out, int cells, int H, int W) {
+    __shared__ half c_hi[3 * TILE * K_PAD];            /* 7,680 B */
+    __shared__ float sums[WARPS * TILE * TILE];        /* 4,096 B (overlays lin_lut[256] in Step 1) */
+    __shared__ float energy[TILE];                     /*    64 B */
+    __shared__ int prev_g_s[TILE];                     /*    64 B */
+    __shared__ float prev_rmse_s[TILE];                /*    64 B */
+    __shared__ float w_min1[WARPS][TILE];              /*   256 B */
+    __shared__ float w_min2[WARPS][TILE];              /*   256 B */
+    __shared__ float w_sum[WARPS][TILE];               /*   256 B */
+    __shared__ float w_sumsq[WARPS][TILE];             /*   256 B */
+    __shared__ half w_best_r[WARPS][TILE][TILE];       /* 2,048 B */
+    __shared__ uint16_t w_best_g[WARPS][TILE][TILE];   /* 2,048 B */
+    __shared__ uint16_t w_min1_g[WARPS][TILE];         /*   128 B */
+
+    float *lin_lut = sums;
+    for (int i = threadIdx.x; i < 256; i += WARPS * 32) lin_lut[i] = c_lin_lut[i];
+    if (threadIdx.x < TILE) {
+        int cell = blockIdx.x * TILE + threadIdx.x;
+        int64_t pg = (cell < cells && prev_glyph != nullptr) ? prev_glyph[cell] : -1;
+        prev_g_s[threadIdx.x] = (pg >= 0 && pg < glyphs) ? (int)pg : -1;
+        prev_rmse_s[threadIdx.x] = 0.0f;
+    }
+    __syncthreads();
+
+    int warp = threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+    int block_cell0 = blockIdx.x * TILE;
+
+    for (int c = warp; c < TILE; c += WARPS) {
+        int cell = block_cell0 + c;
+        int valid = cell < cells;
+        int base = valid ? cell_offset(cell, H, W) : 0;
+        float pL[3], pA[3], pB[3];
+        float sumL = 0.0f, sumA = 0.0f, sumB = 0.0f;
+
+        for (int it = 0; it < 3; it++) {
+            int p = lane + 32 * it;
+            if (valid && p < PIXELS) {
+                int at = base + (p / CELL_W * W + p % CELL_W) * 3;
+                float r = lin_lut[cur[at]];
+                float g = lin_lut[cur[at + 1]];
+                float b = lin_lut[cur[at + 2]];
+                float l_ = fast_cbrtf(0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b);
+                float m_ = fast_cbrtf(0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b);
+                float s_ = fast_cbrtf(0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * b);
+                pL[it] = 0.2104542553f * l_ + 0.7936177850f * m_ - 0.0040720468f * s_;
+                pA[it] = 1.9779984951f * l_ - 2.4285922050f * m_ + 0.4505937099f * s_;
+                pB[it] = 0.0259040371f * l_ + 0.7827717662f * m_ - 0.8086757660f * s_;
+                sumL += pL[it];
+                sumA += pA[it];
+                sumB += pB[it];
+            } else {
+                pL[it] = pA[it] = pB[it] = 0.0f;
+            }
+        }
+        float muL = warp_sum(sumL) * (1.0f / (float)PIXELS);
+        float muA = warp_sum(sumA) * (1.0f / (float)PIXELS);
+        float muB = warp_sum(sumB) * (1.0f / (float)PIXELS);
+
+        float en = 0.0f;
+        for (int it = 0; it < 3; it++) {
+            int p = lane + 32 * it;
+            if (p < K_PAD) {
+                float cL = (valid && p < PIXELS) ? (pL[it] - muL) : 0.0f;
+                float cA = (valid && p < PIXELS) ? (pA[it] - muA) : 0.0f;
+                float cB = (valid && p < PIXELS) ? (pB[it] - muB) : 0.0f;
+                c_hi[(0 * TILE + c) * K_PAD + p] = __float2half_rn(cL);
+                c_hi[(1 * TILE + c) * K_PAD + p] = __float2half_rn(cA);
+                c_hi[(2 * TILE + c) * K_PAD + p] = __float2half_rn(cB);
+                if (valid && p < PIXELS) en += cL * cL + cA * cA + cB * cB;
+            }
+        }
+        en = warp_sum(en);
+        if (lane == 0) energy[c] = en;
+    }
+    __syncthreads();
+
+    int padded = (glyphs + TILE - 1) / TILE * TILE;
+    int j = lane % TILE;
+    int m0 = lane / TILE;
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a_frag[3][K_PAD / 16];
+#pragma unroll
+    for (int k = 0; k < 3; k++)
+#pragma unroll
+        for (int t = 0; t < K_PAD / 16; t++)
+            wmma::load_matrix_sync(a_frag[k][t], &c_hi[(k * TILE) * K_PAD + t * 16], K_PAD);
+
+    float c_min1[8], c_min2[8], c_sum[8], c_sumsq[8], b_r[8];
+    uint16_t b_g[8];
+#pragma unroll
+    for (int r = 0; r < 8; r++) {
+        c_min1[r] = 3.4e38f;
+        c_min2[r] = 3.4e38f;
+        c_sum[r] = 0.0f;
+        c_sumsq[r] = 0.0f;
+        b_r[r] = 3.4e38f;
+        b_g[r] = 0;
+    }
+
+    for (int g0 = warp * TILE; g0 < padded; g0 += WARPS * TILE) {
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[3];
+        for (int k = 0; k < 3; k++) wmma::fill_fragment(acc[k], 0.0f);
+#pragma unroll
+        for (int t = 0; t < K_PAD / 16; t++) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b_hi;
+            wmma::load_matrix_sync(b_hi, masks_fp16 + (size_t)g0 * K_PAD + t * 16, K_PAD);
+#pragma unroll
+            for (int k = 0; k < 3; k++) wmma::mma_sync(acc[k], a_frag[k][t], b_hi, acc[k]);
+        }
+        /* Register-fused L^2 + A^2 + B^2 -> single store_matrix_sync instead of 3! */
+#pragma unroll
+        for (int e = 0; e < acc[0].num_elements; e++) {
+            float v0 = acc[0].x[e], v1 = acc[1].x[e], v2 = acc[2].x[e];
+            acc[0].x[e] = fmaf(v0, v0, fmaf(v1, v1, v2 * v2));
+        }
+        wmma::store_matrix_sync(&sums[warp * TILE * TILE], acc[0], TILE, wmma::mem_row_major);
+        __syncwarp();
+
+        int g = g0 + j;
+        if (g < glyphs) {
+            float idet = inv_det[g];
+            float w_exp = (idet > 0.0f) ? (a_arr[g] + 2.0f * b_arr[g] + c_arr[g]) * idet : 0.0f;
+#pragma unroll
+            for (int r = 0; r < 8; r++) {
+                int m = m0 + 2 * r;
+                if (block_cell0 + m >= cells) break;
+                float n2 = sums[warp * TILE * TILE + m * TILE + j];
+                float err = fmaxf(energy[m] - w_exp * n2, 0.0f) * (1.0f / (float)PIXELS);
+                float rmse = (err > 1e-12f) ? (err * rsqrtf(err)) : 0.0f;
+                c_sum[r] += rmse;
+                c_sumsq[r] = fmaf(rmse, rmse, c_sumsq[r]);
+                if (rmse < c_min1[r]) {
+                    c_min2[r] = c_min1[r];
+                    c_min1[r] = rmse;
+                } else if (rmse < c_min2[r]) {
+                    c_min2[r] = rmse;
+                }
+                if (rmse < b_r[r]) {
+                    b_r[r] = rmse;
+                    b_g[r] = (uint16_t)g;
+                }
+                if (g == prev_g_s[m]) prev_rmse_s[m] = rmse;
+            }
+        }
+        __syncwarp();
+    }
+
+    /* Reduce each cell's warp stats across the 16 j-lanes (separate half-warps m0=0 and m0=1) and store warp bests. */
+#pragma unroll
+    for (int r = 0; r < 8; r++) {
+        int m = m0 + 2 * r;
+        w_best_r[warp][m][j] = (b_r[r] < 3.0e38f) ? __float2half_rn(b_r[r]) : __float2half_rn(65504.0f);
+        w_best_g[warp][m][j] = b_g[r];
+
+        float m1 = c_min1[r], m2 = c_min2[r], sm = c_sum[r], sq = c_sumsq[r];
+        uint16_t m1g = b_g[r];
+        for (int step = 8; step > 0; step /= 2) {
+            float o1 = __shfl_xor_sync(0xffffffff, m1, step);
+            float o2 = __shfl_xor_sync(0xffffffff, m2, step);
+            uint16_t og = (uint16_t)__shfl_xor_sync(0xffffffff, (int)m1g, step);
+            if (o1 < m1 || (o1 == m1 && og < m1g)) m1g = og;
+            m2 = fminf(fmaxf(m1, o1), fminf(m2, o2));
+            m1 = fminf(m1, o1);
+            sm += __shfl_xor_sync(0xffffffff, sm, step);
+            sq += __shfl_xor_sync(0xffffffff, sq, step);
+        }
+        if (j == 0) {
+            w_min1[warp][m] = m1;
+            w_min2[warp][m] = m2;
+            w_sum[warp][m] = sm;
+            w_sumsq[warp][m] = sq;
+            w_min1_g[warp][m] = m1g;
+        }
+    }
+    __syncthreads();
+
+    /* Step 3: 4 cells/warp — merge the 4 warps' stats and pick Top-32 from the 64 warp-tile candidates. */
+    for (int c = warp; c < TILE; c += WARPS) {
+        int cell = block_cell0 + c;
+        if (cell >= cells) break;
+
+        float min1 = 3.4e38f, min2 = 3.4e38f, sum = 0.0f, sumsq = 0.0f;
+        uint16_t min1_g = 0;
+        if (lane == 0) {
+            for (int w = 0; w < WARPS; w++) {
+                float o1 = w_min1[w][c], o2 = w_min2[w][c];
+                uint16_t og = w_min1_g[w][c];
+                if (o1 < min1 || (o1 == min1 && og < min1_g)) min1_g = og;
+                min2 = fminf(fmaxf(min1, o1), fminf(min2, o2));
+                min1 = fminf(min1, o1);
+                sum += w_sum[w][c];
+                sumsq += w_sumsq[w][c];
+            }
+            float var = fmaxf(sumsq - (sum * sum) / (float)glyphs, 0.0f) / (float)(glyphs - 1);
+            float std_rmse = (var > 1e-12f) ? (var * rsqrtf(var)) : 0.0f;
+            float inv_spread = 1.0f / (std_rmse + 1e-3f);
+            if (stats != nullptr) {
+                stats[(size_t)cell * 3 + 0] = min1;
+                stats[(size_t)cell * 3 + 1] = std_rmse;
+                stats[(size_t)cell * 3 + 2] = min2 - min1;
+            }
+            if (prev_rel_out != nullptr) {
+                prev_rel_out[cell] = (prev_g_s[c] >= 0) ? fmaxf((prev_rmse_s[c] - min1) * inv_spread, 0.0f) : 0.0f;
+            }
+            sum = inv_spread; /* reuse register to broadcast inv_spread */
+        }
+        min1 = __shfl_sync(0xffffffff, min1, 0);
+        float inv_spread = __shfl_sync(0xffffffff, sum, 0);
+        min1_g = (uint16_t)__shfl_sync(0xffffffff, (int)min1_g, 0);
+
+        /* Each of 32 lanes merges 2 of the 64 warp candidates (wA = lane/16, wB = lane/16 + 2, j = lane%16). */
+        int wA = lane >> 4;
+        int wB = wA + 2;
+        int col_j = lane & 15;
+        float rA = __half2float(w_best_r[wA][c][col_j]);
+        float rB = __half2float(w_best_r[wB][c][col_j]);
+        uint16_t gA = w_best_g[wA][c][col_j];
+        uint16_t gB = w_best_g[wB][c][col_j];
+        float best_r = (rA <= rB) ? rA : rB;
+        uint16_t best_g = (rA <= rB) ? gA : gB;
+        /* P1 guard: if glyphs < 32 and neither warp populated this lane, substitute global min1_g (never +Inf!). */
+        if (best_r > 60000.0f) {
+            best_r = min1;
+            best_g = min1_g;
+        }
+        topk_idx[(size_t)cell * TOPK_CANDS + lane] = best_g;
+        topk_rel[(size_t)cell * TOPK_CANDS + lane] = __float2half_rn(fmaxf((best_r - min1) * inv_spread, 0.0f));
+    }
+}
+
 extern "C" int aniterm_features_tc_max_glyphs(void) { return MAX_GLYPHS; }
 
 extern "C" int aniterm_features_tc(const uint8_t *cur, const uint8_t *prev, const uint8_t *shown, const uint8_t *masks,
@@ -699,6 +948,13 @@ extern "C" int aniterm_features_tc(const uint8_t *cur, const uint8_t *prev, cons
     int padded = (glyphs + TILE - 1) / TILE * TILE;
     int err_stride = (padded % 32 == 0) ? (padded + 16) : padded;
     size_t smem_bytes = (size_t)TILE * err_stride * sizeof(float);
+    static size_t ftc_smem = 0;
+    if (smem_bytes > ftc_smem && smem_bytes > 32768) {
+        cudaError_t err = cudaFuncSetAttribute(features_tc_kernel,
+                                               cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_bytes);
+        if (err != cudaSuccess) return (int)err;
+        ftc_smem = smem_bytes;
+    }
 
     int cells = N * (H / CELL_H) * (W / CELL_W);
     int blocks = (cells + TILE - 1) / TILE;
@@ -717,6 +973,13 @@ extern "C" int aniterm_oklab_solve(const uint8_t *cur, const float *alpha_masks,
 
     int rmse_stride = ((glyphs + 31) / 32) * 32 + 1;
     size_t smem_bytes = (size_t)OKLAB_CELLS * rmse_stride * sizeof(float);
+    static size_t oklab_smem = 0;
+    if (smem_bytes > oklab_smem && smem_bytes > 24576) {
+        cudaError_t err = cudaFuncSetAttribute(oklab_solve_kernel,
+                                               cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_bytes);
+        if (err != cudaSuccess) return (int)err;
+        oklab_smem = smem_bytes;
+    }
     int cells = N * (H / CELL_H) * (W / CELL_W);
     int blocks = (cells + OKLAB_CELLS - 1) / OKLAB_CELLS;
     oklab_solve_kernel<<<blocks, OKLAB_THREADS, smem_bytes, stream>>>(cur, alpha_masks, a, b, c, inv_det, glyphs,
@@ -751,5 +1014,21 @@ extern "C" int aniterm_oklab_solve_tc(const uint8_t *cur, const half *masks_fp16
     oklab_solve_tc_kernel<<<blocks, WARPS * 32, smem_bytes, stream>>>(cur, masks_fp16, a, b, c, inv_det, glyphs,
                                                                       rmse_stride, relative, stats, errors_out,
                                                                       cells, H, W);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int aniterm_oklab_solve_tc_topk(const uint8_t *cur, const half *masks_fp16, const float *a, const float *b,
+                                           const float *c, const float *inv_det, const int64_t *prev_glyph, int glyphs,
+                                           uint16_t *topk_idx, half *topk_rel, float *stats, float *prev_rel,
+                                           int N, int H, int W, cudaStream_t stream) {
+    if (glyphs < 2 || glyphs > MAX_GLYPHS) return (int)cudaErrorInvalidValue;
+    if (N < 1 || H < CELL_H || W < CELL_W || H % CELL_H || W % CELL_W) return (int)cudaErrorInvalidValue;
+    if ((long long)N * H * W * 3 > INT_MAX) return (int)cudaErrorInvalidValue;
+
+    int cells = N * (H / CELL_H) * (W / CELL_W);
+    int blocks = (cells + TILE - 1) / TILE;
+    oklab_solve_tc_topk_kernel<<<blocks, WARPS * 32, 0, stream>>>(
+        cur, masks_fp16, a, b, c, inv_det, prev_glyph, glyphs,
+        topk_idx, topk_rel, stats, prev_rel, cells, H, W);
     return (int)cudaGetLastError();
 }
