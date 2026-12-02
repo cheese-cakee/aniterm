@@ -403,6 +403,27 @@ def test_v3_2_reranker_cuda_parity_save_load_and_stage1_pop_hold(tmp_path):
         p = dict(net_tr.named_parameters())[pname]
         assert p.grad is not None and p.grad.abs().sum() > 0, f"missing/zero grad on {pname}"
 
+    # 5. Stage-2 lattice RL backward on reranker net (guards against index-variable shadowing).
+    net_tr.zero_grad(set_to_none=True)
+    ref_tr = GlyphNetV3(
+        width=16, unet_width=24, pre_depth=1, unet_depth=1, post_depth=1,
+        use_film=False, use_rerank=True, rerank_dim=16,
+    ).cuda().eval()
+    ref_tr.load_state_dict(net_tr.state_dict())
+    ansi_tables = build_ansi_tables_for_masks(net_tr.masks.detach().cpu().numpy().reshape(-1, 12, 6))
+    Args.pop_reward = 0.35
+    Args.colour_anchor = 0.25
+    Args.kl = 0.25
+    Args.gamma = 0.9
+    Args.group = 2
+    Args.film_lambda = False
+    Args.fixed_lambda = 0.0
+    Args.hold = True
+    loss2, _ = stage2_lattice_rl_step(net_tr, ref_tr, clips, net_tr.masks, ansi_tables, np.random.default_rng(0), Args)
+    assert torch.isfinite(loss2)
+    loss2.backward()
+    assert net_tr.hold_head.weight.grad is not None and net_tr.rerank_out.weight.grad is not None
+
 
 def test_build_vq_font_roundtrip_coverage(tmp_path):
     """Verify tools/build_vq_font.py generates a valid monospace PUA TTF matching target alpha masks."""

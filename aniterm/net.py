@@ -826,8 +826,10 @@ def load_state_into(net, state, path="<state>"):
 
 
 def load_into(net, path, device):
-    """Load a checkpoint securely (weights_only=True); v1 checkpoints without hold_head keep its init."""
-    state = torch.load(path, map_location=device, weights_only=True)
+    """Load a checkpoint securely (.safetensors or weights_only=True .pt); v1 checkpoints without hold_head keep its init."""
+    from aniterm.weights import load_state_file, resolve_net_path
+
+    state = load_state_file(resolve_net_path(path), device=device)
     return load_state_into(net, state, path)
 
 
@@ -835,8 +837,10 @@ _LEGACY_743_WIDE_INDICES = (521, 522, 533, 534)  # U+25FD, U+25FE, U+2B1B, U+2B1
 
 
 def load_net(path, device="cuda"):
-    """Auto-detect v1/v2/v3 checkpoint in a single weights_only=True load and rebuild the matching network."""
-    state = torch.load(path, map_location="cpu", weights_only=True)
+    """Auto-detect v1/v2/v3 checkpoint (.safetensors, .pt, or release preset name) and rebuild the matching network."""
+    from aniterm.weights import load_state_file, resolve_net_path
+
+    state = load_state_file(resolve_net_path(path), device="cpu")
     ver = state_version(state)
     if ver == 3:
         if "masks" in state and state["masks"].shape[0] == 743 and N_GLYPHS == 739:

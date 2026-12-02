@@ -1,8 +1,25 @@
 [project]
 name = "aniterm"
-version = "0.0.1"
+version = "0.3.2"
+description = "Real-time neural terminal video renderer for anime (CUDA Tensor Cores + C ANSI DP + GlyphNet v3.2)"
+readme = "README.md"
 requires-python = ">=3.12"
-dependencies = ["numpy", "pillow", "torch", "opencv-python-headless", "lpips", "pyte"]
+dependencies = [
+    "numpy",
+    "pillow",
+    "torch",
+    "safetensors",
+    "opencv-python-headless",
+    "lpips",
+    "pyte",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "fonttools"]
+
+[project.scripts]
+aniterm = "aniterm.play:main"
+aniterm-weights = "aniterm.weights:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

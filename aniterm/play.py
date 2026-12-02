@@ -31,13 +31,14 @@ from aniterm.fast import GraphRenderer
 from aniterm.glyphs import CELL_H, CELL_W
 from aniterm.net import COLOUR_RANGE, NetRenderer, load_net, with_keep
 from aniterm.soft_render import glyph_masks
+from aniterm.weights import DEFAULT_PRESET, MODEL_PRESETS
 
 MIN_ROWS = 12
 ENTER = b"\x1b[?1049h\x1b[?25l\x1b[0m\x1b[2J"  # alternate screen, hide cursor, reset SGR, clear
 CLEAR = b"\x1b[0m\x1b[2J"
 SYNC_CLEAR = b"\x1b[?2026h\x1b[0m\x1b[2J\x1b[?2026l"
 LEAVE = b"\x1b[0m\x1b[?25h\x1b[?1049l"
-DEFAULT_NET = Path("runs/keep2_r0.1_kl0.5/net_6000.pt")  # 358 glyphs, keep bonus, pop reward 0.1
+DEFAULT_NET = DEFAULT_PRESET  # auto-downloads verified v32-sharp.safetensors from GitHub Releases into ~/.cache/aniterm
 PLAYER_LIBRARY = Path(__file__).with_name("_player.so")
 STDERR_MAX_BYTES = 8192
 
@@ -787,7 +788,8 @@ def play(args, rows, cols, top, left, fps, aspect=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("video", type=Path)
-    parser.add_argument("--net", type=Path, default=DEFAULT_NET)
+    parser.add_argument("--net", type=str, default=DEFAULT_NET,
+                        help=f"checkpoint path (.safetensors/.pt) or auto-downloaded preset {MODEL_PRESETS} (default: {DEFAULT_NET})")
     parser.add_argument("--start", type=float, default=0.0)
     parser.add_argument("--duration", type=float)
     parser.add_argument("--audio", action="store_true", help="play the soundtrack through ffplay")

@@ -569,16 +569,16 @@ def stage2_lattice_rl_step(net, ref_net, clips, masks, ansi_tables, rng, args):
             if prev_glyph is not None:
                 pg_safe = prev_glyph.clamp(min=0)
                 pg_rel = relative.gather(-1, pg_safe[..., None])
-                c_idx = torch.cat([top_idx, pg_safe[..., None]], dim=-1)
-                c_rel = torch.cat([top_rel, pg_rel], dim=-1)
-                c_valid = torch.ones_like(c_idx, dtype=torch.bool)
-                c_valid[..., -1] = (prev_glyph >= 0) & ~(top_idx == pg_safe[..., None]).any(dim=-1)
+                cand_idx = torch.cat([top_idx, pg_safe[..., None]], dim=-1)
+                cand_rel = torch.cat([top_rel, pg_rel], dim=-1)
+                cand_valid = torch.ones_like(cand_idx, dtype=torch.bool)
+                cand_valid[..., -1] = (prev_glyph >= 0) & ~(top_idx == pg_safe[..., None]).any(dim=-1)
             else:
-                c_idx, c_rel = top_idx, top_rel
-                c_valid = torch.ones_like(c_idx, dtype=torch.bool)
+                cand_idx, cand_rel = top_idx, top_rel
+                cand_valid = torch.ones_like(cand_idx, dtype=torch.bool)
             pol_logits = net.score_candidates(
-                cell_h, cell_out, err_mod, keep, c_idx, c_rel, prev_glyph=prev_glyph,
-            ).masked_fill(~c_valid, -1e9)
+                cell_h, cell_out, err_mod, keep, cand_idx, cand_rel, prev_glyph=prev_glyph,
+            ).masked_fill(~cand_valid, -1e9)
             policy = torch.distributions.Categorical(logits=pol_logits)
             if ref_net is not None and args.kl > 0:
                 with torch.no_grad():
@@ -588,18 +588,18 @@ def stage2_lattice_rl_step(net, ref_net, clips, masks, ansi_tables, rng, args):
                     )
                     rch, rco, rem, rk, _ = ref_net.forward_heads_sparse(rh)
                     ref_logits = ref_net.score_candidates(
-                        rch, rco, rem, rk, c_idx, c_rel, prev_glyph=prev_glyph,
-                    ).masked_fill(~c_valid, -1e9)
+                        rch, rco, rem, rk, cand_idx, cand_rel, prev_glyph=prev_glyph,
+                    ).masked_fill(~cand_valid, -1e9)
                 log_p = F.log_softmax(pol_logits, dim=-1)
                 log_q = F.log_softmax(ref_logits, dim=-1)
-                kl_sum = kl_sum + (log_p.exp() * (log_p - log_q).masked_fill(~c_valid, 0.0)).sum(-1).mean() / length
+                kl_sum = kl_sum + (log_p.exp() * (log_p - log_q).masked_fill(~cand_valid, 0.0)).sum(-1).mean() / length
             dy = int(rng.integers(3))
             dx = int(rng.integers(5))
             lat_mask = ((rr_grid % 3) == dy) & ((cc_grid % 5) == dx)
             greedy_pos = pol_logits.argmax(-1)
             sampled_pos = policy.sample()
             pos = torch.where(lat_mask[None], sampled_pos, greedy_pos)
-            glyph = c_idx.gather(-1, pos.unsqueeze(-1)).squeeze(-1)
+            glyph = cand_idx.gather(-1, pos.unsqueeze(-1)).squeeze(-1)
             log_prob = policy.log_prob(pos)
             if args.entropy > 0:
                 ent_sum = ent_sum + policy.entropy().mean() / length

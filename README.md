@@ -1,106 +1,222 @@
+<div align="center">
+
 # aniterm
 
-Real-time **neural terminal video renderer for anime** — combining a 414-glyph fractional-alpha Unicode 16 vocabulary, an exact perceptual Oklab least-squares solver, a compact temporal policy (`GlyphNet` v2, trained with RL + perceptual losses), FP16 Tensor-Core CUDA Graphs, and a C ANSI diff encoder.
+**Real-time neural terminal video renderer for anime** — combining perceptual Oklab least-squares on CUDA Tensor Cores, a nonlinear Top-32 shortlist reranker (`GlyphNetV3`), an AVX2 C ANSI encoder, and an optional learned `VQ-1024α` TrueType font at **222–445 fps** on a laptop GPU.
 
-- **Crisper than per-frame exact matching, 4× steadier on static scenes:** `v2_sota_sharp` beats the 414-glyph Oklab exact solver on held-out LPIPS (`0.1912` vs `0.1916`), while `v2_sota_steady` cuts static flicker **4×** (`0.021%` vs `0.083%`) and pops by **23%** with 4–5 digit `fp16 == fp32` parity.
-- **214 fps at 6 pt (`288×81`) / 639 fps at `160×45`** on a laptop **RTX 4050** via custom Ozaki FP16 WMMA Tensor-Core kernels, fused warp-per-cell argmax+solver, and CUDA Graphs.
-- **Zero graphics protocols:** pure UTF-8 text + 24-bit SGR truecolor ANSI escapes — works in stock truecolor terminals with Cascadia Mono (Windows Terminal 1.25+, etc.).
+[![Release](https://img.shields.io/github/v/release/cheese-cakee/aniterm?style=flat-square&color=blue)](https://github.com/cheese-cakee/aniterm/releases/tag/v3.2)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776ab?style=flat-square)](pyproject.toml)
+[![CUDA WMMA](https://img.shields.io/badge/CUDA-FP16%20WMMA%20%2B%20Graphs-76b900?style=flat-square)](csrc/)
+[![Weights: safetensors](https://img.shields.io/badge/weights-safetensors%20SHA--256-orange?style=flat-square)](aniterm/weights.py)
 
-## Pipeline
+[Quickstart](#quickstart) · [Visual Comparison](#visual-comparison) · [Benchmarks](#public-benchmarks-sol-levante-cc-by-40) · [Pretrained Weights](#pretrained-weights-v32) · [VQ-1024α Font](#custom-vq-1024α-font-2-lower-lpips) · [Architecture](#architecture--internals)
+
+<br>
+
+<img src="docs/media/sol_demo.gif" alt="aniterm v3.2 rendering Sol Levante (CC BY 4.0) at 288x81 in pure UTF-8 ANSI truecolor" width="760">
+
+<sub><i>Sol Levante</i> (CC BY 4.0) rendered in pure UTF-8 + 24-bit SGR truecolor ANSI by <code>aniterm v3.2</code> (stock 739 Cascadia Mono glyphs, zero Kitty/Sixel/image protocols).</sub>
+
+</div>
+
+---
+
+## Why aniterm?
+
+- **Stock-terminal SOTA sharpness + steadiness:** `v32-sharp` pairs a 739-glyph Unicode 16 Cascadia Mono fractional-alpha vocabulary with a CUDA bitonic Top-32 shortlist and a nonlinear warp-per-cell reranker (`0.1811` LPIPS / `0.7132` Edge F1 on *Sol Levante* `160×45`, beating v2 by `-0.0146` LPIPS). `v32-steady` adds Stage-2 RL pop/flicker polish, cutting static flicker **~2×** (`0.036%`) at `0.1835` LPIPS.
+- **222 fps at 6 pt (`288×81`) / 445 fps at `160×45` / 53.6 fps at 3 pt (`580×163`)** on a laptop **RTX 4050** via 3-term Ozaki FP16 WMMA Tensor-Core kernels, fused warp-per-cell reranking, ping-pong CUDA Graphs, and an AVX2 C ANSI diff encoder (`-42.7%` wire bytes via `canon_solid` + 4-state `\x1b[7m` reverse-video Viterbi DP).
+- **Zero-friction weights & optional `VQ-1024α` font:** first run automatically downloads SHA-256-verified `.safetensors` weights (`1.7 MiB`) from GitHub Releases into `~/.cache/aniterm`. Installing the companion `AnitermVQ1024.ttf` learned codebook font cuts LPIPS **in half** (`0.0923` @ `160×45`, `0.0854` @ `288×81`) while staying 100% pure text.
+
+---
+
+## Quickstart
+
+Requires Linux / WSL2, Python 3.12+, PyTorch (CUDA recommended, CPU fallback included), `gcc`, `nvcc`, `ffmpeg` / `ffplay`, and a truecolor terminal with a Unicode 16 font (e.g. Cascadia Mono in Windows Terminal 1.25+).
+
+```bash
+git clone https://github.com/cheese-cakee/aniterm.git && cd aniterm
+pip install -e .
+PATH=/usr/local/cuda/bin:$PATH TORCH_CUDA_ARCH_LIST=8.9 make all   # adjust arch for your GPU
+
+# Play any video live — auto-downloads verified v32-sharp.safetensors on first run
+aniterm /path/to/video.mp4 --perceptual --audio
+```
+
+Switch presets anytime — no manual downloads needed:
+
+```bash
+aniterm video.mp4 --net v32-steady --keep-bias 5.0 --perceptual --audio   # lower flicker & bytes
+aniterm video.mp4 --net vq1024-sharp --perceptual --audio                 # 2x sharper (with AnitermVQ1024.ttf)
+```
+
+---
+
+## Visual Comparison
+
+2×2 crop on held-out *Sol Levante* (`160×45` cells, fractional-alpha terminal rendering) with 2× eye/line-art zoom insets:
+
+<div align="center">
+<img src="docs/media/sol_comparison.png" alt="2x2 visual comparison of Source, Chafa, aniterm v3.2 stock Cascadia Mono 739a, and aniterm v3 VQ-1024a custom font on Sol Levante" width="840">
+</div>
+
+---
+
+## Public Benchmarks (*Sol Levante*, CC BY 4.0)
+
+Evaluated strictly on held-out non-credits frames of [*Sol Levante*](https://opencontent.netflix.com/) with fractional-alpha rendering and `tolerance=2` perceptual ANSI diffing. All public checkpoints are trained exclusively on CC-BY / public animation footage.
+
+### Quality at `160×45` (`960×540`, 384 held-out frames)
+
+| Model | Font / Vocab | LPIPS ↓ | Edge F1 ↑ | SSIM ↑ | Oklab ΔE ↓ | Pop % ↓ | Static Flk % ↓ | KB / frame ↓ |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `v2_sota_steady` | Stock 414α | 0.1957 | 0.7003 | 0.8609 | 0.01651 | **1.372** | **0.022** | **174.28** |
+| `v3.1` (`v3_s2_sharp`) | Stock 739α | 0.1865 | 0.7105 | **0.8658** | **0.01623** | 1.926 | 0.057 | 178.80 |
+| **`v32-steady`** (Stage-2 RL) | Stock 739α | 0.1835 | 0.7115 | 0.8655 | 0.01628 | 1.859 | 0.036 | 177.54 |
+| **`v32-sharp`** (default) | Stock 739α | **0.1811** | **0.7132** | 0.8650 | 0.01633 | 2.015 | 0.075 | 179.08 |
+| **`vq1024-sharp`** | **`AnitermVQ1024.ttf`** | **0.0923** | **0.7596** | **0.9115** | **0.01286** | 1.679 | **0.008** | 184.22 |
+
+### High-Density `288×81` (6 pt, `1728×972`, 120 held-out frames)
+
+| Model | Font / Vocab | LPIPS ↓ | Edge F1 ↑ | SSIM ↑ | Oklab ΔE ↓ | Static Flk % ↓ |
+|---|---|---:|---:|---:|---:|---:|
+| `v2_sota_steady` | Stock 414α | 0.1436 | 0.7230 | 0.9083 | 0.01181 | 0.002 |
+| `v3.1` (`v3_s2_sharp`) | Stock 739α | 0.1392 | 0.7323 | **0.9110** | **0.01159** | 0.001 |
+| **`v32-sharp`** | Stock 739α | **0.1363** | **0.7335** | 0.9104 | 0.01165 | 0.002 |
+| **`vq1024-sharp`** | **`AnitermVQ1024.ttf`** | **0.0854** | **0.7898** | **0.9278** | **0.01127** | 0.003 |
+
+### Inference Speed (RTX 4050 Laptop GPU)
+
+Interleaved A/B/B/A median `[IQR]` end-to-end GPU frame latency (`GraphRenderer(half=True)`, eager CUDA Graph replay; `fp16` matches `fp32` to `0.017/255` pixel MAE):
+
+| Terminal Grid | Canvas | `v3.1` (`mask_basis`) | **`v3.2` (`rerank`)** | **`v3.2` Throughput** |
+|---|---|---:|---:|---:|
+| `160×45` | `960×540` | `2.19 ms` `[2.12, 2.37]` | **`2.24 ms`** `[2.15, 2.31]` | **445 fps** |
+| `288×81` (6 pt) | `1728×972` | `4.39 ms` `[4.36, 4.44]` | **`4.50 ms`** `[4.48, 4.53]` | **222 fps** |
+| `580×163` (3 pt) | `3480×1956` | `18.31 ms` `[18.08, 18.37]` | **`18.64 ms`** `[18.47, 18.71]` | **53.6 fps** |
+
+> Adding the bitonic Top-32 shortlist + nonlinear warp-per-cell reranker adds **< 1.8% latency** (`+0.05 ms` at `160×45`, `+0.11 ms` at `288×81`) while delivering the largest perceptual quality jump on stock fonts.
+
+---
+
+## Pretrained Weights (`v3.2`)
+
+All release assets are hosted on [GitHub Releases `v3.2`](https://github.com/cheese-cakee/aniterm/releases/tag/v3.2) in zero-pickle `.safetensors` format, cached atomically in `~/.cache/aniterm` (override via `$ANITERM_CACHE_DIR` or `$XDG_CACHE_HOME`), and verified against pinned 64-hex SHA-256 digests in [`aniterm/weights.py`](aniterm/weights.py).
+
+| Preset | Asset | Size | Params | Best for |
+|---|---|---:|---:|---|
+| `v32-sharp` *(default)* | `aniterm_v32_rerank_sharp.safetensors` | 1.72 MiB | 370k | Maximum sharpness & line-art fidelity in stock Cascadia Mono |
+| `v32-steady` | `aniterm_v32_rerank_steady.safetensors` | 1.72 MiB | 370k | 2× lower static flicker & reduced pops (Stage-2 RL polished) |
+| `vq1024-sharp` | `aniterm_v3_vq1024_sharp.safetensors` | 1.73 MiB | 345k | Custom `AnitermVQ1024.ttf` font (`0.0923` LPIPS @ `160×45`) |
+| `vq1024-font` | `AnitermVQ1024.ttf` | 822 KiB | — | Monospace TrueType PUA font (`U+E000..U+E3FF`) for `vq1024-sharp` |
+
+```bash
+aniterm-weights --list                                # show presets & cache status
+aniterm-weights --download v32-sharp v32-steady       # pre-fetch for offline playback
+```
+
+---
+
+## Custom `VQ-1024α` Font (2× Lower LPIPS)
+
+Stock terminal fonts only cover fixed geometric mosaics. `AnitermVQ1024.ttf` compiles 1,024 learned `12×6` anime-stroke alpha masks into exact monospace TrueType contours (`600`-unit advance, `hmtx.lsb = xMin`, analytical coverage RMSE `0.0017`) mapped to Unicode Private Use Area `U+E000..U+E3FF`:
+
+1. **Download the font:**
+   ```bash
+   aniterm-weights --download vq1024-font
+   ```
+2. **Install it & configure fallback:**
+   - **Windows Terminal:** Right-click `~/.cache/aniterm/AnitermVQ1024.ttf` → **Install**, then set your profile font face in `settings.json` to:
+     ```json
+     "font": { "face": "Cascadia Mono, Aniterm VQ1024" }
+     ```
+   - **Linux:** Copy to `~/.local/share/fonts/`, run `fc-cache -fv`, and add `Aniterm VQ1024` as your terminal fallback font.
+3. **Play with the custom codebook:**
+   ```bash
+   aniterm video.mp4 --net vq1024-sharp --perceptual --audio
+   ```
+
+---
+
+## Architecture & Internals
+
+<details>
+<summary><strong>End-to-end pipeline &amp; CUDA/C hot paths</strong></summary>
 
 ```text
 FFmpeg rawvideo ──▶ C pthread DecoderReader (zero-copy double buffer, pipe backpressure)
                         │
                         ▼
-               FP16 WMMA Oklab Solver (3-term Ozaki split, 414 fractional-alpha glyphs)
+               FP16 WMMA Oklab Solver (3-term Ozaki split, 739α / 1024α glyphs)
+               + 2-per-64-bucket Warp Bitonic Top-32 Shortlist (100% Top-1, 99.49% Top-12 recall)
                         │
                         ▼
-               GlyphNet v2 (ConvNeXt + ConvGRU + mask-basis head + Oklab colour MLP, CUDA Graph)
+               GlyphNetV3 (DWConvGRU + 2× U-Net + motion align + 3-feature nonlinear shortlist reranker)
+               + Fused Warp-per-Cell pick_oklab_rerank_kernel inside Ping-Pong CUDA Graphs
                         │
                         ▼
-               C ANSI Diff Encoder (ECMA-48 shortest moves, row Viterbi, REP, redmean tol, ?2026 sync)
+               AVX2 C ANSI Diff Encoder (canon_solid, 4-state 7m/27m DP, REP, redmean tol, ?2026 sync)
                         │
                         ▼
-               Truecolor Terminal (24 fps locked, SIGWINCH refit, optional ffplay audio)
+               Truecolor Terminal (24 fps locked, SIGWINCH live refit, optional ffplay audio)
 ```
 
-## Architecture
+- **Vocabulary & Solver (`aniterm/glyphs.py`, `aniterm/oklab.py`, `csrc/features_tc.cu`):** 739 single-width (`wcwidth == 1`) Cascadia Mono Unicode 16 glyphs (excluding `East_Asian_Width` wide/emoji codepoints) rasterized at `20×` supersampling and solved in exact IEC sRGB ↔ Oklab space via 3-term Ozaki FP16 WMMA Tensor Cores (`err_max = 1.53e-7`), emitting an exact warp-sorted Top-32 shortlist per cell.
+- **Neural Policy (`aniterm/net.py`, `csrc/glyph_kernels.cu`):** `GlyphNetV3` (`370k` params) combines a strided pixel encoder, 2× U-Net context fusion, `DWConvGRU` temporal memory, bounded `keep` gating, and a nonlinear 3-feature shortlist reranker (`c_proj(context) ⊙ mask_emb + rel_err + fg/bg Oklab`) evaluated in registers inside `pick_oklab_rerank_kernel` and replayed via ping-pong CUDA Graphs (`aniterm/fast.py`).
+- **C ANSI Diff Encoder (`csrc/ansi.c`, `aniterm/ansi.py`):** canonicalizes near-flat cells (`canon_solid`), runs a 4-state `\x1b[7m` / `\x1b[27m` reverse-video + complement Viterbi DP per row (`-42.7%` wire bytes), compresses runs with ECMA-48 `REP`, applies integer redmean perceptual tolerance, uses AVX2 + lookup tables for SGR formatting, and brackets frames in synchronized updates (`\x1b[?2026h ... \x1b[0m\x1b[?2026l`).
+- **Live Player (`csrc/player.c`, `aniterm/play.py`):** POSIX pthread double-buffered `DecoderReader`, non-blocking latest-frame PTY writer (slow terminals skip cleanly instead of building latency), live `SIGWINCH` resize refitting, and optional `ffplay` audio sync.
 
-- **414-glyph Cascadia Mono vocabulary** (`aniterm/glyphs.py`, `aniterm/oklab.py`, `tools/extract_mosaic_masks.py`): 76 base block/sextant/quadrant glyphs + 338 Unicode 16 octants, diagonal wedges, hourglasses, eighth-blocks, thin lines, and shades, rasterized with `20×` supersampled fractional alpha masks and solved in exact IEC sRGB ↔ Oklab space.
-- **Neural temporal policy** (`aniterm/net.py`, `aniterm/train.py`): `GlyphNet` v2 (`width=64, depth=4`, `322k` params) with a strided 2D pixel encoder, 4 ConvNeXt blocks, a `ConvGRU` state, a rank-16 SVD mask-basis glyph head, bounded temporal `keep`, and chosen-glyph Oklab color refinement trained via RLOO GRPO (with frozen KL anchor) + pathwise Oklab/Sobel/VGG color loss.
-- **CUDA & C hot paths** (`csrc/`):
-  - `csrc/features_tc.cu` + `csrc/glyph_kernels.cu`: 16×16×16 FP16 WMMA Tensor-Core Oklab solver (`err_max = 1.53e-7`), fused `pixel_enc0` WMMA frontend, and in-register `pick_oklab_fused` captured inside ping-pong CUDA Graphs (`aniterm/fast.py`).
-  - `csrc/ansi.c`: C ANSI diff encoder + parser with shortest ECMA-48 cursor moves, 2-state row Viterbi complement DP, `REP` run compression, integer redmean perceptual tolerance, and SGR reset inside synchronized updates (`\x1b[?2026h ... \x1b[0m\x1b[?2026l`).
-  - `csrc/player.c`: POSIX pthread double-buffered `DecoderReader` with backpressure (`drop_old=0`) and live `SIGWINCH` terminal refitting (`aniterm/play.py`).
+</details>
 
-## Public Benchmark (*Sol Levante*, CC BY 4.0)
-
-Evaluated on 384 held-out frames of [*Sol Levante*](https://opencontent.netflix.com/) at `160×45` (`960×540`), fractional-alpha terminal rendering, `tolerance=2` perceptual ANSI diff. Training and validation use only the non-credits animation splits of *Sol Levante*.
-
-| Method | LPIPS ↓ | Edge F1 ↑ | SSIM ↑ | Oklab ΔE ↓ | Pop % ↓ | Static Drift ↓ | Static Flicker % ↓ | Fast Err ↓ | tOF ↓ | B/cell ↓ |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `exact_srgb` (binary sRGB) | 0.2188 | 0.6934 | 0.8582 | 0.01654 | 1.109 | 0.4764 | 0.055 | 2.0190 | 4.7124 | 27.005 |
-| `exact` (414α Oklab) | 0.1916 | 0.7027 | 0.8636 | 0.01602 | 1.376 | 0.4710 | 0.083 | 1.8692 | 4.7554 | 28.041 |
-| `hysteresis` (414α Oklab) | 0.2482 | 0.6781 | 0.8401 | 0.01738 | 1.072 | 0.3621 | 0.033 | 2.0642 | 4.8488 | 26.130 |
-| `ema_exact` (414α Oklab) | 0.1931 | 0.7023 | 0.8631 | 0.01628 | 1.143 | 0.4005 | 0.076 | 2.0956 | 4.6536 | 27.794 |
-| **`v2_sota_steady`** (`net_2000`, fp16) | 0.1920 | 0.7005 | 0.8623 | 0.01612 | **1.056** | **0.3892** | **0.021** | 1.9299 | **4.7266** | **27.191** |
-| **`v2_sota_sharp`** (`net_2000`, fp16) | **0.1912** | **0.7022** | **0.8633** | **0.01604** | 1.185 | 0.4057 | 0.025 | **1.8933** | 4.7292 | 27.358 |
-| **`v2_sota_balanced`** (`net_2000`, fp16) | 0.1914 | 0.7017 | 0.8629 | 0.01607 | 1.155 | 0.3896 | 0.025 | 1.9062 | 4.7304 | 27.211 |
-
-`GraphRenderer(half=True)` matches `NetRenderer(fp32)` to 4–5 significant digits across all metrics (`0.1920` LPIPS / `0.7005` F1 / `0.8623` SSIM / `0.01612` ΔE).
-
-## Inference Speed (RTX 4050 Laptop GPU)
-
-Interleaved A/B/B/A median `[IQR]` latency over 50 held-out *Sol Levante* frames (`GlyphNet` v2 `width=64, depth=4`):
-
-| Terminal Grid | Canvas | `GraphRenderer(half=True)` | `+ compile=True` |
-|---|---|---:|---:|
-| `160×45` | `960×540` | `2.83 ms` (`353 fps`) | **`1.56 ms` (`639 fps`)** |
-| `288×81` (6 pt) | `1728×972` | `6.53 ms` (`153 fps`) | **`4.68 ms` (`214 fps`)** |
-| `580×163` (3 pt) | `3480×1956` | `29.25 ms` (`34.2 fps`) | **`20.07 ms` (`49.8 fps`)** |
-
-## Quickstart (Linux / WSL2)
-
-Requirements: Python 3.11+, PyTorch with CUDA (CPU fallback included), `gcc`, `nvcc` (for CUDA kernels), `ffmpeg` / `ffplay`, and a truecolor terminal with Cascadia Mono (Unicode 16 octants & wedges).
+<details>
+<summary><strong>CLI reference, benchmarking &amp; testing</strong></summary>
 
 ```bash
-# Install Python dependencies
+# Live playback options
+aniterm video.mp4 \
+  --net v32-sharp \         # preset (v32-sharp, v32-steady, vq1024-sharp) or local .safetensors/.pt
+  --perceptual \            # integer redmean perceptual tolerance
+  --tolerance 2 \           # colour reuse threshold (0-255)
+  --keep-bias 0.0 \         # monotonic sharp <-> steady dial (try 3.0..5.0 for calmer scenes)
+  --compile \               # optional torch.compile backbone for extra FPS
+  --audio                   # synchronized soundtrack via ffplay
+
+# Run the full parity, CUDA, encoder, player & weights test suite
 pip install -e ".[dev]"
-
-# Build all 4 C / CUDA shared libraries (adjust TORCH_CUDA_ARCH_LIST for your GPU)
-PATH=/usr/local/cuda/bin:$PATH TORCH_CUDA_ARCH_LIST=8.9 make all
-
-# Run the full test suite (215 tests, C/CUDA parity against pure-Python oracles)
 pytest -q
 
-# Play any video live in your terminal
-python -m aniterm.play /path/to/video.mp4 --net path/to/net.pt --perceptual --tolerance 2 --audio
-
 # Benchmark inference & C ANSI encoding latency (interleaved median + IQR)
-python -m aniterm.bench --net path/to/net.pt --compile
+python -m aniterm.bench --net v32-sharp
 
 # Evaluate against algorithmic & CLI baselines (exact, hysteresis, ema_exact, chafa, timg, notcurses)
-python -m aniterm.harness clips.json --net path/to/net.pt --fp16 --no-video
+python -m aniterm.harness clips.json --net v32-sharp --fp16 --no-video
+
+# Build a custom monospace PUA TTF from any (N, 12, 6) fractional-alpha codebook
+python tools/build_vq_font.py --masks codebook.npz --out AnitermVQ1024.ttf
 ```
 
-## Repository Layout
+</details>
+
+<details>
+<summary><strong>Repository layout</strong></summary>
 
 | Path | Role |
 |---|---|
-| `aniterm/glyphs.py`, `aniterm/oklab.py` | 414-glyph fractional-alpha vocabulary & exact sRGB ↔ Oklab LS solver |
-| `aniterm/net.py`, `aniterm/train.py` | `GlyphNet` v2 architecture, RLOO GRPO + pathwise perceptual training |
-| `aniterm/fast.py`, `csrc/features_tc.cu`, `csrc/glyph_kernels.cu` | FP16 WMMA Tensor-Core Oklab solver, fused pick, CUDA Graph replay |
-| `aniterm/ansi.py`, `csrc/ansi.c` | C ANSI diff encoder (Viterbi, REP, redmean tol) + Python oracle |
-| `aniterm/play.py`, `csrc/player.c` | Live terminal player, C pthread `DecoderReader`, `SIGWINCH` refit |
-| `aniterm/harness.py`, `aniterm/metrics.py`, `aniterm/ab.py` | 14-metric video eval harness, rival baselines, blind A/B player |
-| `tests/` | 215 parity, metric, encoder, player, CUDA, and training tests |
+| `aniterm/glyphs.py`, `aniterm/oklab.py` | 739-glyph fractional-alpha vocabulary & exact IEC sRGB ↔ Oklab LS solver |
+| `aniterm/net.py`, `aniterm/train_v3.py` | `GlyphNetV3` architecture, Stage-1 STE perceptual training & Stage-2 lattice RL |
+| `aniterm/weights.py` | Zero-dep GitHub Releases `.safetensors` fetcher, SHA-256 verification & XDG cache |
+| `aniterm/fast.py`, `csrc/features_tc.cu`, `csrc/glyph_kernels.cu` | FP16 WMMA Oklab solver, bitonic Top-32, fused `pick_oklab_rerank`, CUDA Graphs |
+| `aniterm/ansi.py`, `csrc/ansi.c` | AVX2 C ANSI diff encoder (`canon_solid`, 4-state `7m/27m` DP, `REP`) + Python oracle |
+| `aniterm/play.py`, `csrc/player.c` | Live terminal player, pthread `DecoderReader`, `SIGWINCH` refit, `ffplay` audio |
+| `aniterm/harness.py`, `aniterm/metrics.py`, `aniterm/bench.py` | 14-metric video eval harness, CLI rivals, interleaved latency benchmarks |
+| `tools/build_vq_font.py` | Vectorized contour compiler for custom monospace PUA TrueType fonts |
+| `tests/` | 231 unit, C/CUDA parity, encoder, player, training & weight-fetcher tests |
 
-## Current Limits & Roadmap (v3)
+</details>
 
-- **Font support:** Full 414-glyph fidelity requires a font covering Unicode 16 Legacy Computing octants and diagonal wedges (e.g. Cascadia Mono in Windows Terminal 1.25+).
-- **Terminal PTY bandwidth at 3 pt (`580×163`):** At 24 fps, `tol=2` diff streams reach `~16.5 MB/s`; v3 will canonicalize flat `fg ≈ bg` cells to space + add a 4-state `\x1b[7m` reverse-video Viterbi DP (`-46%` to `-58%` wire bytes) plus AVX2/`U8Lut` encoding to lock 3 pt at 24+ fps.
-- **Single-film v2 training & perceptual ceiling:** v2 was trained solely on ~171 s of *Sol Levante* and uses cell-local Oklab MSE as its glyph prior; v3 introduces an expanded 743-glyph Cascadia Mono vocabulary, `GlyphNetV3` (`DWConvGRU` + 2× U-Net + motion alignment, `0.53×` FLOPs), Stage-1 multi-cell differentiable STE perceptual training, Stage-2 strided-lattice RL with live FiLM rate control (`λ`), and multi-film CC-BY training data.
+---
 
-## Attribution
+## Attribution & License
 
-Public training and benchmark footage uses [*Sol Levante*](https://opencontent.netflix.com/) by Netflix / Production I.G., licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+- Code is released under the [MIT License](LICENSE).
+- Public demo media, training splits, and benchmark footage use [*Sol Levante*](https://opencontent.netflix.com/) by Netflix / Production I.G., licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
