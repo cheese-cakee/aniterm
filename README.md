@@ -5,6 +5,7 @@
 **Real-time neural terminal video renderer for anime** — combining perceptual Oklab least-squares on CUDA Tensor Cores, a nonlinear Top-32 shortlist reranker trained with 2-stage STE + RL (`GlyphNetV3`), an AVX2 C ANSI encoder, and an optional learned `VQ-1024α` TrueType font at **222–445 fps** on a laptop GPU.
 
 [![Release](https://img.shields.io/github/v/release/cheese-cakee/aniterm?style=flat-square&color=blue)](https://github.com/cheese-cakee/aniterm/releases/tag/v3.2)
+[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-cheese--cakee%2Faniterm-ffd21e?style=flat-square)](https://huggingface.co/cheese-cakee/aniterm)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776ab?style=flat-square)](pyproject.toml)
 [![CUDA WMMA](https://img.shields.io/badge/CUDA-FP16%20WMMA%20%2B%20Graphs-76b900?style=flat-square)](csrc/)
@@ -98,7 +99,7 @@ Interleaved A/B/B/A median `[IQR]` end-to-end GPU frame latency (`GraphRenderer(
 
 ## Pretrained Weights (`v3.2`)
 
-All release assets are hosted on [GitHub Releases `v3.2`](https://github.com/cheese-cakee/aniterm/releases/tag/v3.2) in zero-pickle `.safetensors` format, cached atomically in `~/.cache/aniterm` (override via `$ANITERM_CACHE_DIR` or `$XDG_CACHE_HOME`), and verified against pinned 64-hex SHA-256 digests in [`aniterm/weights.py`](aniterm/weights.py).
+All release assets are hosted on [GitHub Releases `v3.2`](https://github.com/cheese-cakee/aniterm/releases/tag/v3.2) and mirrored on [**Hugging Face (`cheese-cakee/aniterm`)**](https://huggingface.co/cheese-cakee/aniterm) in zero-pickle `.safetensors` format, cached atomically in `~/.cache/aniterm` (override via `$ANITERM_CACHE_DIR` or `$XDG_CACHE_HOME`), and verified against pinned 64-hex SHA-256 digests in [`aniterm/weights.py`](aniterm/weights.py).
 
 | Preset | Asset | Size | Params | Role |
 |---|---|---:|---:|---|
