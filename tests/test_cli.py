@@ -122,8 +122,8 @@ def test_brand_svg_banners_obey_github_hf_rules():
         p = root / name
         txt = p.read_text(encoding="utf-8")
         el = ET.fromstring(txt)
-        assert el.attrib.get("viewBox") == "0 0 840 180"
-        assert el.attrib.get("width") == "840" and el.attrib.get("height") == "180"
+        assert el.attrib.get("viewBox") == "0 0 520 96"
+        assert el.attrib.get("width") == "520" and el.attrib.get("height") == "96"
         assert "<text" not in txt and "<style" not in txt and "<foreignObject" not in txt
 
 
