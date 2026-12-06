@@ -691,11 +691,11 @@ class Tally:
         }
 
 
-def _make_ema_renderer():
+def _make_ema_renderer(device="cuda"):
     for attr in ("EmaExactRenderer", "ema_exact_cells"):
         entry = getattr(baselines, attr, None)
         if entry is not None:
-            return entry() if isinstance(entry, type) else entry
+            return entry(device=device) if isinstance(entry, type) else entry
     return None
 
 
@@ -718,7 +718,7 @@ def validate(net, clips, device, baseline_cache=None):
             renderers["exact"] = lambda f: exact_oklab_cells(f, device=device)
             renderers["hysteresis"] = HysteresisRenderer(HYSTERESIS_TOL, device=device)
             if has_ema:
-                renderers["ema_exact"] = _make_ema_renderer()
+                renderers["ema_exact"] = _make_ema_renderer(device=device)
 
         prev = {name: None for name in names}
         screen = None
