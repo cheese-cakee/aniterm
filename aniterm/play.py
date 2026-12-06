@@ -25,8 +25,7 @@ import numpy as np
 import torch
 
 from aniterm.ansi import DiffWriter, tables_for_net
-from aniterm.baselines import to_uint8
-from aniterm.cells import Cells, render
+from aniterm.cells import Cells, render, to_uint8
 from aniterm.controls import KeyReader, format_hud_bytes
 from aniterm.fast import GraphRenderer
 from aniterm.glyphs import CELL_H, CELL_W
@@ -243,6 +242,11 @@ class CpuRenderer:
         if self.version >= 2:
             self.net_renderer.reset()
 
+    def set_keep_bias(self, keep_bias):
+        self.keep_bias = float(keep_bias)
+        if self.version >= 2:
+            self.net_renderer.set_keep_bias(self.keep_bias)
+
     def _cells_to_shown_flat(self, cells):
         rows, cols = cells.glyph.shape
         n_cells = rows * cols
@@ -365,10 +369,55 @@ class CpuRenderer:
             return cells
 
 
+def cuda_kernels_built():
+    """Return True when both compiled CUDA shared libraries (_glyph_kernels.so & _features_tc.so) exist."""
+    from aniterm import fast as fast_mod
+    from aniterm import features_tc as tc_mod
+
+    return fast_mod.KERNEL_LIBRARY.is_file() and tc_mod.KERNEL_LIBRARY.is_file()
+
+
+class TorchRendererAdapter:
+    """Thin staging-buffer adapter around NetRenderer for CUDA-without-nvcc fallback."""
+
+    def __init__(self, net, lam=0.0, keep_bias=0.0):
+        self.net = net
+        self.net_renderer = NetRenderer(net, lam=lam, keep_bias=keep_bias)
+        self.staging = None
+
+    def staging_buffer(self, shape):
+        shape = tuple(shape)
+        if self.staging is None or tuple(self.staging.shape) != shape:
+            self.staging = torch.empty(shape, dtype=torch.uint8)
+        return self.staging
+
+    def reset(self):
+        self.net_renderer.reset()
+
+    def set_keep_bias(self, keep_bias):
+        self.net_renderer.set_keep_bias(keep_bias)
+
+    def set_lambda(self, lam):
+        self.net_renderer.set_lambda(lam)
+
+    def sync_shown(self, shown_cells):
+        self.net_renderer.sync_shown(shown_cells)
+
+    def render_staged(self):
+        return self.net_renderer(self.staging.numpy())
+
+
 def make_renderer(net_path, compile=False, lam=0.0, keep_bias=0.0, offline=False):
-    """The fp16 CUDA-graph renderer when a GPU is present; otherwise the CPU renderer."""
+    """The fp16 CUDA-graph renderer when CUDA + kernels are present; PyTorch CUDA or CPU fallback otherwise."""
     if torch.cuda.is_available():
-        return GraphRenderer(load_net(net_path, offline=offline), half=True, compile=compile, lam=lam, keep_bias=keep_bias)
+        net = load_net(net_path, offline=offline)
+        if cuda_kernels_built():
+            return GraphRenderer(net, half=True, compile=compile, lam=lam, keep_bias=keep_bias)
+        print(
+            "[aniterm] CUDA kernels not built; using slower PyTorch CUDA fallback (run `make cuda` for 200+ fps).",
+            file=sys.stderr,
+        )
+        return TorchRendererAdapter(net, lam=lam, keep_bias=keep_bias)
     print("no CUDA GPU: rendering on the CPU, so expect a low frame rate; a smaller window helps", file=sys.stderr)
     return CpuRenderer(load_net(net_path, device="cpu", offline=offline), lam=lam, keep_bias=keep_bias)
 
@@ -683,7 +732,11 @@ def play(args, rows, cols, top, left, fps, aspect=None):
             sound = None
 
     def _respawn_media(target_pos_s, with_audio=True):
-        nonlocal video, stderr_drain, reader, sound, segment_start, segment_base_index, segment_media_start, media_pos_s, play_chunk_start
+        nonlocal video, stderr_drain, reader, sound, segment_start, segment_base_index, segment_media_start, media_pos_s
+        nonlocal active_play_s, play_chunk_start
+        if play_chunk_start is not None:
+            active_play_s += time.perf_counter() - play_chunk_start
+            play_chunk_start = None
         target_pos_s = max(0.0, float(target_pos_s))
         _stop_media(stop_audio=True)
         renderer.reset()
@@ -707,7 +760,7 @@ def play(args, rows, cols, top, left, fps, aspect=None):
         audio_spawn = (t_after - t_before) if sound is not None else 0.0
         segment_start = t_after + av_offset_s - audio_spawn
         segment_base_index = 0
-        play_chunk_start = t_after
+        play_chunk_start = None if paused else t_after
 
     def _handle_actions(actions):
         nonlocal paused, muted, step_once, user_quit, show_hud, show_help, keep_bias, av_offset_s
@@ -902,6 +955,10 @@ def play(args, rows, cols, top, left, fps, aspect=None):
                         output.start()
                     else:
                         output.repaint.set()
+                    if paused:
+                        # Redraw frozen frame + HUD immediately after resize or SIGCONT while paused.
+                        step_once = True
+                        output.refresh_hud()
 
             acts = key_reader.poll(0.02 if (paused and not step_once) else 0.0)
             if acts:
@@ -954,6 +1011,7 @@ def play(args, rows, cols, top, left, fps, aspect=None):
                 if now > due + 1.0 / fps:
                     late += 1
                     continue
+                restarted = False
                 if now < due:
                     while not winch_pending and not user_quit:
                         rem = due - time.perf_counter()
@@ -961,10 +1019,11 @@ def play(args, rows, cols, top, left, fps, aspect=None):
                             break
                         acts = key_reader.poll(min(rem, 0.02))
                         if acts and _handle_actions(acts):
+                            restarted = True
                             break
                         if not key_reader.active:
                             time.sleep(min(rem, 0.02))
-                if winch_pending or user_quit or (paused and not step_once):
+                if winch_pending or user_quit or restarted or (paused and not step_once):
                     continue
             else:
                 step_once = False

@@ -57,3 +57,36 @@ def test_format_hud_bytes_clamped_and_sync_ready():
 
     hlp = format_hud_bytes(40, 120, grid_rows=36, grid_cols=120, show_help=True).decode("utf-8")
     assert "[Space] Pause" in hlp and "[<-/->] Seek" in hlp
+
+
+def test_cpu_renderer_and_cuda_without_nvcc_fallback(monkeypatch):
+    import numpy as np
+    import torch
+    from aniterm import play as play_mod
+    from aniterm.net import GlyphNetV3
+
+    tiny = GlyphNetV3(width=8, unet_width=8, pre_depth=1, unet_depth=1, post_depth=1, use_film=False).eval()
+    cpu_r = play_mod.CpuRenderer(tiny, keep_bias=0.5)
+    cpu_r.set_keep_bias(3.0)
+    assert cpu_r.keep_bias == 3.0 and cpu_r.net_renderer.keep_bias == 3.0
+
+    # CUDA available without compiled CUDA .so kernels -> clean TorchRendererAdapter fallback.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(play_mod, "cuda_kernels_built", lambda: False)
+    monkeypatch.setattr(play_mod, "load_net", lambda *a, **k: tiny)
+    r = play_mod.make_renderer("v3.2", keep_bias=1.5)
+    assert isinstance(r, play_mod.TorchRendererAdapter)
+    buf = r.staging_buffer((24, 18, 3))
+    buf.copy_(torch.from_numpy(np.zeros((24, 18, 3), dtype=np.uint8)))
+    cells = r.render_staged()
+    assert cells.glyph.shape == (2, 3)
+    r.set_keep_bias(4.0)
+    assert r.net_renderer.keep_bias == 4.0
+
+
+def test_bench_load_frames_falls_back_to_procedural(monkeypatch):
+    from aniterm import bench as bench_mod
+
+    monkeypatch.setattr(bench_mod, "load_frames", lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("no sol")))
+    frames = bench_mod.load_bench_frames(16, 8, 4)
+    assert frames.shape == (4, 96, 96, 3) and frames.dtype.name == "uint8"

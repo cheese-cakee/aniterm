@@ -113,7 +113,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--v3-dir", type=Path, default=Path("runs/vast_2026-11-30/runs_v3"))
     p.add_argument("--out", type=Path, default=Path("runs/vast_2026-11-30/eval_summary.json"))
-    p.add_argument("--include-private", action="store_true")
+    p.add_argument("--extra-clips", type=Path, default=None, help="Optional local clips JSON for extra evaluation")
     p.add_argument("--bench-4050", action="store_true")
     args = p.parse_args()
 
@@ -176,20 +176,18 @@ def main():
             print(f"  {name:24s} | LPIPS={sc['lpips_alex']:.4f} F1={sc['edge_f1']:.4f} SSIM={sc['ssim']:.4f} "
                   f"dE={sc['oklab_de']:.5f} pop={sc['pop_pct']:.3f}% KB/f={sc['kb_per_frame']:.1f}", flush=True)
 
-    # 3. Local-only unseen commercial anime suite (NEVER uploaded)
-    if args.include_private:
-        priv_specs = [
-            ("solo_a", Path("data/private/solo_leveling_s2e12_jinwoo_vs_ant_king.mkv"), 120, 120),
-            ("solo_b", Path("data/private/solo_leveling_s2e12_jinwoo_vs_ant_king.mkv"), 540, 120),
-            ("jjk_specialz", Path("data/private/jjk_s2_op_specialz.mkv"), 20, 120),
-            ("mob_s2_op", Path("data/private/mob_psycho_100_s2_op_99_9.mkv"), 20, 120),
-            ("dandadan_op", Path("data/private/dandadan_s1_op_otonoke.mkv"), 20, 120),
-        ]
-        for cname, cpath, ss, nf in priv_specs:
+    # 3. Optional local extra clips JSON (e.g. {"clip_name": {"path": "...", "start": 20, "frames": 120}})
+    extra_clips_path = getattr(args, "extra_clips", None)
+    if extra_clips_path and Path(extra_clips_path).is_file():
+        extra_specs = json.loads(Path(extra_clips_path).read_text())
+        for cname, spec in extra_specs.items():
+            cpath = Path(spec["path"]).expanduser()
             if not cpath.exists():
                 continue
+            ss = float(spec.get("start", 0))
+            nf = int(spec.get("frames", 120))
             clip = decode_video_clip(cpath, ss, nf, 960, 540)
-            print(f"\n=== Local-Only Private {cname} 160x45 ({len(clip)}f) ===", flush=True)
+            print(f"\n=== Local Extra Clip {cname} 160x45 ({len(clip)}f) ===", flush=True)
             results["private"][cname] = {}
             for name, mk, mnp, is_pua, _ in models:
                 if name in ("exact_743", "v3_s2_film_lam0.15", "v3_s2_film_lam0.40", "v3_vq1024_film_lam0.20"):

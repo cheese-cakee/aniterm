@@ -21,12 +21,19 @@ from fontTools.pens.svgPathPen import SVGPathPen
 ROOT = Path(__file__).resolve().parent.parent
 MEDIA = ROOT / "docs" / "media"
 
+def _win_user_fonts(filename):
+    users = Path("/mnt/c/Users")
+    if not users.is_dir():
+        return []
+    return sorted(users.glob(f"*/AppData/Local/Microsoft/Windows/Fonts/{filename}"))
+
+
 WORDMARK_FONT_CANDIDATES = [
-    Path("/mnt/c/Users/lenovo/AppData/Local/Microsoft/Windows/Fonts/SF-Mono-Heavy.otf"),
+    *_win_user_fonts("SF-Mono-Heavy.otf"),
     Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"),
 ]
 SUB_FONT_CANDIDATES = [
-    Path("/mnt/c/Users/lenovo/AppData/Local/Microsoft/Windows/Fonts/SF-Mono-Semibold.otf"),
+    *_win_user_fonts("SF-Mono-Semibold.otf"),
     Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"),
 ]
 UI_BOLD_CANDIDATES = [

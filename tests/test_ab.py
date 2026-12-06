@@ -208,7 +208,7 @@ def test_net_frames_v2_and_v1_358_cuda_graph_roundtrip(tmp_path):
 
 
 def test_real_v2_checkpoint_ab_roundtrip_and_audit(tmp_path):
-    ckpt = Path("/mnt/c/Users/lenovo/PersonalProjects/aniterm") / DEFAULT_NET
+    ckpt = Path(__file__).resolve().parent.parent / DEFAULT_NET
     if not ckpt.exists():
         pytest.skip("v2 checkpoint not present on disk")
     frames = [render(random_cells(rows=2, cols=3, seed=s), alpha=True) for s in (5, 6)]

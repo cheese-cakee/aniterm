@@ -172,7 +172,7 @@ def test_load_net_handles_v2_and_synthetic_v1(tmp_path):
 
 
 def test_load_net_loads_real_v1_checkpoint_if_present():
-    ckpt = Path("/mnt/c/Users/lenovo/PersonalProjects/aniterm/runs/keep2_r0.1_kl0.5/net_6000.pt")
+    ckpt = Path(__file__).resolve().parent.parent / "runs/keep2_r0.1_kl0.5/net_6000.pt"
     if not ckpt.exists():
         pytest.skip("v1 checkpoint not present on disk")
     net = load_net(ckpt, device="cpu")

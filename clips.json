@@ -1,22 +1,14 @@
 {
-  "solo_a_dark_combat": {
-    "path": "data/private/solo_leveling_s2e12_jinwoo_vs_ant_king.mkv",
-    "start": 273, "duration": 10, "fps": 23.976,
-    "ignore": [[0, 0, 288, 64], [768, 508, 960, 540]]
+  "sol_levante_held_out_a": {
+    "path": "~/datasets/aniterm/raw/SolLevante_SDR_UHD_24fps.mov",
+    "start": 86,
+    "duration": 8,
+    "fps": 24.0
   },
-  "solo_b_beam_burst": {
-    "path": "data/private/solo_leveling_s2e12_jinwoo_vs_ant_king.mkv",
-    "start": 357, "duration": 10, "fps": 23.976,
-    "ignore": [[0, 0, 288, 64], [768, 508, 960, 540]]
-  },
-  "solo_c_glow_closeup": {
-    "path": "data/private/solo_leveling_s2e12_jinwoo_vs_ant_king.mkv",
-    "start": 531, "duration": 10, "fps": 23.976,
-    "ignore": [[0, 0, 288, 64], [768, 508, 960, 540]]
-  },
-  "solo_d_held_ui": {
-    "path": "data/private/solo_leveling_s2e12_jinwoo_vs_ant_king.mkv",
-    "start": 199, "duration": 10, "fps": 23.976,
-    "ignore": [[0, 0, 288, 64], [768, 508, 960, 540]]
+  "sol_levante_held_out_b": {
+    "path": "~/datasets/aniterm/raw/SolLevante_SDR_UHD_24fps.mov",
+    "start": 94,
+    "duration": 8,
+    "fps": 24.0
   }
 }

@@ -23,6 +23,11 @@ def split_cells(image):
     return image.reshape(rows, CELL_H, cols, CELL_W, 3).transpose(0, 2, 1, 3, 4)
 
 
+def to_uint8(values):
+    """Round and clamp float colour values in [0, 255] to uint8."""
+    return np.clip(np.rint(values), 0, 255).astype(np.uint8)
+
+
 def join_cells(blocks):
     """(rows, cols, 12, 6, 3) blocks -> (rows*12, cols*6, 3) image."""
     rows, cols = blocks.shape[:2]

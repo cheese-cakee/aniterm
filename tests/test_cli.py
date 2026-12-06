@@ -125,3 +125,75 @@ def test_brand_svg_banners_obey_github_hf_rules():
         assert el.attrib.get("viewBox") == "0 0 840 180"
         assert el.attrib.get("width") == "840" and el.attrib.get("height") == "180"
         assert "<text" not in txt and "<style" not in txt and "<foreignObject" not in txt
+
+
+def test_package_data_includes_mosaic_masks_and_version_matches():
+    import aniterm
+    from aniterm.cli import get_version
+    import tomllib
+
+    root = Path(__file__).resolve().parent.parent
+    cfg = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    pkg_data = cfg["tool"]["setuptools"]["package-data"]["aniterm"]
+    assert "mosaic_masks.npz" in pkg_data
+    assert aniterm.__version__ == cfg["project"]["version"] == get_version()
+
+
+def test_public_files_contain_no_private_titles_or_hardcoded_user_paths():
+    root = Path(__file__).resolve().parent.parent
+    for rel in ("clips.json", "tools/eval_v3.py", "README.md", "tools/build_brand_assets.py"):
+        txt = (root / rel).read_text(encoding="utf-8").lower()
+        for bad in ("data/private/", "/mnt/c/users/lenovo"):
+            assert bad not in txt, f"{rel} leaked {bad!r}"
+
+
+def test_build_vq_font_accepts_npz_and_npy(tmp_path):
+    import numpy as np
+
+    masks = np.zeros((4, 12, 6), dtype=np.float32)
+    masks[1, :6, :] = 1.0
+    masks[2, :, :3] = 1.0
+    masks[3, :, :] = 0.5
+    npz_path = tmp_path / "codebook.npz"
+    np.savez(npz_path, masks=masks)
+    out_ttf = tmp_path / "out.ttf"
+    r = subprocess.run(
+        [sys.executable, "tools/build_vq_font.py", "--masks", str(npz_path), "--out", str(out_ttf)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out_ttf.is_file() and "4 glyphs" in r.stdout
+
+
+def test_demo_keep_bias_and_cuda_without_nvcc_fallback(monkeypatch, tmp_path):
+    import torch
+    from aniterm import demo as demo_mod
+    from aniterm import play as play_mod
+    from aniterm.net import GlyphNetV3
+
+    tiny = GlyphNetV3(width=8, unet_width=8, pre_depth=1, unet_depth=1, post_depth=1, use_film=False).eval()
+    used_keep = []
+
+    class DummyWriter:
+        def write(self, cells):
+            return 42
+
+    class SpyNetRenderer:
+        def __init__(self, net, keep_bias=0.0):
+            self.net = net
+            used_keep.append(keep_bias)
+
+        def __call__(self, frame):
+            return "cells"
+
+    monkeypatch.setattr("aniterm.net.load_net", lambda *a, **k: tiny)
+    monkeypatch.setattr("aniterm.net.NetRenderer", SpyNetRenderer)
+    monkeypatch.setattr(play_mod, "cuda_kernels_built", lambda: False)
+    monkeypatch.setattr(play_mod, "make_diff_writer", lambda *a, **k: DummyWriter())
+    monkeypatch.setattr(play_mod, "write_all", lambda *a, **k: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(sys.stdout, "fileno", lambda: 1)
+
+    rc = demo_mod.run_demo(net_spec="v3.2", duration=0.05, fps=24.0, keep_bias=2.5)
+    assert rc == 0 and used_keep == [2.5]

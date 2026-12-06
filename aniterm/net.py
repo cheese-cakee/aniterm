@@ -6,8 +6,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from aniterm.baselines import to_uint8
-from aniterm.cells import Cells, render
+from aniterm.cells import Cells, render, to_uint8
 from aniterm.glyphs import ALPHA_MASKS, CELL_H, CELL_W, MASKS
 from aniterm.oklab import oklab_to_srgb, srgb_to_oklab
 from aniterm.soft_render import glyph_colours, glyph_errors, glyph_masks, glyph_solve, glyph_solve_oklab, to_blocks

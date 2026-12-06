@@ -16,7 +16,7 @@ import torch
 from PIL import Image
 
 from aniterm.ansi import DEFAULT_BG, DEFAULT_FG, SGR, parse_ansi
-from aniterm.cells import Cells, split_cells
+from aniterm.cells import Cells, split_cells, to_uint8
 from aniterm.glyphs import CELL_H, CELL_W, HALF_BLOCK, INDEX, MASKS
 from aniterm.oklab import oklab_to_srgb, srgb_to_oklab
 from aniterm.soft_render import glyph_masks, glyph_solve, glyph_solve_oklab, to_blocks
@@ -259,10 +259,6 @@ def screen_colour(name, default):
     if len(name) != 6:
         raise ValueError(f"unsupported screen colour {name}")
     return tuple(bytes.fromhex(name))
-
-
-def to_uint8(values):
-    return np.clip(np.rint(values), 0, 255).astype(np.uint8)
 
 
 class HysteresisRenderer:

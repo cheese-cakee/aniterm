@@ -5,21 +5,49 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "aniterm"
 version = "0.3.2"
-description = "Real-time neural terminal video renderer for anime (CUDA Tensor Cores + C ANSI DP + GlyphNet v3.2)"
+description = "Watch anime in your terminal at 222+ fps using pure text — neural glyph selection (PyTorch + RL), CUDA Tensor-Core kernels, and an AVX2 C ANSI encoder."
 readme = "README.md"
+license = {text = "MIT"}
 requires-python = ">=3.12"
+keywords = ["terminal", "anime", "pytorch", "cuda", "ansi", "neural-rendering", "reinforcement-learning"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: C",
+    "Topic :: Multimedia :: Video :: Display",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
     "numpy",
-    "pillow",
     "torch",
     "safetensors",
+]
+
+[project.optional-dependencies]
+eval = [
+    "pillow",
+    "opencv-python-headless",
+    "lpips",
+    "pyte",
+]
+dev = [
+    "pytest",
+    "fonttools",
+    "pillow",
     "opencv-python-headless",
     "lpips",
     "pyte",
 ]
 
-[project.optional-dependencies]
-dev = ["pytest", "fonttools"]
+[project.urls]
+Homepage = "https://github.com/cheese-cakee/aniterm"
+Repository = "https://github.com/cheese-cakee/aniterm"
+Models = "https://huggingface.co/cheese-cakee/aniterm"
+Releases = "https://github.com/cheese-cakee/aniterm/releases"
 
 [project.scripts]
 aniterm = "aniterm.cli:main"
@@ -27,6 +55,9 @@ aniterm-weights = "aniterm.weights:main"
 
 [tool.setuptools]
 packages = ["aniterm"]
+
+[tool.setuptools.package-data]
+aniterm = ["mosaic_masks.npz"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

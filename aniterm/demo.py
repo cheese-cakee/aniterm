@@ -82,19 +82,26 @@ def run_demo(net_spec="v3.2", duration=8.0, fps=24.0, tolerance=2, perceptual=Tr
     from aniterm.ansi import tables_for_net
     from aniterm.fast import GraphRenderer
     from aniterm.glyphs import CELL_H, CELL_W
-    from aniterm.net import NetRenderer, load_net, with_keep
-    from aniterm.play import ENTER, LEAVE, fit_grid, make_diff_writer, write_all
+    from aniterm.net import NetRenderer, load_net
+    from aniterm.play import ENTER, LEAVE, cuda_kernels_built, fit_grid, make_diff_writer, write_all
 
     size = shutil.get_terminal_size((120, 36))
     rows, cols, top, left = fit_grid(size.columns, size.lines, 16.0 / 9.0)
     if rows < 12:
         raise SystemExit(f"terminal is {size.columns}x{size.lines}; zoom out or resize to at least 12 rows")
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    has_cuda = torch.cuda.is_available()
+    device = "cuda" if has_cuda else "cpu"
     net = load_net(net_spec, device=device, offline=offline)
-    if keep_bias != 0.0:
-        net = with_keep(net, keep_bias)
-    renderer = GraphRenderer(net, half=True) if device == "cuda" else NetRenderer(net)
+    if has_cuda and cuda_kernels_built():
+        renderer = GraphRenderer(net, half=True, keep_bias=keep_bias)
+    else:
+        if has_cuda:
+            print(
+                "[aniterm] CUDA kernels not built; using slower PyTorch CUDA fallback (run `make cuda` for 200+ fps).",
+                file=sys.stderr,
+            )
+        renderer = NetRenderer(net, keep_bias=keep_bias)
     custom_tables = tables_for_net(getattr(renderer, "net", net))
     h, w = rows * CELL_H, cols * CELL_W
 

@@ -11,6 +11,7 @@
 Watch anime straight inside your terminal using **pure UTF-8 text and 24-bit ANSI colors** — no Sixel, no Kitty graphics, no image protocols. Runs at **222–445 fps** on a laptop RTX 4050.
 
 [![Release](https://img.shields.io/github/v/release/cheese-cakee/aniterm?style=flat-square&color=blue)](https://github.com/cheese-cakee/aniterm/releases/tag/v3.2)
+[![CI](https://img.shields.io/github/actions/workflow/status/cheese-cakee/aniterm/ci.yml?style=flat-square&label=CI)](https://github.com/cheese-cakee/aniterm/actions/workflows/ci.yml)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-cheese--cakee%2Faniterm-ffd21e?style=flat-square)](https://huggingface.co/cheese-cakee/aniterm)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776ab?style=flat-square)](pyproject.toml)
@@ -100,11 +101,11 @@ Everything below is measured strictly on held-out non-credits frames of [*Sol Le
 
 | Model | Font / Vocab | LPIPS ↓ | Edge F1 ↑ | SSIM ↑ | Oklab ΔE ↓ | Pop % ↓ | Static Flk % ↓ | KB / frame ↓ |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| `v2` (`v2_sota_steady`) | Stock 414α | 0.1957 | 0.7003 | 0.8609 | 0.01651 | **1.372** | **0.022** | **174.28** |
-| `v3.1` (`mask_basis`) | Stock 739α | 0.1865 | 0.7105 | **0.8658** | **0.01623** | 1.926 | 0.057 | 178.80 |
-| `v3.2` *(Stage-1 STE only)* | Stock 739α | **0.1815** | **0.7126** | 0.8651 | 0.01632 | 1.940 | 0.068 | 177.75 |
-| **`v3.2` (default, + Stage-2 RL)** | Stock 739α | **0.1835** | **0.7115** | 0.8655 | 0.01628 | **1.859** | **0.036** | **177.54** |
-| **`vq1024`** *(optional font)* | **`AnitermVQ1024.ttf`** | **0.0923** | **0.7596** | **0.9115** | **0.01286** | 1.679 | **0.008** | 184.22 |
+| `v2` (`v2_sota_steady`) | Stock 414α | 0.1958 | 0.7003 | 0.8609 | 0.01651 | **1.374** | **0.022** | **178.63** |
+| `v3.1` (`mask_basis`) | Stock 739α | 0.1865 | 0.7105 | **0.8658** | **0.01623** | 1.926 | 0.057 | 183.25 |
+| `v3.2` *(Stage-1 STE only)* | Stock 739α | **0.1815** | **0.7126** | 0.8651 | 0.01632 | 1.940 | 0.068 | 182.17 |
+| **`v3.2` (default, + Stage-2 RL)** | Stock 739α | **0.1835** | **0.7115** | 0.8655 | 0.01628 | **1.859** | **0.036** | **181.96** |
+| **`vq1024`** *(optional font)* | **`AnitermVQ1024.ttf`** | **0.0932** | **0.7615** | **0.9089** | **0.01329** | 1.740 | 0.037 | 188.65 |
 
 > **Why Stage-2 RL matters:** 250 steps of strided-lattice RLOO GRPO (anchored with a frozen KL term) cuts static flicker nearly in half (`0.068% → 0.036%`) and drops pops (`1.940% → 1.859%`) while keeping almost all of Stage-1's sharpness gain over `v3.1` and `v2`.
 
@@ -113,9 +114,10 @@ Everything below is measured strictly on held-out non-credits frames of [*Sol Le
 | Model | Font / Vocab | LPIPS ↓ | Edge F1 ↑ | SSIM ↑ | Oklab ΔE ↓ | Pop % ↓ | Static Flk % ↓ |
 |---|---|---:|---:|---:|---:|---:|---:|
 | `v2` (`v2_sota_steady`) | Stock 414α | 0.1436 | 0.7230 | 0.9083 | 0.01181 | **0.915** | 0.002 |
-| `v3.1` (`mask_basis`) | Stock 739α | 0.1392 | **0.7323** | **0.9110** | **0.01159** | 1.150 | 0.001 |
-| **`v3.2` (default)** | Stock 739α | **0.1379** | 0.7315 | 0.9105 | 0.01163 | **1.142** | **0.001** |
-| **`vq1024`** *(optional font)* | **`AnitermVQ1024.ttf`** | **0.0854** | **0.7898** | **0.9278** | **0.01127** | 1.071 | 0.003 |
+| `v3.1` (`mask_basis`) | Stock 739α | 0.1393 | **0.7323** | **0.9110** | **0.01159** | 1.151 | 0.001 |
+| `v3.2` *(Stage-1 STE only)* | Stock 739α | **0.1368** | 0.7320 | 0.9102 | 0.01167 | 1.157 | **0.000** |
+| **`v3.2` (default, + Stage-2 RL)** | Stock 739α | **0.1379** | 0.7315 | 0.9105 | 0.01163 | **1.142** | **0.001** |
+| **`vq1024`** *(optional font)* | **`AnitermVQ1024.ttf`** | **0.0690** | **0.8152** | **0.9428** | **0.00952** | 1.392 | **0.001** |
 
 ### Speed (RTX 4050 Laptop GPU)
 
@@ -138,7 +140,7 @@ Weights are shipped in safe, zero-pickle `.safetensors` format on both [GitHub R
 | Preset | File | Size | Params | What it's for |
 |---|---|---:|---:|---|
 | `v3.2` *(default)* | `aniterm_v32.safetensors` | 1.72 MiB | 370k | Main model for stock Cascadia Mono terminals (Stage-1 STE + Stage-2 RL) |
-| `vq1024` | `aniterm_vq1024.safetensors` | 1.73 MiB | 345k | Optional custom-font mode (`0.0923` LPIPS @ `160×45`, uses `AnitermVQ1024.ttf`) |
+| `vq1024` | `aniterm_vq1024.safetensors` | 1.73 MiB | 345k | Optional custom-font mode (`0.0932` LPIPS @ `160×45`, `0.0690` @ `288×81`, uses `AnitermVQ1024.ttf`) |
 | `vq1024-font` | `AnitermVQ1024.ttf` | 822 KiB | — | Learned 1,024-glyph monospace PUA font (`U+E000..U+E3FF`) for `--net vq1024` |
 
 ```bash
@@ -234,7 +236,7 @@ python tools/build_vq_font.py --masks codebook.npz --out AnitermVQ1024.ttf
 | `aniterm/fast.py`, `csrc/features_tc.cu`, `csrc/glyph_kernels.cu` | FP16 WMMA Oklab solver, bitonic Top-32, fused `pick_oklab_rerank`, CUDA Graphs |
 | `aniterm/ansi.py`, `csrc/ansi.c` | AVX2 C ANSI diff encoder (`canon_solid`, 4-state `7m/27m` DP, `REP`) + Python oracle |
 | `tools/build_vq_font.py`, `tools/build_brand_assets.py` | Custom monospace PUA TTF compiler & outlined SVG / OG card generator |
-| `tests/` | 243 unit, C/CUDA parity, encoder, player, controls, CLI, training & weight tests |
+| `tests/` | 249 unit, C/CUDA parity, encoder, player, controls, CLI, training & weight tests |
 
 </details>
 

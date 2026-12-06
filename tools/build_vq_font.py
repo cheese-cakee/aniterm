@@ -242,7 +242,12 @@ def main():
     p.add_argument("--verify", action="store_true", help="Rasterize with FreeType/Pillow and report coverage RMSE")
     args = p.parse_args()
 
-    masks = np.load(args.masks).astype(np.float32)
+    raw_loaded = np.load(args.masks)
+    if hasattr(raw_loaded, "files"):
+        key = "masks" if "masks" in raw_loaded.files else ("alpha_masks" if "alpha_masks" in raw_loaded.files else raw_loaded.files[0])
+        masks = np.asarray(raw_loaded[key], dtype=np.float32)
+    else:
+        masks = np.asarray(raw_loaded, dtype=np.float32)
     out = build_font(masks, args.out, family=args.family, pua_base=args.pua_base, edge_anchor=args.anchor)
     size_kb = out.stat().st_size / 1024.0
     print(f"Wrote {out} ({size_kb:.1f} KB, {len(masks)} glyphs, U+{args.pua_base:04X}..U+{args.pua_base + len(masks) - 1:04X})")
