@@ -40,7 +40,7 @@ jobs:
           PYTHONPATH=/tmp/wheel-pkg python -c "import aniterm, aniterm.glyphs as g; assert len(g.CHARS) == 739; print('wheel ok:', aniterm.__version__, len(g.CHARS))"
 
   macos-arm64-build:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
