@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  cpu-and-packaging:
+  linux-cpu-and-packaging:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,15 +23,42 @@ jobs:
           python -m pip install --upgrade pip
           pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
           pip install --no-deps -e .
-          pip install pytest fonttools pillow opencv-python-headless lpips pyte safetensors
+          pip install pytest fonttools pillow opencv-python-headless lpips pyte safetensors pysubs2 wcwidth
 
-      - name: Build C extensions & run test suite
+      - name: Build C extensions (ansi, player, audio) & run test suite
         run: |
           make cpu
           pytest -q
 
-      - name: Verify non-editable wheel includes mosaic_masks.npz
+      - name: Verify wheel includes mosaic_masks.npz and C libraries
         run: |
           pip install --no-deps --no-build-isolation --target /tmp/wheel-pkg .
           test -f /tmp/wheel-pkg/aniterm/mosaic_masks.npz
+          test -f /tmp/wheel-pkg/aniterm/_ansi.so
+          test -f /tmp/wheel-pkg/aniterm/_player.so
+          test -f /tmp/wheel-pkg/aniterm/_audio.so
           PYTHONPATH=/tmp/wheel-pkg python -c "import aniterm, aniterm.glyphs as g; assert len(g.CHARS) == 739; print('wheel ok:', aniterm.__version__, len(g.CHARS))"
+
+  macos-arm64-build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build macOS ARM64 C extensions (ansi, player, CoreAudio miniaudio)
+        run: |
+          make cpu
+          test -f aniterm/_ansi.dylib
+          test -f aniterm/_player.dylib
+          test -f aniterm/_audio.dylib
+
+      - name: Smoke-test C libraries & zero-torch CLI on macOS
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-deps -e .
+          pip install numpy safetensors pysubs2 wcwidth
+          python -c "from aniterm.ansi import c_encoder_available; from aniterm.audio import c_audio_available; assert c_encoder_available() and c_audio_available(); print('macos C libs ok')"
+          aniterm --help > /dev/null

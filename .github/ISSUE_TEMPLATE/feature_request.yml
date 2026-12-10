@@ -1,0 +1,11 @@
+name: Feature request
+description: Suggest an improvement to aniterm
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Feature idea
+      description: What problem does this solve?
+    validations:
+      required: true

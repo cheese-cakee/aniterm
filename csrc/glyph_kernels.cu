@@ -297,7 +297,7 @@ static __global__ void pick_kernel(const uint8_t *cur, const void *head, int hea
     __shared__ uint8_t colours[2][3];
     int chosen;
 
-    if (prev_glyph[cell] >= 0 && read_scalar(hold, hold_half, cell) > 0.0f) {
+    if (prev_glyph[cell] >= 0 && prev_glyph[cell] < glyphs && read_scalar(hold, hold_half, cell) > 0.0f) {
         chosen = (int)prev_glyph[cell];
         if (threadIdx.x < 3) {
             colours[0][threadIdx.x] = prev_fg[(size_t)cell * 3 + threadIdx.x];
@@ -500,7 +500,7 @@ static __global__ void pick_oklab_kernel(const uint8_t *cur, const void *head, i
     __shared__ float mu_shared[3];
     __shared__ uint8_t colours[2][3];
 
-    int held = (prev_glyph[cell] >= 0 && read_scalar(hold, hold_half, cell) > 0.0f);
+    int held = (prev_glyph[cell] >= 0 && prev_glyph[cell] < glyphs && read_scalar(hold, hold_half, cell) > 0.0f);
     int chosen = held ? (int)prev_glyph[cell]
                       : pick_glyph(head, head_half, relative, keep, keep_half, prev_glyph[cell], glyphs, prior_scale,
                                    cell, warp_logit, warp_glyph, &chosen_shared);
@@ -541,7 +541,7 @@ static __global__ void pick_oklab_fused_kernel(
     int rows = H / CELL_H, cols = W / CELL_W;
     int n = cell / (rows * cols), row = cell / cols % rows, col = cell % cols;
     int64_t kept = prev_glyph[cell];
-    int held = (kept >= 0 && read_scalar(hold, hold_half, cell) > 0.0f);
+    int held = (kept >= 0 && kept < glyphs && read_scalar(hold, hold_half, cell) > 0.0f);
     int chosen;
 
     if (held) {
@@ -692,7 +692,7 @@ static __global__ void pick_oklab_topk_kernel(
     int rows = H / CELL_H, cols = W / CELL_W;
     int n = cell / (rows * cols), row = cell / cols % rows, col = cell % cols;
     int64_t kept = prev_glyph[cell];
-    int held = (kept >= 0 && read_scalar(hold, hold_half, cell) > 0.0f);
+    int held = (kept >= 0 && kept < glyphs && read_scalar(hold, hold_half, cell) > 0.0f);
     int chosen;
 
     if (held) {
@@ -930,7 +930,7 @@ static __global__ void pick_oklab_rerank_kernel(
     int rows = H / CELL_H, cols = W / CELL_W;
     int n = cell / (rows * cols), row = cell / cols % rows, col = cell % cols;
     int64_t kept = prev_glyph[cell];
-    int held = (kept >= 0 && read_scalar(hold, hold_half, cell) > 0.0f);
+    int held = (kept >= 0 && kept < glyphs && read_scalar(hold, hold_half, cell) > 0.0f);
     int chosen;
 
     if (held) {
@@ -1167,6 +1167,7 @@ static __global__ void oklab_apply_render_kernel(const int64_t *glyph, const flo
     int cell = blockIdx.x, n = cell / (rows * cols), row = cell / cols % rows, col = cell % cols;
     __shared__ uint8_t colours[2][3];
     int chosen = (int)glyph[cell];
+    if (chosen < 0) chosen = 0;
     int held = (prev_glyph[cell] >= 0 && read_scalar(hold, hold_half, cell) > 0.0f);
     if (held) {
         if (threadIdx.x < 3) {
@@ -1206,6 +1207,7 @@ static __global__ void render_shown_kernel(const int64_t *glyph, const uint8_t *
     int cell = blockIdx.x, n = cell / (rows * cols), row = cell / cols % rows, col = cell % cols;
     if (threadIdx.x >= PIXELS) return;
     int g = (int)glyph[cell];
+    if (g < 0) g = 0;
     int at = pixel_offset(n, row, col, threadIdx.x, H, W);
     const uint8_t *fg_c = fg + (size_t)cell * 3;
     const uint8_t *bg_c = bg + (size_t)cell * 3;
@@ -1280,12 +1282,15 @@ extern "C" int aniterm_pick_oklab_fused(
     int cells = N * (H / CELL_H) * (W / CELL_W);
     int blocks = (cells + PICK_FUSED_WARPS - 1) / PICK_FUSED_WARPS;
     size_t smem_bytes = (size_t)basis_dim * glyphs * sizeof(float);
-    static size_t pick_fused_smem = 0;
-    if (smem_bytes > pick_fused_smem && smem_bytes > 40960) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    int slot = (dev >= 0 && dev < 16) ? dev : 0;
+    static size_t pick_fused_smem[16] = {0};
+    if (smem_bytes > pick_fused_smem[slot] && smem_bytes > 40960) {
         cudaError_t err = cudaFuncSetAttribute(pick_oklab_fused_kernel,
                                                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_bytes);
         if (err != cudaSuccess) return (int)err;
-        pick_fused_smem = smem_bytes;
+        pick_fused_smem[slot] = smem_bytes;
     }
     pick_oklab_fused_kernel<<<blocks, PICK_FUSED_WARPS * 32, smem_bytes, stream>>>(
         cur, spatial_emb, emb_half, err_mod, err_half, mask_basis, basis_half, basis_dim, relative, keep, keep_half,

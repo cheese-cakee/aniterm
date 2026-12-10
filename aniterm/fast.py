@@ -595,6 +595,40 @@ class _V2Refine(nn.Module):
         return self.net.refine_colours_delta(hidden, fg_lab, bg_lab)
 
 
+def cuda_kernels_compatible(device=None, n_glyphs=739, version=3):
+    """Return (ok, reason) checking whether compiled CUDA Tensor-Core kernels can safely run on `device`."""
+    from aniterm import features_tc as tc_mod
+
+    if not torch.cuda.is_available():
+        return False, "CUDA unavailable"
+    if getattr(torch.version, "hip", None):
+        return False, "AMD ROCm (HIP) uses PyTorch GPU path"
+    if not (KERNEL_LIBRARY.is_file() and tc_mod.KERNEL_LIBRARY.is_file()):
+        return False, "CUDA kernels not built (run `make cuda`)"
+    try:
+        dev = torch.device("cuda" if device is None else device)
+        idx = 0 if dev.index is None else int(dev.index)
+        major, minor = torch.cuda.get_device_capability(idx)
+        name = torch.cuda.get_device_name(idx)
+    except Exception as exc:
+        return False, f"CUDA device query failed: {exc}"
+    if (major, minor) < (7, 5):
+        return False, f"{name} (sm_{major}{minor}) lacks Turing+ WMMA Tensor Cores"
+    # GTX 1650/1660/1660 Super/1660 Ti report sm_75 but physically lack Tensor Cores (sticky illegal instruction).
+    if "gtx 16" in name.lower():
+        return False, f"{name} (sm_75 without Tensor Cores) uses PyTorch CUDA path"
+    # v3 uses oklab_solve_tc_topk_kernel (~21 KB static SMEM, fits sm_75 64 KB); v2 dense & 1024 features need >64 KB.
+    if version < 3 and (major, minor) == (7, 5) and n_glyphs > 600:
+        return False, f"{name} (sm_75 64 KB SMEM limit) cannot run dense v2 kernel at {n_glyphs} glyphs"
+    try:
+        lib = library()
+        if int(n_glyphs) > int(lib.aniterm_max_glyphs()):
+            return False, f"{n_glyphs} glyphs exceeds compiled kernel max ({lib.aniterm_max_glyphs()})"
+    except OSError as exc:
+        return False, f"failed to load CUDA kernels: {exc}"
+    return True, "ok"
+
+
 class FastRenderer:
     """NetRenderer on fused kernels: uint8 frames in, cells out, history kept on the GPU.
     Always operates on a deep copy of `net` so the caller's network is never mutated in-place."""
@@ -609,6 +643,11 @@ class FastRenderer:
         self.n_glyphs = int(getattr(self.net, "n_glyphs", N_GLYPHS))
         self.dtype = torch.float16 if half else torch.float32
         self.device = next(self.net.parameters()).device
+        if self.device.type != "cuda":
+            raise ValueError(f"FastRenderer requires a CUDA model, got {self.device}")
+        max_g = int(library().aniterm_max_glyphs())
+        if self.n_glyphs > max_g:
+            raise ValueError(f"Model has {self.n_glyphs} glyphs, exceeding kernel limit {max_g}")
         self.compile = bool(compile)
         self.bits = glyph_bits(self.device)[:min(self.n_glyphs, len(MASKS))].contiguous()
         self.tc_masks = None  # built on first use: the tensor-core kernel's module imports this one
@@ -853,8 +892,10 @@ class FastRenderer:
         shown_f = prev_shown.float().div(255.0)
         pg_arg = prev_glyph if bool((prev_glyph >= 0).any()) else None
         out = self.net.forward_step(cur_f, prev_f, shown_f, state=state, prev_glyph=pg_arg, age=age)
-        base, keep, hold = out[0], out[1] + self.keep_bias_buf.float(), out[2]
-        next_state = out[5] if len(out) > 5 else state
+        base = out["base"]
+        keep = out["keep"] + self.keep_bias_buf.float()
+        hold = out["hold"]
+        next_state = out.get("next_state", state)
         # base already includes -prior_scale * relative, so pass prior_scale=0.0
         glyph, fg, bg, shown = pick_oklab(
             cur, base.contiguous(), relative, keep.contiguous(), hold.contiguous(),
@@ -909,6 +950,8 @@ class FastRenderer:
     def render_staged(self):
         """Render the frame currently in the staging buffer."""
         cur = self.staging.to(self.device, non_blocking=True)[None]
+        if self.prev is not None and tuple(self.prev[0].shape[1:3]) != tuple(cur.shape[1:3]):
+            self.prev = None
         if self.prev is None:
             cells = (1, cur.shape[1] // CELL_H, cur.shape[2] // CELL_W)
             no_colours = torch.zeros(*cells, 3, dtype=torch.uint8, device=self.device)
@@ -954,6 +997,7 @@ class GraphRenderer(FastRenderer):
         self.graph = None
         self.graphs = None
         self.graph_shape = None
+        self._graph_staging_ptr = None
         self.fresh = True
         self.buf = None
         self.buf_idx = 0
@@ -1027,64 +1071,81 @@ class GraphRenderer(FastRenderer):
         """Allocate ping-pong buffers for the staging frame's size, warm up, and record dual alternating graphs."""
         from aniterm.features_tc import TOPK_CANDS
 
-        h, w, _ = self.staging.shape
-        rows, cols = h // CELL_H, w // CELL_W
-        self.buf = [self._alloc_buf(h, w, rows, cols) for _ in range(2)]
-        if self.version == 1:
-            v1_feats = 3 * MASKS[0].size * 3 + self.n_glyphs
-            self._scratch_feats = torch.empty(1, rows, cols, v1_feats, dtype=self.dtype, device=self.device)
-            self._scratch_rel = torch.empty(1, rows, cols, self.n_glyphs, dtype=torch.float32, device=self.device)
-        elif self.version >= 3:
-            self._scratch_topk_idx = torch.empty(1, rows, cols, TOPK_CANDS, dtype=torch.uint16, device=self.device)
-            self._scratch_topk_rel = torch.empty(1, rows, cols, TOPK_CANDS, dtype=torch.float16, device=self.device)
-            self._scratch_prev_rel = torch.empty(1, rows, cols, dtype=torch.float32, device=self.device)
-            self._scratch_stats = torch.empty(1, rows, cols, 3, dtype=torch.float32, device=self.device)
-            if self._enc0_out_ch is not None:
-                self._scratch_pix9 = torch.empty(
-                    1, h // 3, w // 3, self._enc0_out_ch, dtype=self.dtype, device=self.device,
-                )
+        # Free old graphs/buffers BEFORE reallocating so resize never doubles peak VRAM or leaves dangling graphs.
+        with torch.cuda.device(self.device):
+            torch.cuda.synchronize(self.device)
+            self.graphs = None
+            self.graph = None
+            self.graph_shape = None
+            self._graph_staging_ptr = None
+            self.buf = None
+            for attr in (
+                "_scratch_feats", "_scratch_rel", "_scratch_topk_idx", "_scratch_topk_rel",
+                "_scratch_prev_rel", "_scratch_stats", "_scratch_pix9", "_scratch_fg_lab", "_scratch_bg_lab",
+            ):
+                if hasattr(self, attr):
+                    delattr(self, attr)
+            torch.cuda.empty_cache()
+
+            h, w, _ = self.staging.shape
+            rows, cols = h // CELL_H, w // CELL_W
+            self.buf = [self._alloc_buf(h, w, rows, cols) for _ in range(2)]
+            if self.version == 1:
+                v1_feats = 3 * MASKS[0].size * 3 + self.n_glyphs
+                self._scratch_feats = torch.empty(1, rows, cols, v1_feats, dtype=self.dtype, device=self.device)
+                self._scratch_rel = torch.empty(1, rows, cols, self.n_glyphs, dtype=torch.float32, device=self.device)
+            elif self.version >= 3:
+                self._scratch_topk_idx = torch.empty(1, rows, cols, TOPK_CANDS, dtype=torch.uint16, device=self.device)
+                self._scratch_topk_rel = torch.empty(1, rows, cols, TOPK_CANDS, dtype=torch.float16, device=self.device)
+                self._scratch_prev_rel = torch.empty(1, rows, cols, dtype=torch.float32, device=self.device)
+                self._scratch_stats = torch.empty(1, rows, cols, 3, dtype=torch.float32, device=self.device)
+                if self._enc0_out_ch is not None:
+                    self._scratch_pix9 = torch.empty(
+                        1, h // 3, w // 3, self._enc0_out_ch, dtype=self.dtype, device=self.device,
+                    )
+                else:
+                    self._scratch_pix9 = torch.empty(1, h, w, 9, dtype=torch.float32 if self.dtype == torch.float32 else torch.float16, device=self.device)
+                self._scratch_fg_lab = torch.empty(1, rows, cols, 3, dtype=torch.float32, device=self.device)
+                self._scratch_bg_lab = torch.empty(1, rows, cols, 3, dtype=torch.float32, device=self.device)
             else:
-                self._scratch_pix9 = torch.empty(1, h, w, 9, dtype=torch.float32 if self.dtype == torch.float32 else torch.float16, device=self.device)
-            self._scratch_fg_lab = torch.empty(1, rows, cols, 3, dtype=torch.float32, device=self.device)
-            self._scratch_bg_lab = torch.empty(1, rows, cols, 3, dtype=torch.float32, device=self.device)
-        else:
-            glyphs = self.oklab_tables[0].shape[0]
-            self._scratch_rel = torch.empty(1, rows, cols, glyphs, dtype=torch.float32, device=self.device)
-            self._scratch_stats = torch.empty(1, rows, cols, 3, dtype=torch.float32, device=self.device)
-            if self._enc0_out_ch is not None:
-                self._scratch_pix9 = torch.empty(
-                    1, h // 3, w // 3, self._enc0_out_ch, dtype=self.dtype, device=self.device,
-                )
-            else:
-                self._scratch_pix9 = torch.empty(1, h, w, 9, dtype=self.dtype, device=self.device)
-            self._scratch_fg_lab = torch.empty(1, rows, cols, 3, dtype=torch.float32, device=self.device)
-            self._scratch_bg_lab = torch.empty(1, rows, cols, 3, dtype=torch.float32, device=self.device)
+                glyphs = self.oklab_tables[0].shape[0]
+                self._scratch_rel = torch.empty(1, rows, cols, glyphs, dtype=torch.float32, device=self.device)
+                self._scratch_stats = torch.empty(1, rows, cols, 3, dtype=torch.float32, device=self.device)
+                if self._enc0_out_ch is not None:
+                    self._scratch_pix9 = torch.empty(
+                        1, h // 3, w // 3, self._enc0_out_ch, dtype=self.dtype, device=self.device,
+                    )
+                else:
+                    self._scratch_pix9 = torch.empty(1, h, w, 9, dtype=self.dtype, device=self.device)
+                self._scratch_fg_lab = torch.empty(1, rows, cols, 3, dtype=torch.float32, device=self.device)
+                self._scratch_bg_lab = torch.empty(1, rows, cols, 3, dtype=torch.float32, device=self.device)
 
-        self.glyph_host = torch.empty(rows, cols, dtype=torch.int64).pin_memory()
-        self.fg_host = torch.empty(rows, cols, 3, dtype=torch.uint8).pin_memory()
-        self.bg_host = torch.empty(rows, cols, 3, dtype=torch.uint8).pin_memory()
-        self._sync_host_buffers(rows, cols)
+            self.glyph_host = torch.empty(rows, cols, dtype=torch.int64).pin_memory()
+            self.fg_host = torch.empty(rows, cols, 3, dtype=torch.uint8).pin_memory()
+            self.bg_host = torch.empty(rows, cols, 3, dtype=torch.uint8).pin_memory()
+            self._sync_host_buffers(rows, cols)
 
-        # Warm up on a side stream: cuDNN and torch.compile finalize allocations and autotuning before capture.
-        side = torch.cuda.Stream()
-        side.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(side):
-            for i in range(4):
-                self._step(i & 1, (i & 1) ^ 1)
-        torch.cuda.current_stream().wait_stream(side)
+            # Warm up on a side stream: cuDNN and torch.compile finalize allocations and autotuning before capture.
+            side = torch.cuda.Stream(device=self.device)
+            side.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(side):
+                for i in range(4):
+                    self._step(i & 1, (i & 1) ^ 1)
+            torch.cuda.current_stream(self.device).wait_stream(side)
 
-        g0 = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g0):
-            self._step(0, 1)
-        g1 = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g1, pool=g0.pool()):
-            self._step(1, 0)
+            g0 = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g0):
+                self._step(0, 1)
+            g1 = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g1, pool=g0.pool()):
+                self._step(1, 0)
 
-        self.graphs = (g0, g1)
-        self.graph = g0
-        self.graph_shape = tuple(self.staging.shape)
-        self.fresh = True
-        self.buf_idx = 0
+            self.graphs = (g0, g1)
+            self.graph = g0
+            self.graph_shape = tuple(self.staging.shape)
+            self._graph_staging_ptr = int(self.staging.data_ptr())
+            self.fresh = True
+            self.buf_idx = 0
 
     @torch.no_grad()
     def sync_shown(self, shown_cells):
@@ -1107,21 +1168,26 @@ class GraphRenderer(FastRenderer):
 
     @torch.no_grad()
     def render_staged(self):
-        if self.graphs is None or self.graph_shape != tuple(self.staging.shape):
-            self.capture()
-        if self.fresh:
-            # First frame has no history, so it stands in as its own previous frame and output in buf[buf_idx].
-            b = self.buf[self.buf_idx]
-            b["img"].copy_(self.staging[None], non_blocking=True)
-            b["shown"].copy_(self.staging[None], non_blocking=True)
-            b["glyph"].fill_(-1)
-            b["fg"].zero_()
-            b["bg"].zero_()
-            if "state" in b:
-                b["state"].zero_()
-                b["age"].zero_()
-            self.fresh = False
-        self.graphs[self.buf_idx].replay()
-        self.buf_idx ^= 1
-        torch.cuda.current_stream().synchronize()
-        return Cells(self.glyph_host.numpy().copy(), self.fg_host.numpy().copy(), self.bg_host.numpy().copy())
+        with torch.cuda.device(self.device):
+            if (
+                self.graphs is None
+                or self.graph_shape != tuple(self.staging.shape)
+                or self._graph_staging_ptr != int(self.staging.data_ptr())
+            ):
+                self.capture()
+            if self.fresh:
+                # First frame has no history, so it stands in as its own previous frame and output in buf[buf_idx].
+                b = self.buf[self.buf_idx]
+                b["img"].copy_(self.staging[None], non_blocking=True)
+                b["shown"].copy_(self.staging[None], non_blocking=True)
+                b["glyph"].fill_(-1)
+                b["fg"].zero_()
+                b["bg"].zero_()
+                if "state" in b:
+                    b["state"].zero_()
+                    b["age"].zero_()
+                self.fresh = False
+            self.graphs[self.buf_idx].replay()
+            self.buf_idx ^= 1
+            torch.cuda.current_stream(self.device).synchronize()
+            return Cells(self.glyph_host.numpy().copy(), self.fg_host.numpy().copy(), self.bg_host.numpy().copy())

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Hugging Face Model Weights
+    url: https://huggingface.co/cheese-cakee/aniterm
+    about: Pretrained safetensors checkpoints and AnitermVQ1024.ttf

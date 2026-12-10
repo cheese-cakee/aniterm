@@ -1,0 +1,4 @@
+include LICENSE README.md Makefile pyproject.toml setup.py
+recursive-include csrc *.c *.cu *.h
+include aniterm/mosaic_masks.npz
+global-exclude *.so *.dylib *.dll *.pyc __pycache__

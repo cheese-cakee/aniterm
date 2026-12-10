@@ -1,0 +1,91 @@
+name: Release Wheels
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build-linux-cuda-wheel:
+    runs-on: ubuntu-latest
+    # Verified public manylinux_2_28 CUDA 12.2 image (builds sm_75,80,86,89 + compute_89 PTX without R570+ lock-in).
+    container:
+      image: quay.io/manylinux_cuda/manylinux_2_28_x86_64_cuda12_2:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build CPU + multi-arch CUDA fatbin wheel
+        run: |
+          export PATH=/opt/python/cp312-cp312/bin:/usr/local/cuda/bin:$PATH
+          CUDA_FATBIN=1 make all
+          python -m pip install --upgrade pip build wheel auditwheel
+          python -m build --wheel --outdir dist_raw
+          auditwheel repair --exclude libcuda.so.1 --plat manylinux_2_28_x86_64 -w dist dist_raw/*.whl
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-linux-x86_64
+          path: dist/*.whl
+
+  build-macos-arm64-wheel:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build macOS ARM64 wheel (ansi, player, CoreAudio audio)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          CFLAGS="-O3 -Wall -Wextra -fPIC -mmacosx-version-min=11.0" make cpu
+          python -m pip install --upgrade pip build wheel
+          python -m build --wheel --outdir dist
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos-arm64
+          path: dist/*.whl
+
+  build-sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build clean sdist
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --sdist --outdir dist
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+
+  publish-pypi:
+    needs: [build-linux-cuda-wheel, build-macos-arm64-wheel, build-sdist]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish to PyPI (Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist

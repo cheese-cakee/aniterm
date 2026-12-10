@@ -7,11 +7,15 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <io.h>
+#else
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#endif
 
-#ifdef __AVX2__
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
 
@@ -31,9 +35,11 @@ typedef struct {
 } U8Lut;
 
 static U8Lut g_u8_lut[256];
+static int g_lut_ready = 0;
+static int g_has_avx2 = 0;
 
-__attribute__((constructor))
 static void init_u8_lut(void) {
+    if (g_lut_ready) return;
     for (unsigned v = 0; v < 256; v++) {
         char *p = g_u8_lut[v].s;
         if (v >= 100) {
@@ -56,7 +62,37 @@ static void init_u8_lut(void) {
             g_u8_lut[v].len = 1;
         }
     }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+    g_has_avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
+#elif defined(__AVX2__)
+    g_has_avx2 = 1;
+#else
+    g_has_avx2 = 0;
+#endif
+    g_lut_ready = 1;
 }
+
+#if !defined(_WIN32)
+__attribute__((constructor))
+static void aniterm_ansi_ctor(void) {
+    init_u8_lut();
+}
+#endif
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+__attribute__((target("avx2")))
+static inline int avx2_glyph4_eq(const int64_t *a, const int64_t *b) {
+    __m256i g4 = _mm256_loadu_si256((const __m256i *)a);
+    __m256i pg4 = _mm256_loadu_si256((const __m256i *)b);
+    return _mm256_movemask_epi8(_mm256_cmpeq_epi64(g4, pg4)) == -1;
+}
+#elif defined(__AVX2__)
+static inline int avx2_glyph4_eq(const int64_t *a, const int64_t *b) {
+    __m256i g4 = _mm256_loadu_si256((const __m256i *)a);
+    __m256i pg4 = _mm256_loadu_si256((const __m256i *)b);
+    return _mm256_movemask_epi8(_mm256_cmpeq_epi64(g4, pg4)) == -1;
+}
+#endif
 
 static inline char *put_rgb(char *p, const uint8_t *rgb) {
     /* Branchless 4-byte copies include the trailing ';' for r and g; caller writes terminator after b. */
@@ -307,18 +343,17 @@ size_t aniterm_ansi_diff(const int64_t *glyph, const uint8_t *fg, const uint8_t 
     int have_fg = 0, have_bg = 0, cur_rev = 0;
     int n_states = use_reverse ? 4 : 2;
     int can_canon = canon_solid && (glyph_shows[0] == 2);
+    if (!g_lut_ready) init_u8_lut();
     size_t last_emitted_idx = (size_t)-1;
 
     for (int r = 0; r < rows; r++) {
         int m = 0;
         size_t row_off = (size_t)r * (size_t)cols;
         for (int c = 0; c < cols; ) {
-#ifdef __AVX2__
-            if (prev_glyph && c + 4 <= cols) {
+#if (defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)) || defined(__AVX2__)
+            if (g_has_avx2 && prev_glyph && c + 4 <= cols) {
                 size_t i4 = row_off + (size_t)c;
-                __m256i g4 = _mm256_loadu_si256((const __m256i *)(glyph + i4));
-                __m256i pg4 = _mm256_loadu_si256((const __m256i *)(prev_glyph + i4));
-                if (_mm256_movemask_epi8(_mm256_cmpeq_epi64(g4, pg4)) == -1
+                if (avx2_glyph4_eq(glyph + i4, prev_glyph + i4)
                     && memcmp(fg + 3 * i4, prev_fg + 3 * i4, 12) == 0
                     && memcmp(bg + 3 * i4, prev_bg + 3 * i4, 12) == 0) {
                     memcpy(shown_glyph + i4, prev_glyph + i4, 4 * sizeof(int64_t));
@@ -672,15 +707,26 @@ int aniterm_ansi_diff_batch(const int64_t *glyph, const uint8_t *fg, const uint8
     return 0;
 }
 
-/* Writes one frame wrapped in synchronized-update codes with a trailing SGR reset (\x1b[0m), so the terminal
- * shows it all at once and active colours cannot bleed into newly exposed rows on resize; retries short writes
- * and EINTR. Empty frames (n == 0) emit 0 bytes. Returns 0, or -1 with errno. */
-int aniterm_write_frame(int fd, const char *buf, size_t n) {
-    if (n == 0) return 0;
+int aniterm_write_all(int fd, const char *buf, size_t n);
+
+/* Writes one frame (plus optional overlay such as subtitles/HUD) inside a SINGLE synchronized-update (?2026h..l)
+ * sequence with trailing SGR reset, eliminating bottom-row HUD/subtitle flicker. */
+int aniterm_write_frame_ext(int fd, const char *buf, size_t n, const char *overlay, size_t overlay_n) {
+    if (n == 0 && overlay_n == 0) return 0;
     static const char begin[] = "\x1b[?2026h", end[] = "\x1b[0m\x1b[?2026l";
-    struct iovec parts[3] = {{(void *)begin, sizeof begin - 1}, {(void *)buf, n}, {(void *)end, sizeof end - 1}};
+#ifdef _WIN32
+    if (aniterm_write_all(fd, begin, sizeof begin - 1) < 0) return -1;
+    if (n > 0 && aniterm_write_all(fd, buf, n) < 0) return -1;
+    if (overlay_n > 0 && aniterm_write_all(fd, overlay, overlay_n) < 0) return -1;
+    return aniterm_write_all(fd, end, sizeof end - 1);
+#else
+    struct iovec parts[4];
+    int count = 0;
+    parts[count++] = (struct iovec){(void *)begin, sizeof begin - 1};
+    if (n > 0) parts[count++] = (struct iovec){(void *)buf, n};
+    if (overlay_n > 0) parts[count++] = (struct iovec){(void *)overlay, overlay_n};
+    parts[count++] = (struct iovec){(void *)end, sizeof end - 1};
     struct iovec *iov = parts;
-    int count = 3;
     while (count) {
         ssize_t w = writev(fd, iov, count);
         if (w < 0) {
@@ -702,12 +748,22 @@ int aniterm_write_frame(int fd, const char *buf, size_t n) {
         }
     }
     return 0;
+#endif
+}
+
+int aniterm_write_frame(int fd, const char *buf, size_t n) {
+    return aniterm_write_frame_ext(fd, buf, n, NULL, 0);
 }
 
 /* Writes all n bytes to fd, retrying short writes and EINTR; returns 0, or -1 with errno set. */
 int aniterm_write_all(int fd, const char *buf, size_t n) {
     while (n) {
+#ifdef _WIN32
+        int chunk = n > 0x40000000u ? 0x40000000 : (int)n;
+        int w = _write(fd, buf, (unsigned int)chunk);
+#else
         ssize_t w = write(fd, buf, n);
+#endif
         if (w < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -726,7 +782,12 @@ int aniterm_write_all(int fd, const char *buf, size_t n) {
 int aniterm_read_exact(int fd, char *buf, size_t n) {
     size_t got = 0;
     while (got < n) {
+#ifdef _WIN32
+        int chunk = (n - got) > 0x40000000u ? 0x40000000 : (int)(n - got);
+        int r = _read(fd, buf + got, (unsigned int)chunk);
+#else
         ssize_t r = read(fd, buf + got, n - got);
+#endif
         if (r < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -748,6 +809,7 @@ size_t aniterm_ansi_capacity(int rows, int cols) {
 /* glyph_utf8 holds each glyph's UTF-8 bytes in a 4-byte slot; glyph_len gives how many are used. */
 size_t aniterm_ansi(const int64_t *glyph, const uint8_t *fg, const uint8_t *bg, int rows, int cols,
                     const char *glyph_utf8, const uint8_t *glyph_len, char *out) {
+    if (!g_lut_ready) init_u8_lut();
     char *p = out;
     for (int r = 0; r < rows; r++) {
         for (int c = 0; c < cols; c++) {

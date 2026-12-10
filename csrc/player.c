@@ -332,7 +332,9 @@ aniterm_decoder_reader *aniterm_reader_create_ex(int fd, size_t frame_bytes, voi
         errno = saved;
         return NULL;
     }
+#if !defined(__APPLE__)
     pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+#endif
     int cerr = pthread_cond_init(&r->cond, &cattr);
     pthread_condattr_destroy(&cattr);
     if (cerr != 0) {
@@ -367,7 +369,11 @@ int aniterm_reader_next(aniterm_decoder_reader *r, int timeout_ms, int *out_slot
 
     struct timespec deadline;
     if (timeout_ms > 0) {
+#if defined(__APPLE__)
+        clock_gettime(CLOCK_REALTIME, &deadline);
+#else
         clock_gettime(CLOCK_MONOTONIC, &deadline);
+#endif
         deadline.tv_sec += timeout_ms / 1000;
         deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
         if (deadline.tv_nsec >= 1000000000L) {

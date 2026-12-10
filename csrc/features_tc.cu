@@ -151,6 +151,7 @@ static __device__ void score_glyphs(struct block_scratch *s, const uint8_t *__re
                                     float *__restrict__ raw_err, int err_stride) {
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     int padded = (glyphs + TILE - 1) / TILE * TILE;
+#if __CUDA_ARCH__ >= 750
     wmma::fragment<wmma::matrix_a, 16, 16, 16, unsigned char, wmma::row_major> a[3][K_PAD / 16];
     for (int k = 0; k < 3; k++)
         for (int t = 0; t < K_PAD / 16; t++) wmma::load_matrix_sync(a[k][t], &s->tile.pixels[k][0][t * 16], K_PAD);
@@ -181,6 +182,10 @@ static __device__ void score_glyphs(struct block_scratch *s, const uint8_t *__re
         }
         __syncwarp();
     }
+#else
+    (void)warp; (void)lane; (void)padded; (void)s; (void)masks; (void)n_in; (void)glyphs; (void)rmse_mode;
+    (void)raw_err; (void)err_stride;
+#endif
     __syncthreads();
 }
 
@@ -980,12 +985,15 @@ extern "C" int aniterm_features_tc(const uint8_t *cur, const uint8_t *prev, cons
     int padded = (glyphs + TILE - 1) / TILE * TILE;
     int err_stride = (padded % 32 == 0) ? (padded + 16) : padded;
     size_t smem_bytes = (size_t)TILE * err_stride * sizeof(float);
-    static size_t ftc_smem = 0;
-    if (smem_bytes > ftc_smem && smem_bytes > 32768) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    int slot = (dev >= 0 && dev < 16) ? dev : 0;
+    static size_t ftc_smem[16] = {0};
+    if (smem_bytes > ftc_smem[slot] && smem_bytes > 32768) {
         cudaError_t err = cudaFuncSetAttribute(features_tc_kernel,
                                                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_bytes);
         if (err != cudaSuccess) return (int)err;
-        ftc_smem = smem_bytes;
+        ftc_smem[slot] = smem_bytes;
     }
 
     int cells = N * (H / CELL_H) * (W / CELL_W);
@@ -1005,12 +1013,15 @@ extern "C" int aniterm_oklab_solve(const uint8_t *cur, const float *alpha_masks,
 
     int rmse_stride = ((glyphs + 31) / 32) * 32 + 1;
     size_t smem_bytes = (size_t)OKLAB_CELLS * rmse_stride * sizeof(float);
-    static size_t oklab_smem = 0;
-    if (smem_bytes > oklab_smem && smem_bytes > 24576) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    int slot = (dev >= 0 && dev < 16) ? dev : 0;
+    static size_t oklab_smem[16] = {0};
+    if (smem_bytes > oklab_smem[slot] && smem_bytes > 24576) {
         cudaError_t err = cudaFuncSetAttribute(oklab_solve_kernel,
                                                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_bytes);
         if (err != cudaSuccess) return (int)err;
-        oklab_smem = smem_bytes;
+        oklab_smem[slot] = smem_bytes;
     }
     int cells = N * (H / CELL_H) * (W / CELL_W);
     int blocks = (cells + OKLAB_CELLS - 1) / OKLAB_CELLS;
@@ -1030,8 +1041,11 @@ extern "C" int aniterm_oklab_solve_tc(const uint8_t *cur, const half *masks_fp16
     int padded = (glyphs + TILE - 1) / TILE * TILE;
     int rmse_stride = (padded % 32 == 0) ? (padded + 16) : padded;
     size_t smem_bytes = (size_t)(3 * TILE * K_PAD + WARPS * TILE * TILE + TILE + TILE * rmse_stride) * sizeof(float);
-    static size_t configured_smem = 0;
-    if (smem_bytes > configured_smem) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    int slot = (dev >= 0 && dev < 16) ? dev : 0;
+    static size_t configured_smem[16] = {0};
+    if (smem_bytes > configured_smem[slot]) {
         if (smem_bytes > 49152) {
             cudaError_t err = cudaFuncSetAttribute(oklab_solve_tc_kernel,
                                                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_bytes);
@@ -1039,7 +1053,7 @@ extern "C" int aniterm_oklab_solve_tc(const uint8_t *cur, const half *masks_fp16
         }
         cudaFuncSetAttribute(oklab_solve_tc_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
                              cudaSharedmemCarveoutMaxShared);
-        configured_smem = smem_bytes > 49152 ? smem_bytes : 49152;
+        configured_smem[slot] = smem_bytes > 49152 ? smem_bytes : 49152;
     }
     int cells = N * (H / CELL_H) * (W / CELL_W);
     int blocks = (cells + TILE - 1) / TILE;

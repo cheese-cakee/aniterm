@@ -144,6 +144,11 @@ def fetch_asset(
     if dst.is_file():
         if expected_sha is None or sha256_file(dst) == expected_sha:
             return dst
+        if offline or _truthy_env("ANITERM_OFFLINE"):
+            raise RuntimeError(
+                f"Offline mode enabled and cached {filename} at {dst} failed SHA-256 verification "
+                f"(expected {expected_sha}). Re-fetch while online with: aniterm weights download {name}"
+            )
         if not quiet:
             print(f"[aniterm] cached {filename} checksum mismatch; re-downloading...", file=sys.stderr)
 
@@ -154,63 +159,102 @@ def fetch_asset(
             f"Pre-fetch while online with: aniterm weights download {name}"
         )
 
+    class _RetryableDownloadError(Exception):
+        pass
+
     urls = asset_urls(name, base_url=base_url, mirror_url=mirror_url)
     show_bar = (not quiet) and sys.stderr.isatty() and (not _truthy_env("ANITERM_NO_PROGRESS"))
     last_err = None
+    retries = max(1, int(retries))
+    import http.client
     import urllib.error
     import urllib.request
 
-    for url in urls:
-        for attempt in range(retries):
-            tmp_path = None
-            t0 = time.monotonic()
-            try:
-                if not quiet and not show_bar:
-                    print(f"[aniterm] downloading {filename} from {url} ...", file=sys.stderr)
-                req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-                with urllib.request.urlopen(req, timeout=45) as resp:
-                    clen = resp.headers.get("Content-Length")
-                    total = int(clen) if clen and clen.isdigit() else 0
-                    done = 0
-                    with tempfile.NamedTemporaryFile(delete=False, dir=dst_dir, prefix=f".{filename}.") as tmp:
-                        tmp_path = Path(tmp.name)
-                        h = hashlib.sha256()
-                        while True:
-                            chunk = resp.read(1 << 16)
-                            if not chunk:
-                                break
-                            tmp.write(chunk)
-                            h.update(chunk)
-                            done += len(chunk)
-                            if show_bar:
-                                _render_progress(name, done, total, time.monotonic() - t0, sys.stderr)
-                if show_bar:
-                    sys.stderr.write("\n")
-                    sys.stderr.flush()
-                digest = h.hexdigest()
-                if expected_sha is not None and digest != expected_sha:
-                    raise RuntimeError(
-                        f"SHA-256 mismatch for {filename}: got {digest}, expected {expected_sha} (url={url})"
-                    )
-                os.replace(tmp_path, dst)
-                tmp_path = None
+    lock_fd = None
+    lock_path = dst_dir / f".{filename}.lock"
+    try:
+        try:
+            import fcntl
+            lock_fd = open(lock_path, "wb")
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+            # Another process may have completed the download while we waited for the lock.
+            if dst.is_file() and (expected_sha is None or sha256_file(dst) == expected_sha):
                 return dst
-            except (urllib.error.URLError, OSError, TimeoutError) as err:
-                last_err = err
-                if show_bar:
-                    sys.stderr.write("\n")
-                    sys.stderr.flush()
-                if tmp_path is not None:
-                    tmp_path.unlink(missing_ok=True)
-                if attempt + 1 < retries:
-                    time.sleep(0.75 * (attempt + 1))
-            except Exception:
-                if show_bar:
-                    sys.stderr.write("\n")
-                    sys.stderr.flush()
-                if tmp_path is not None:
-                    tmp_path.unlink(missing_ok=True)
-                raise
+        except (ImportError, OSError):
+            lock_fd = None
+
+        for url in urls:
+            for attempt in range(retries):
+                tmp_path = None
+                t0 = time.monotonic()
+                try:
+                    if not quiet and not show_bar:
+                        print(f"[aniterm] downloading {filename} from {url} ...", file=sys.stderr)
+                    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+                    with urllib.request.urlopen(req, timeout=45) as resp:
+                        clen = resp.headers.get("Content-Length")
+                        total = int(clen) if clen and clen.isdigit() else 0
+                        done = 0
+                        with tempfile.NamedTemporaryFile(delete=False, dir=dst_dir, prefix=f".{filename}.") as tmp:
+                            tmp_path = Path(tmp.name)
+                            h = hashlib.sha256()
+                            while True:
+                                chunk = resp.read(1 << 16)
+                                if not chunk:
+                                    break
+                                tmp.write(chunk)
+                                h.update(chunk)
+                                done += len(chunk)
+                                if show_bar:
+                                    _render_progress(name, done, total, time.monotonic() - t0, sys.stderr)
+                    if show_bar:
+                        sys.stderr.write("\n")
+                        sys.stderr.flush()
+                    if total > 0 and done != total:
+                        raise _RetryableDownloadError(
+                            f"Truncated download for {filename}: got {done}/{total} bytes (url={url})"
+                        )
+                    digest = h.hexdigest()
+                    if expected_sha is not None and digest != expected_sha:
+                        raise _RetryableDownloadError(
+                            f"SHA-256 mismatch for {filename}: got {digest}, expected {expected_sha} (url={url})"
+                        )
+                    try:
+                        os.chmod(tmp_path, 0o644)
+                    except OSError:
+                        pass
+                    os.replace(tmp_path, dst)
+                    tmp_path = None
+                    return dst
+                except (
+                    urllib.error.URLError,
+                    http.client.HTTPException,
+                    OSError,
+                    TimeoutError,
+                    _RetryableDownloadError,
+                ) as err:
+                    last_err = err
+                    if show_bar:
+                        sys.stderr.write("\n")
+                        sys.stderr.flush()
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
+                    if attempt + 1 < retries:
+                        time.sleep(0.75 * (attempt + 1))
+                except BaseException:
+                    if show_bar:
+                        sys.stderr.write("\n")
+                        sys.stderr.flush()
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
+                    raise
+    finally:
+        if lock_fd is not None:
+            try:
+                lock_fd.close()
+            except OSError:
+                pass
+            lock_path.unlink(missing_ok=True)
 
     hint = f" (expected sha256={expected_sha})" if expected_sha else ""
     raise RuntimeError(
@@ -224,7 +268,7 @@ def resolve_net_path(spec, cache_root=None, base_url=None, quiet=False, offline=
     if spec is None:
         spec = DEFAULT_PRESET
     s = str(spec)
-    if s in MODEL_PRESETS and not Path(s).exists():
+    if s in MODEL_PRESETS and not Path(s).is_file():
         return fetch_asset(s, cache_root=cache_root, base_url=base_url, quiet=quiet, offline=offline)
     return Path(s)
 
@@ -262,8 +306,9 @@ def clean_cache(cache_root=None):
     if not cdir.is_dir():
         return removed, freed
     known = {fname for fname, _, _ in ASSETS.values()}
+    tmp_prefixes = tuple(f".{fname}." for fname in known)
     for p in list(cdir.iterdir()):
-        if p.is_file() and (p.name in known or p.name.startswith(".")):
+        if p.is_file() and (p.name in known or p.name.startswith(tmp_prefixes)):
             freed += p.stat().st_size
             p.unlink(missing_ok=True)
             removed.append(p.name)
@@ -271,7 +316,7 @@ def clean_cache(cache_root=None):
 
 
 def save_safetensors(state_dict, path, metadata=None):
-    """Save a PyTorch state_dict cleanly as .safetensors (cloning contiguous tensors to avoid shared-memory errors)."""
+    """Save a PyTorch state_dict atomically as .safetensors (cloning contiguous tensors to avoid shared-memory errors)."""
     from safetensors.torch import save_file
 
     clean = {k: v.detach().cpu().clone().contiguous() for k, v in state_dict.items()}
@@ -280,7 +325,17 @@ def save_safetensors(state_dict, path, metadata=None):
         meta.update({str(k): str(v) for k, v in metadata.items()})
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    save_file(clean, str(out), metadata=meta)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, dir=out.parent, prefix=f".{out.name}.") as tmp:
+            tmp_path = Path(tmp.name)
+        save_file(clean, str(tmp_path), metadata=meta)
+        os.replace(tmp_path, out)
+        tmp_path = None
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
     return out
 
 
@@ -301,14 +356,30 @@ def load_state_file(path, device="cpu"):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description="List, download, or clean verified aniterm release weights & fonts")
+    raw = list(sys.argv[1:] if argv is None else argv)
+    # Support both positional subcommands (`aniterm weights list|download|clean|dir`) and legacy `--list`/`--download` flags.
+    if raw and not raw[0].startswith("-"):
+        sub, tail = raw[0], raw[1:]
+        if sub == "list":
+            raw = ["--list", *tail]
+        elif sub == "clean":
+            raw = ["--clean", *tail]
+        elif sub == "dir":
+            raw = ["--dir", *tail]
+        elif sub == "download":
+            raw = ["--download", *(tail or [DEFAULT_PRESET])]
+
+    p = argparse.ArgumentParser(
+        prog="aniterm weights",
+        description="List, download, or clean verified aniterm release weights & fonts",
+    )
     p.add_argument("--list", action="store_true", help="List available release assets and cache status")
     p.add_argument("--download", nargs="+", metavar="ASSET", help="Download one or more assets by preset name")
     p.add_argument("--clean", action="store_true", help="Remove cached weights & fonts")
     p.add_argument("--dir", action="store_true", help="Print the cache directory path and exit")
     p.add_argument("--offline", action="store_true", help="Fail instead of downloading if not cached")
     p.add_argument("--cache-dir", default=None, help="Override cache directory")
-    args = p.parse_args(argv)
+    args = p.parse_args(raw)
 
     cdir = cache_dir(args.cache_dir)
     if args.dir:

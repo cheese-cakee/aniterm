@@ -15,12 +15,17 @@ import select
 import shutil
 import signal
 import sys
-import termios
 import threading
 import time
-import tty
 from multiprocessing import Pool
 from pathlib import Path
+
+try:
+    import termios
+    import tty
+except ImportError:  # pragma: no cover (non-POSIX)
+    termios = None
+    tty = None
 
 import numpy as np
 

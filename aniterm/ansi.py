@@ -18,7 +18,17 @@ DEFAULT_BG = (0, 0, 0)
 COLOUR_CODE = "\x1b[38;2;%d;%d;%d;48;2;%d;%d;%dm"
 FG_CODE = "\x1b[38;2;%d;%d;%dm"
 BG_CODE = "\x1b[48;2;%d;%d;%dm"
-C_LIBRARY = Path(__file__).with_name("_ansi.so")
+def _find_shlib(stem):
+    """Locate a compiled C shared library (.so / .dylib / .dll) next to this module."""
+    here = Path(__file__).parent
+    for ext in (".so", ".dylib", ".dll"):
+        p = here / f"{stem}{ext}"
+        if p.is_file():
+            return p
+    return here / f"{stem}.so"
+
+
+C_LIBRARY = _find_shlib("_ansi")
 GLYPH_UTF8 = b"".join(char.encode().ljust(4, b"\0") for char in CHARS)
 GLYPH_LEN = bytes(len(char.encode()) for char in CHARS)
 GLYPH_BYTE_LEN = [len(char.encode()) for char in CHARS]
@@ -58,7 +68,21 @@ def c_encoder():
     lib.aniterm_write_all.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
     lib.aniterm_read_exact.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
     lib.aniterm_write_frame.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+    if hasattr(lib, "aniterm_write_frame_ext"):
+        lib.aniterm_write_frame_ext.argtypes = [
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t
+        ]
+        lib.aniterm_write_frame_ext.restype = ctypes.c_int
     return lib
+
+
+def c_encoder_available():
+    """Return True if the compiled C ANSI encoder shared library exists and loads."""
+    try:
+        c_encoder()
+        return True
+    except OSError:
+        return False
 
 
 def c_arrays(cells, shape=None, check_glyphs=True, n_glyphs=None):
@@ -108,13 +132,28 @@ def custom_glyph_tables(masks, pua_base=0xE000):
     return GlyphTables(chars, utf8, lens, comp, shows)
 
 
+def glyph_tables_for_chars(chars, masks):
+    """Build explicit GlyphTables for any subset of stock Unicode characters (never falling back to PUA)."""
+    m = np.asarray(masks, dtype=np.float32)
+    comp, shows = glyph_tables(m)
+    chars_t = tuple(chars)
+    utf8 = b"".join(c.encode("utf-8").ljust(4, b"\0") for c in chars_t)
+    lens = bytes(len(c.encode("utf-8")) for c in chars_t)
+    return GlyphTables(chars_t, utf8, lens, comp, shows)
+
+
 def tables_for_net(net):
-    """Return custom GlyphTables if net uses non-stock glyph masks (e.g. VQ-1024), else None for stock Cascadia Mono."""
+    """Return custom GlyphTables if net uses a custom font (VQ-1024) or an explicit glyph subset, else None."""
     if net is None or not hasattr(net, "masks"):
         return None
     from aniterm.glyphs import CELL_H, CELL_W
 
     masks_np = net.masks.detach().float().cpu().numpy().reshape(-1, CELL_H, CELL_W)
+    explicit_chars = getattr(net, "glyph_chars", None)
+    if explicit_chars is not None:
+        if len(explicit_chars) == len(CHARS) and tuple(explicit_chars) == tuple(CHARS):
+            return None
+        return glyph_tables_for_chars(explicit_chars, masks_np)
     return custom_glyph_tables(masks_np)
 
 
@@ -183,17 +222,90 @@ class DiffWriter:
         """Forget what the screen shows, so the next frame is sent in full (after a resize or clear)."""
         self.prev = None
 
-    def write(self, cells):
-        """Write the diff for cells to fd as one synchronized update; returns the byte count."""
+    def invalidate_rows(self, rows):
+        """Mark specific grid rows dirty so the next diff repaints only those rows (no full-screen flash)."""
+        if self.prev is None:
+            return
+        prev_glyph = self.prev[0]
+        max_r = prev_glyph.shape[0]
+        for r in rows:
+            if 0 <= r < max_r:
+                prev_glyph[r, :] = -1
+
+    def write(self, cells, overlay=b""):
+        """Write the diff for cells (plus optional HUD/subtitle overlay) as one synchronized update."""
         size = self.encode(cells)
-        if self.lib.aniterm_write_frame(self.fd, self.buffer, size) != 0:
+        if overlay and hasattr(self.lib, "aniterm_write_frame_ext"):
+            rc = self.lib.aniterm_write_frame_ext(self.fd, self.buffer, size, overlay, len(overlay))
+        elif overlay:
+            if self.lib.aniterm_write_frame(self.fd, self.buffer, size) != 0:
+                raise OSError(ctypes.get_errno(), "write to terminal failed")
+            rc = self.lib.aniterm_write_all(self.fd, overlay, len(overlay))
+        else:
+            rc = self.lib.aniterm_write_frame(self.fd, self.buffer, size)
+        if rc != 0:
             raise OSError(ctypes.get_errno(), "write to terminal failed")
         return size
 
 
+class PyDiffWriter:
+    """Pure-Python fallback DiffWriter (oracle path) when compiled C `_ansi` library is unavailable."""
+
+    def __init__(self, fd, rows, cols, top=0, left=0, tolerance=0, perceptual=False, use_rep=True,
+                 use_reverse=True, canon_solid=True, custom_tables=None):
+        if not (0 < rows and 0 < cols and 0 <= top and 0 <= left and top + rows < 1000 and left + cols < 1000):
+            raise ValueError("picture must fit inside a 999x999-cell screen")
+        self.fd, self.prev = fd, None
+        self.shape, self.top, self.left, self.tolerance = (rows, cols), top, left, tolerance
+        self.perceptual, self.use_rep = bool(perceptual), bool(use_rep)
+        self.use_reverse, self.canon_solid = bool(use_reverse), bool(canon_solid)
+        self.custom_tables = custom_tables
+        self._n_glyphs = len(CHARS) if custom_tables is None else custom_tables.n_glyphs
+
+    def repaint(self):
+        self.prev = None
+
+    def invalidate_rows(self, rows):
+        if self.prev is None:
+            return
+        prev_glyph = self.prev[0]
+        max_r = prev_glyph.shape[0]
+        for r in rows:
+            if 0 <= r < max_r:
+                prev_glyph[r, :] = -1
+
+    def write(self, cells, overlay=b""):
+        import os as _os
+
+        prev_cells = Cells(*self.prev) if self.prev is not None else None
+        text, shown = to_ansi_diff(
+            cells, prev=prev_cells, top=self.top, left=self.left, tolerance=self.tolerance,
+            perceptual=self.perceptual, use_rep=self.use_rep, use_reverse=self.use_reverse,
+            canon_solid=self.canon_solid, custom_tables=self.custom_tables,
+        )
+        self.prev = (shown.glyph.copy(), shown.fg.copy(), shown.bg.copy())
+        body = text.encode("utf-8")
+        if body or overlay:
+            payload = b"\x1b[?2026h" + body + overlay + b"\x1b[0m\x1b[?2026l"
+            view = memoryview(payload)
+            sent = 0
+            while sent < len(payload):
+                w = _os.write(self.fd, view[sent:])
+                if w <= 0:
+                    raise OSError("short write to terminal")
+                sent += w
+        return len(body)
+
+
 def to_ansi_diff_bytes(cells, prev=None, top=0, left=0, tolerance=0, perceptual=False, use_rep=True,
                        use_reverse=True, canon_solid=True, custom_tables=None):
-    """The same as to_ansi_diff, with the text as UTF-8 bytes from the C encoder."""
+    """The same as to_ansi_diff, with the text as UTF-8 bytes from the C encoder (or Python oracle fallback)."""
+    if not c_encoder_available():
+        text, shown = to_ansi_diff(
+            cells, prev=prev, top=top, left=left, tolerance=tolerance, perceptual=perceptual,
+            use_rep=use_rep, use_reverse=use_reverse, canon_solid=canon_solid, custom_tables=custom_tables,
+        )
+        return text.encode("utf-8"), shown
     writer = DiffWriter(-1, *cells.glyph.shape, top, left, tolerance, perceptual=perceptual, use_rep=use_rep,
                         use_reverse=use_reverse, canon_solid=canon_solid, custom_tables=custom_tables)
     if prev is not None:

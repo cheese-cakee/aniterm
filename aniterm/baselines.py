@@ -1,14 +1,19 @@
 """Non-learned renderers: half-block, exact per-cell solvers, temporal baselines, and chafa/timg/notcurses."""
 
 import contextlib
-import fcntl
 import os
 import select
 import struct
 import subprocess
 import tempfile
-import termios
 from pathlib import Path
+
+try:
+    import fcntl
+    import termios
+except ImportError:  # pragma: no cover (non-POSIX)
+    fcntl = None
+    termios = None
 
 import numpy as np
 import pyte

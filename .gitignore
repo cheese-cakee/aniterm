@@ -7,6 +7,8 @@ runs/
 *.mp4
 *.mkv
 *.so
+*.dylib
+*.dll
 *.egg-info/
 build/
 dist/

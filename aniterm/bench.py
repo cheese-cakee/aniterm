@@ -95,16 +95,23 @@ def load_bench_frames(cols, rows, count):
     return resized
 
 
+def _sync_device():
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        torch.mps.synchronize()
+
+
 def time_ms(fn, items, warmup=0, sync=True):
-    """Per-item wall time in ms of fn over items, syncing CUDA only when sync=True."""
+    """Per-item wall time in ms of fn over items, syncing GPU only when sync=True and GPU is active."""
     samples = []
     for i, item in enumerate(items):
         if sync:
-            torch.cuda.synchronize()
+            _sync_device()
         start = time.perf_counter()
         fn(item)
         if sync:
-            torch.cuda.synchronize()
+            _sync_device()
         if i >= warmup:
             samples.append((time.perf_counter() - start) * 1000)
     return samples
@@ -177,7 +184,7 @@ def parity_check(graph_cells, ref_cells, pair, is_v2, tolerance=0, perceptual=Fa
     }
 
 
-def main():
+def main(argv=None):
     from aniterm.play import cuda_kernels_built
     from aniterm.weights import DEFAULT_PRESET, resolve_net_path
 
@@ -194,7 +201,7 @@ def main():
     parser.add_argument("--no-rep", action="store_true", help="disable ECMA-48 REP run-length compression in ANSI diff")
     parser.add_argument("--compile", action="store_true", help="also benchmark torch.compile GraphRenderer")
     parser.add_argument("--oracle-frames", type=int, default=30, help="max timed frames for Python to_ansi_diff oracle")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     ckpt_spec = args.net or args.checkpoint or DEFAULT_PRESET
     ckpt_path = resolve_net_path(ckpt_spec)
@@ -204,8 +211,10 @@ def main():
     use_rep = not args.no_rep
 
     has_cuda = torch.cuda.is_available()
+    has_mps = (not has_cuda) and hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
     has_graph = has_cuda and cuda_kernels_built()
-    device = "cuda" if has_cuda else "cpu"
+    device = "cuda" if has_cuda else ("mps" if has_mps else "cpu")
+    sync_gpu = has_cuda or has_mps
     net = load_net(ckpt_path, device=device)
     is_v2 = int(getattr(net, "version", 1)) >= 2
     custom_tables = tables_for_net(net)
@@ -278,8 +287,8 @@ def main():
     if compiled_renderer is not None:
         runners["graph_fp16_compile"] = (compiled_renderer, frame_chunks, True)
     runners.update({
-        "net_fp32": (net_renderer, frame_chunks, True),
-        "exact_frame": (exact_fn, frame_chunks, True),
+        "net_fp32": (net_renderer, frame_chunks, sync_gpu),
+        "exact_frame": (exact_fn, frame_chunks, sync_gpu),
         "c_diff_writer": (lambda pair: diff_writer.encode(pair[0]), pair_chunks, False),
         "c_diff_bytes": (
             lambda pair: to_ansi_diff_bytes(

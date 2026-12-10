@@ -1,12 +1,13 @@
-"""Zero-file 5-second procedural anime-stress demo (`aniterm demo`).
+"""Interactive demo (`aniterm demo`): real CC-BY anime clip with automatic zero-ffmpeg procedural fallback.
 
-Generates a crisp cel-shaded synthetic anime scene in pure NumPy (twilight sky gradient,
-glowing sun, drifting speed-lines, sharp rotating diagonal silhouettes with dark ink outlines)
-and pipes it straight through aniterm's real neural renderer + C ANSI diff encoder —
-requiring ZERO local video files and ZERO ffmpeg!
+- Tries a cached/local CC-BY 4.0 Sol Levante clip when ffmpeg is installed and not `--synthetic`.
+- Automatically falls back to the zero-file, zero-ffmpeg cel-shaded NumPy anime-stress demo whenever
+  `--synthetic` is passed, `ffmpeg` is absent, `--offline` is set, or no clip is cached.
+- Full live `KeyReader` support: Space pause, k/K steady bias, A split-screen A/B, i HUD, q/Esc quit.
 """
 
 import math
+from pathlib import Path
 import shutil
 import sys
 import time
@@ -16,7 +17,6 @@ import numpy as np
 def generate_demo_frame(frame_idx, height, width, fps=24.0):
     """Generate a single uint8 (H, W, 3) cel-shaded anime-stress test frame in pure NumPy."""
     t = frame_idx / float(fps)
-    # Normalized coordinates: x in [-aspect, aspect], y in [-1, 1]
     aspect = width / max(1.0, float(height))
     ys = np.linspace(-1.0, 1.0, height, dtype=np.float32)[:, None]
     xs = np.linspace(-aspect, aspect, width, dtype=np.float32)[None, :]
@@ -49,7 +49,6 @@ def generate_demo_frame(frame_idx, height, width, fps=24.0):
     ca, sa = math.cos(ang), math.sin(ang)
     rx = (xs - sun_x) * ca - (ys - sun_y) * sa
     ry = (xs - sun_x) * sa + (ys - sun_y) * ca
-    # 3 crisp diagonal blades passing through center
     for k in range(3):
         a = k * (math.pi / 3.0)
         ca2, sa2 = math.cos(a), math.sin(a)
@@ -76,67 +75,197 @@ def generate_demo_frame(frame_idx, height, width, fps=24.0):
     return np.clip(img, 0.0, 255.0).astype(np.uint8)
 
 
-def run_demo(net_spec="v3.2", duration=8.0, fps=24.0, tolerance=2, perceptual=True, keep_bias=0.0, offline=False):
-    """Run the zero-file procedural demo live in the terminal using the real neural renderer + C ANSI encoder."""
-    import torch
+def _find_local_cc_by_clip():
+    """Find a cached CC-BY Sol Levante clip if installed in aniterm's cache directory."""
+    from aniterm.weights import cache_dir
+
+    p = cache_dir() / "sol_levante_demo.mp4"
+    return p if (p.is_file() and p.stat().st_size > 10_000) else None
+
+
+def run_demo(
+    net_spec="v3.2",
+    duration=8.0,
+    fps=24.0,
+    tolerance=2,
+    perceptual=True,
+    keep_bias=0.0,
+    offline=False,
+    glyph_tier="auto",
+    synthetic=False,
+):
+    """Run an interactive demo live in the terminal (real CC-BY clip when cached + ffmpeg, else procedural)."""
+    from types import SimpleNamespace
     from aniterm.ansi import tables_for_net
-    from aniterm.fast import GraphRenderer
+    from aniterm.controls import KeyReader, format_hud_bytes
     from aniterm.glyphs import CELL_H, CELL_W
-    from aniterm.net import NetRenderer, load_net
-    from aniterm.play import ENTER, LEAVE, cuda_kernels_built, fit_grid, make_diff_writer, write_all
+    from aniterm.play import (
+        ENTER,
+        LEAVE,
+        _enable_win32_vt,
+        _half_block_left_half,
+        fit_grid,
+        make_diff_writer,
+        make_renderer,
+        play,
+        probe,
+        select_device,
+        write_all,
+    )
+    _enable_win32_vt()
+
+    # If a CC-BY Sol Levante clip is cached locally and ffmpeg/ffprobe are available, play real anime!
+    if not synthetic and shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        clip = _find_local_cc_by_clip()
+        if clip is not None:
+            size = shutil.get_terminal_size((120, 36))
+            clip_fps, clip_aspect = probe(clip)
+            rows, cols, top, left = fit_grid(size.columns, size.lines, clip_aspect)
+            if rows >= 12:
+                ns = SimpleNamespace(
+                    video=clip, net=net_spec, start=0.0, duration=duration,
+                    audio=True, tolerance=tolerance, perceptual=perceptual,
+                    av_offset=0.0, sync_shown=False, compile=False,
+                    keep_bias=keep_bias, lam=0.0, hud=True, offline=offline,
+                    quiet=False, glyphs=glyph_tier, mouse=False, loop=False,
+                    volume=100, sub_burn=False, no_subs=True, json_stats=False,
+                    save_history=False, stats=None,
+                )
+                play(ns, rows, cols, top, left, clip_fps, aspect=clip_aspect)
+                print("Try your own video or URL: aniterm video.mp4  |  aniterm https://youtube.com/...", file=sys.stderr)
+                return 0
 
     size = shutil.get_terminal_size((120, 36))
-    rows, cols, top, left = fit_grid(size.columns, size.lines, 16.0 / 9.0)
+    term_rows, term_cols = size.lines, size.columns
+    rows, cols, top, left = fit_grid(term_cols, term_rows, 16.0 / 9.0)
     if rows < 12:
-        raise SystemExit(f"terminal is {size.columns}x{size.lines}; zoom out or resize to at least 12 rows")
+        raise SystemExit(f"terminal is {term_cols}x{term_rows}; zoom out or resize to at least 12 rows")
 
-    has_cuda = torch.cuda.is_available()
-    device = "cuda" if has_cuda else "cpu"
+    import inspect
+    import torch
+    from aniterm.fast import GraphRenderer, cuda_kernels_compatible
+    from aniterm.glyphs import apply_glyph_tier
+    from aniterm.net import NetRenderer, load_net
+    from aniterm.play import cuda_kernels_built
+
+    device = select_device()
     net = load_net(net_spec, device=device, offline=offline)
-    if has_cuda and cuda_kernels_built():
+    net, resolved_tier, _ = apply_glyph_tier(net, glyph_tier)
+    if device == "cuda" and cuda_kernels_built() and cuda_kernels_compatible(
+        n_glyphs=int(getattr(net, "n_glyphs", 739)), version=int(getattr(net, "version", 3))
+    )[0]:
         renderer = GraphRenderer(net, half=True, keep_bias=keep_bias)
     else:
-        if has_cuda:
+        if device == "cuda":
             print(
-                "[aniterm] CUDA kernels not built; using slower PyTorch CUDA fallback (run `make cuda` for 200+ fps).",
+                "[aniterm] CUDA kernels not built; using PyTorch GPU fallback (run `make cuda` for 200+ fps).",
                 file=sys.stderr,
             )
-        renderer = NetRenderer(net, keep_bias=keep_bias)
+        nr_params = inspect.signature(NetRenderer.__init__).parameters
+        if "fast_fallback" in nr_params:
+            renderer = NetRenderer(net, keep_bias=keep_bias, fast_fallback=True)
+        else:
+            renderer = NetRenderer(net, keep_bias=keep_bias)
     custom_tables = tables_for_net(getattr(renderer, "net", net))
     h, w = rows * CELL_H, cols * CELL_W
 
     fd = sys.stdout.fileno()
     writer = make_diff_writer(fd, rows, cols, top, left, tolerance, perceptual=perceptual, custom_tables=custom_tables)
+    try:
+        writer_has_overlay = "overlay" in inspect.signature(writer.write).parameters
+    except (TypeError, ValueError):
+        writer_has_overlay = False
     n_frames = max(1, int(round(duration * fps)))
     frame_period = 1.0 / fps
 
     render_ms = []
     sizes = []
+    paused = False
+    pause_started = None
+    show_hud = True
+    ab_mode = False
+    cur_keep = float(keep_bias)
+    i = 0
+
     write_all(fd, ENTER)
     t_start = time.perf_counter()
     try:
-        for i in range(n_frames):
-            target_t = t_start + i * frame_period
-            frame = generate_demo_frame(i, h, w, fps=fps)
-            t0 = time.perf_counter()
-            cells = renderer(frame)
-            render_ms.append((time.perf_counter() - t0) * 1e3)
-            sizes.append(writer.write(cells))
-            rem = target_t + frame_period - time.perf_counter()
-            if rem > 0:
-                time.sleep(rem)
+        with KeyReader() as kr:
+            while i < n_frames:
+                acts = kr.poll(0.02 if paused else 0.0)
+                quit_now = False
+                for act in acts:
+                    if act == "quit":
+                        quit_now = True
+                        break
+                    if act == "pause":
+                        paused = not paused
+                        if paused:
+                            pause_started = time.perf_counter()
+                        elif pause_started is not None:
+                            t_start += time.perf_counter() - pause_started
+                            pause_started = None
+                    elif act == "hud":
+                        show_hud = not show_hud
+                        if not show_hud:
+                            writer.invalidate_rows({(term_rows - 1) - top})
+                    elif act == "ab_toggle":
+                        ab_mode = not ab_mode
+                    elif act in ("keep_plus", "keep_minus"):
+                        cur_keep = round(min(10.0, max(0.0, cur_keep + (0.5 if act == "keep_plus" else -0.5))), 2)
+                        if hasattr(renderer, "set_keep_bias"):
+                            renderer.set_keep_bias(cur_keep)
+                if quit_now:
+                    break
+                if paused:
+                    continue
+
+                frame = generate_demo_frame(i, h, w, fps=fps)
+                t0 = time.perf_counter()
+                cells = renderer(frame)
+                render_ms.append((time.perf_counter() - t0) * 1e3)
+                if ab_mode:
+                    cells = _half_block_left_half(frame, cells, custom_tables=custom_tables)
+
+                hud_b = b""
+                if show_hud:
+                    med_ms = float(np.median(render_ms[-16:])) if render_ms else 0.0
+                    med_kb = float(np.median(sizes[-16:])) / 1000.0 if sizes else 0.0
+                    hud_b = format_hud_bytes(
+                        term_rows, term_cols,
+                        grid_rows=rows, grid_cols=cols,
+                        media_pos_s=i / fps, duration_s=duration,
+                        paused=paused, keep_bias=cur_keep,
+                        fps_val=fps, render_ms_med=med_ms, kb_med=med_kb,
+                        show_hud=True, title=f"demo ({resolved_tier})", ab_mode=ab_mode,
+                    )
+                if writer_has_overlay and hud_b:
+                    sizes.append(writer.write(cells, overlay=hud_b))
+                else:
+                    sizes.append(writer.write(cells))
+                i += 1
+                rem = (t_start + i * frame_period) - time.perf_counter()
+                if rem > 0:
+                    time.sleep(rem)
     except KeyboardInterrupt:
         pass
     finally:
-        write_all(fd, LEAVE)
+        try:
+            write_all(fd, LEAVE)
+        except OSError:
+            pass
 
     elapsed = max(1e-6, time.perf_counter() - t_start)
     med_ms = float(np.median(render_ms)) if render_ms else 0.0
     med_kb = float(np.median(sizes)) / 1000.0 if sizes else 0.0
     print(
-        f"aniterm demo: {len(sizes)} frames @ {cols}x{rows} ({device}) | "
+        f"aniterm demo: {len(sizes)} frames @ {cols}x{rows} ({device}, {resolved_tier}) | "
         f"render {med_ms:.2f} ms median ({1000.0 / max(med_ms, 1e-3):.0f} fps cap) | "
         f"{med_kb:.1f} KB/f | {len(sizes) / elapsed:.1f} shown fps",
+        file=sys.stderr,
+    )
+    print(
+        "Next: play any local file, folder, or YouTube URL -> `aniterm video.mp4`  or  `aniterm https://youtube.com/...`",
         file=sys.stderr,
     )
     return 0
