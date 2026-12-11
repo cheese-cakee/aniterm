@@ -1157,25 +1157,30 @@ static __global__ void pack_pix9_kernel(const uint8_t *__restrict__ cur, const u
     }
 }
 
-/* Applies Oklab deltas (d_fg, d_bg) to (fg_lab, bg_lab), honours hold > 0, writes uint8 fg/bg and alpha-blended shown. */
+/* Applies Oklab deltas (d_fg, d_bg) to (fg_lab, bg_lab), honours hold > 0, writes uint8 fg/bg and alpha-blended shown.
+ * Warp-per-cell (8 warps = 256 threads/block = 8 cells/block) eliminates 44% idle threads from 1-block-per-cell. */
 static __global__ void oklab_apply_render_kernel(const int64_t *glyph, const float *fg_lab, const float *bg_lab,
                                                  const void *d_lab, int d_half, int shift_mode, const void *hold,
                                                  int hold_half, const int64_t *prev_glyph, const uint8_t *prev_fg,
                                                  const uint8_t *prev_bg, const float *alpha_masks, uint8_t *fg_out,
-                                                 uint8_t *bg_out, uint8_t *shown, int H, int W) {
+                                                 uint8_t *bg_out, uint8_t *shown, int cells, int H, int W) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int cell = blockIdx.x * 8 + warp;
+    if (cell >= cells) return;
     int rows = H / CELL_H, cols = W / CELL_W;
-    int cell = blockIdx.x, n = cell / (rows * cols), row = cell / cols % rows, col = cell % cols;
-    __shared__ uint8_t colours[2][3];
+    int n = cell / (rows * cols), row = (cell / cols) % rows, col = cell % cols;
+    __shared__ uint8_t colours[8][2][3];
     int chosen = (int)glyph[cell];
     if (chosen < 0) chosen = 0;
     int held = (prev_glyph[cell] >= 0 && read_scalar(hold, hold_half, cell) > 0.0f);
     if (held) {
-        if (threadIdx.x < 3) {
-            colours[0][threadIdx.x] = prev_fg[(size_t)cell * 3 + threadIdx.x];
-            colours[1][threadIdx.x] = prev_bg[(size_t)cell * 3 + threadIdx.x];
+        if (lane < 3) {
+            colours[warp][0][lane] = prev_fg[(size_t)cell * 3 + lane];
+            colours[warp][1][lane] = prev_bg[(size_t)cell * 3 + lane];
         }
-    } else if (threadIdx.x < 2) {
-        int is_bg = threadIdx.x;
+    } else if (lane < 2) {
+        int is_bg = lane;
         float lab[3], scales[3] = {0.08f, 0.05f, 0.05f};
         const float *src_lab = is_bg ? bg_lab : fg_lab;
         for (int k = 0; k < 3; k++) {
@@ -1183,42 +1188,56 @@ static __global__ void oklab_apply_render_kernel(const int64_t *glyph, const flo
             if (shift_mode == 1) d = tanhf(d) * scales[k];
             lab[k] = src_lab[(size_t)cell * 3 + k] + d;
         }
-        oklab_to_srgb_u8(lab[0], lab[1], lab[2], colours[is_bg]);
+        oklab_to_srgb_u8(lab[0], lab[1], lab[2], colours[warp][is_bg]);
     }
-    __syncthreads();
-    if (threadIdx.x < 3) {
-        fg_out[(size_t)cell * 3 + threadIdx.x] = colours[0][threadIdx.x];
-        bg_out[(size_t)cell * 3 + threadIdx.x] = colours[1][threadIdx.x];
+    __syncwarp();
+    uint8_t f0 = colours[warp][0][0], f1 = colours[warp][0][1], f2 = colours[warp][0][2];
+    uint8_t b0 = colours[warp][1][0], b1 = colours[warp][1][1], b2 = colours[warp][1][2];
+    if (lane < 3) {
+        fg_out[(size_t)cell * 3 + lane] = colours[warp][0][lane];
+        bg_out[(size_t)cell * 3 + lane] = colours[warp][1][lane];
     }
-    if (threadIdx.x < PIXELS) {
-        int at = pixel_offset(n, row, col, threadIdx.x, H, W);
-        float m = alpha_masks[(size_t)chosen * PIXELS + threadIdx.x];
-        for (int k = 0; k < 3; k++) {
-            float blended = m * (float)colours[0][k] + (1.0f - m) * (float)colours[1][k];
-            shown[at + k] = (uint8_t)fminf(fmaxf(rintf(blended), 0.0f), 255.0f);
-        }
+    const float *gm = alpha_masks + (size_t)chosen * PIXELS;
+    for (int p = lane; p < PIXELS; p += 32) {
+        int at = pixel_offset(n, row, col, p, H, W);
+        float m = gm[p], om = 1.0f - m;
+        shown[at + 0] = (uint8_t)fminf(fmaxf(rintf(m * (float)f0 + om * (float)b0), 0.0f), 255.0f);
+        shown[at + 1] = (uint8_t)fminf(fmaxf(rintf(m * (float)f1 + om * (float)b1), 0.0f), 255.0f);
+        shown[at + 2] = (uint8_t)fminf(fmaxf(rintf(m * (float)f2 + om * (float)b2), 0.0f), 255.0f);
     }
 }
 
-/* Re-draws shown uint8 frame on GPU from (glyph, fg, bg) for closed-loop sync_shown. */
+/* Re-draws shown uint8 frame on GPU from (glyph, fg, bg) for closed-loop sync_shown (warp-per-cell). */
 static __global__ void render_shown_kernel(const int64_t *glyph, const uint8_t *fg, const uint8_t *bg,
-                                           const void *masks, int is_alpha, uint8_t *shown, int H, int W) {
+                                           const void *masks, int is_alpha, uint8_t *shown, int cells, int H, int W) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int cell = blockIdx.x * 8 + warp;
+    if (cell >= cells) return;
     int rows = H / CELL_H, cols = W / CELL_W;
-    int cell = blockIdx.x, n = cell / (rows * cols), row = cell / cols % rows, col = cell % cols;
-    if (threadIdx.x >= PIXELS) return;
+    int n = cell / (rows * cols), row = (cell / cols) % rows, col = cell % cols;
     int g = (int)glyph[cell];
     if (g < 0) g = 0;
-    int at = pixel_offset(n, row, col, threadIdx.x, H, W);
     const uint8_t *fg_c = fg + (size_t)cell * 3;
     const uint8_t *bg_c = bg + (size_t)cell * 3;
+    uint8_t f0 = fg_c[0], f1 = fg_c[1], f2 = fg_c[2];
+    uint8_t b0 = bg_c[0], b1 = bg_c[1], b2 = bg_c[2];
     if (!is_alpha) {
-        const uint8_t *c = in_mask((const int *)masks, g, threadIdx.x) ? fg_c : bg_c;
-        for (int k = 0; k < 3; k++) shown[at + k] = c[k];
+        for (int p = lane; p < PIXELS; p += 32) {
+            int at = pixel_offset(n, row, col, p, H, W);
+            int on = in_mask((const int *)masks, g, p);
+            shown[at + 0] = on ? f0 : b0;
+            shown[at + 1] = on ? f1 : b1;
+            shown[at + 2] = on ? f2 : b2;
+        }
     } else {
-        float m = ((const float *)masks)[(size_t)g * PIXELS + threadIdx.x];
-        for (int k = 0; k < 3; k++) {
-            float blended = m * (float)fg_c[k] + (1.0f - m) * (float)bg_c[k];
-            shown[at + k] = (uint8_t)fminf(fmaxf(rintf(blended), 0.0f), 255.0f);
+        const float *gm = ((const float *)masks) + (size_t)g * PIXELS;
+        for (int p = lane; p < PIXELS; p += 32) {
+            int at = pixel_offset(n, row, col, p, H, W);
+            float m = gm[p], om = 1.0f - m;
+            shown[at + 0] = (uint8_t)fminf(fmaxf(rintf(m * (float)f0 + om * (float)b0), 0.0f), 255.0f);
+            shown[at + 1] = (uint8_t)fminf(fmaxf(rintf(m * (float)f1 + om * (float)b1), 0.0f), 255.0f);
+            shown[at + 2] = (uint8_t)fminf(fmaxf(rintf(m * (float)f2 + om * (float)b2), 0.0f), 255.0f);
         }
     }
 }
@@ -1453,9 +1472,10 @@ extern "C" int aniterm_oklab_apply_render(const int64_t *glyph, const float *fg_
     if (N < 1 || H < CELL_H || W < CELL_W || H % CELL_H || W % CELL_W) return (int)cudaErrorInvalidValue;
     if ((long long)N * H * W * 3 > INT_MAX) return (int)cudaErrorInvalidValue;
     int cells = N * (H / CELL_H) * (W / CELL_W);
-    oklab_apply_render_kernel<<<cells, THREADS, 0, stream>>>(glyph, fg_lab, bg_lab, d_lab, d_half, shift_mode, hold,
-                                                             hold_half, prev_glyph, prev_fg, prev_bg, alpha_masks,
-                                                             fg_out, bg_out, shown, H, W);
+    int blocks = (cells + 7) / 8;
+    oklab_apply_render_kernel<<<blocks, 256, 0, stream>>>(glyph, fg_lab, bg_lab, d_lab, d_half, shift_mode, hold,
+                                                          hold_half, prev_glyph, prev_fg, prev_bg, alpha_masks,
+                                                          fg_out, bg_out, shown, cells, H, W);
     return (int)cudaGetLastError();
 }
 
@@ -1464,7 +1484,8 @@ extern "C" int aniterm_render_shown(const int64_t *glyph, const uint8_t *fg, con
     if (N < 1 || H < CELL_H || W < CELL_W || H % CELL_H || W % CELL_W) return (int)cudaErrorInvalidValue;
     if ((long long)N * H * W * 3 > INT_MAX) return (int)cudaErrorInvalidValue;
     int cells = N * (H / CELL_H) * (W / CELL_W);
-    render_shown_kernel<<<cells, PIXELS, 0, stream>>>(glyph, fg, bg, masks, is_alpha, shown, H, W);
+    int blocks = (cells + 7) / 8;
+    render_shown_kernel<<<blocks, 256, 0, stream>>>(glyph, fg, bg, masks, is_alpha, shown, cells, H, W);
     return (int)cudaGetLastError();
 }
 

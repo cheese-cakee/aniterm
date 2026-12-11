@@ -286,6 +286,7 @@ def test_pick_oklab_and_oklab_apply_render_match_pytorch_and_cells_render():
 
 @needs_cuda
 def test_compile_mode_matches_eager_fast_renderer():
+    torch.manual_seed(0)
     net = GlyphNetV1().cuda().eval()
     torch.nn.init.normal_(net.glyph_head.weight, std=0.05)
     eager = FastRenderer(net, half=True, compile=False)

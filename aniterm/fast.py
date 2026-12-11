@@ -614,14 +614,17 @@ def cuda_kernels_compatible(device=None, n_glyphs=739, version=3):
         return False, f"CUDA device query failed: {exc}"
     if (major, minor) < (7, 5):
         return False, f"{name} (sm_{major}{minor}) lacks Turing+ WMMA Tensor Cores"
-    # GTX 1650/1660/1660 Super/1660 Ti report sm_75 but physically lack Tensor Cores (sticky illegal instruction).
-    if "gtx 16" in name.lower():
+    # TU117/TU116 Turing GPUs report sm_75 but physically lack Tensor Cores (sticky illegal instruction on WMMA).
+    low_name = name.lower()
+    _NO_TC_SM75 = ("gtx 16", "mx450", "mx550", "t400", "t500", "t550", "t600", "t1000", "t1200", "t2000")
+    if (major, minor) == (7, 5) and any(tag in low_name for tag in _NO_TC_SM75):
         return False, f"{name} (sm_75 without Tensor Cores) uses PyTorch CUDA path"
     # v3 uses oklab_solve_tc_topk_kernel (~21 KB static SMEM, fits sm_75 64 KB); v2 dense & 1024 features need >64 KB.
     if version < 3 and (major, minor) == (7, 5) and n_glyphs > 600:
         return False, f"{name} (sm_75 64 KB SMEM limit) cannot run dense v2 kernel at {n_glyphs} glyphs"
     try:
         lib = library()
+        tc_mod.library()
         if int(n_glyphs) > int(lib.aniterm_max_glyphs()):
             return False, f"{n_glyphs} glyphs exceeds compiled kernel max ({lib.aniterm_max_glyphs()})"
     except OSError as exc:
@@ -633,23 +636,25 @@ class FastRenderer:
     """NetRenderer on fused kernels: uint8 frames in, cells out, history kept on the GPU.
     Always operates on a deep copy of `net` so the caller's network is never mutated in-place."""
 
-    def __init__(self, net, half=False, compile=False, lam=0.0, keep_bias=0.0):
-        self.net = copy.deepcopy(net).eval()
+    def __init__(self, net, half=False, compile=False, lam=0.0, keep_bias=0.0, copy_net=True):
+        dev = next(net.parameters()).device
+        if dev.type != "cuda":
+            raise ValueError(f"FastRenderer requires a CUDA model, got {dev}")
+        n_g = int(getattr(net, "n_glyphs", N_GLYPHS))
+        max_g = int(library().aniterm_max_glyphs())
+        if n_g > max_g:
+            raise ValueError(f"Model has {n_g} glyphs, exceeding kernel limit {max_g}")
+        self.net = copy.deepcopy(net).eval() if copy_net else net.eval()
         fold_bn_into_dw(self.net)
         if half:
             self.net = self.net.half()
         self.net = self.net.to(memory_format=torch.channels_last)
         self.version = int(getattr(self.net, "version", 1))
-        self.n_glyphs = int(getattr(self.net, "n_glyphs", N_GLYPHS))
+        self.n_glyphs = n_g
         self.dtype = torch.float16 if half else torch.float32
-        self.device = next(self.net.parameters()).device
-        if self.device.type != "cuda":
-            raise ValueError(f"FastRenderer requires a CUDA model, got {self.device}")
-        max_g = int(library().aniterm_max_glyphs())
-        if self.n_glyphs > max_g:
-            raise ValueError(f"Model has {self.n_glyphs} glyphs, exceeding kernel limit {max_g}")
+        self.device = dev
         self.compile = bool(compile)
-        self.bits = glyph_bits(self.device)[:min(self.n_glyphs, len(MASKS))].contiguous()
+        self.bits = glyph_bits(self.device)[:min(self.n_glyphs, len(MASKS))].contiguous() if self.version == 1 else None
         self.tc_masks = None  # built on first use: the tensor-core kernel's module imports this one
         self.oklab_tables = None
         self.prior_scale = float(self.net.prior_scale.item())
@@ -992,12 +997,11 @@ class FastRenderer:
 class GraphRenderer(FastRenderer):
     """FastRenderer recorded as ping-pong dual CUDA graphs: eliminates all GPU-to-GPU state copies per frame."""
 
-    def __init__(self, net, half=False, compile=False, lam=0.0, keep_bias=0.0):
-        super().__init__(net, half=half, compile=compile, lam=lam, keep_bias=keep_bias)
+    def __init__(self, net, half=False, compile=False, lam=0.0, keep_bias=0.0, copy_net=True):
+        super().__init__(net, half=half, compile=compile, lam=lam, keep_bias=keep_bias, copy_net=copy_net)
         self.graph = None
         self.graphs = None
         self.graph_shape = None
-        self._graph_staging_ptr = None
         self.fresh = True
         self.buf = None
         self.buf_idx = 0
@@ -1005,10 +1009,10 @@ class GraphRenderer(FastRenderer):
     def reset(self):
         self.fresh = True
 
-    def _alloc_buf(self, h, w, rows, cols):
+    def _alloc_buf(self, h, w, rows, cols, shared_shown=None):
         buf = {
             "img": torch.empty(1, h, w, 3, dtype=torch.uint8, device=self.device),
-            "shown": torch.empty(1, h, w, 3, dtype=torch.uint8, device=self.device),
+            "shown": shared_shown if shared_shown is not None else torch.empty(1, h, w, 3, dtype=torch.uint8, device=self.device),
             "glyph": torch.full((1, rows, cols), -1, dtype=torch.int64, device=self.device),
             "fg": torch.zeros(1, rows, cols, 3, dtype=torch.uint8, device=self.device),
             "bg": torch.zeros(1, rows, cols, 3, dtype=torch.uint8, device=self.device),
@@ -1023,9 +1027,9 @@ class GraphRenderer(FastRenderer):
         return buf
 
     def _step(self, src_idx, dst_idx):
-        """Upload, render from buf[src_idx] directly into buf[dst_idx] with zero state copies, and download."""
+        """Render from buf[src_idx] directly into buf[dst_idx] with zero state copies, and download.
+        H2D upload of dst["img"] happens outside the captured graph so callers can pass any pinned frame directly."""
         src, dst = self.buf[src_idx], self.buf[dst_idx]
-        dst["img"].copy_(self.staging[None], non_blocking=True)
         if self.version == 1:
             feats, relative = self.features(
                 dst["img"], src["img"], src["shown"],
@@ -1067,17 +1071,17 @@ class GraphRenderer(FastRenderer):
         self.fg_host.copy_(dst["fg"][0], non_blocking=True)
         self.bg_host.copy_(dst["bg"][0], non_blocking=True)
 
-    def capture(self):
-        """Allocate ping-pong buffers for the staging frame's size, warm up, and record dual alternating graphs."""
+    def capture(self, shape=None):
+        """Allocate ping-pong buffers (sharing one shown buffer), warm up, reclaim warmup VRAM, and capture dual graphs."""
         from aniterm.features_tc import TOPK_CANDS
 
+        target_shape = tuple(shape) if shape is not None else tuple(self.staging.shape)
         # Free old graphs/buffers BEFORE reallocating so resize never doubles peak VRAM or leaves dangling graphs.
         with torch.cuda.device(self.device):
             torch.cuda.synchronize(self.device)
             self.graphs = None
             self.graph = None
             self.graph_shape = None
-            self._graph_staging_ptr = None
             self.buf = None
             for attr in (
                 "_scratch_feats", "_scratch_rel", "_scratch_topk_idx", "_scratch_topk_rel",
@@ -1087,9 +1091,11 @@ class GraphRenderer(FastRenderer):
                     delattr(self, attr)
             torch.cuda.empty_cache()
 
-            h, w, _ = self.staging.shape
+            h, w, _ = target_shape
             rows, cols = h // CELL_H, w // CELL_W
-            self.buf = [self._alloc_buf(h, w, rows, cols) for _ in range(2)]
+            # src["shown"] dies after pixel_enc0 while dst["shown"] writes last in oklab_apply_render -> safe to share.
+            shared_shown = torch.empty(1, h, w, 3, dtype=torch.uint8, device=self.device)
+            self.buf = [self._alloc_buf(h, w, rows, cols, shared_shown=shared_shown) for _ in range(2)]
             if self.version == 1:
                 v1_feats = 3 * MASKS[0].size * 3 + self.n_glyphs
                 self._scratch_feats = torch.empty(1, rows, cols, v1_feats, dtype=self.dtype, device=self.device)
@@ -1125,13 +1131,17 @@ class GraphRenderer(FastRenderer):
             self.bg_host = torch.empty(rows, cols, 3, dtype=torch.uint8).pin_memory()
             self._sync_host_buffers(rows, cols)
 
-            # Warm up on a side stream: cuDNN and torch.compile finalize allocations and autotuning before capture.
+            # Warm up on a side stream: cuDNN and torch.compile finalize allocations before capture.
+            warmup_iters = 4 if self.compile else 2
             side = torch.cuda.Stream(device=self.device)
             side.wait_stream(torch.cuda.current_stream(self.device))
             with torch.cuda.stream(side):
-                for i in range(4):
+                for i in range(warmup_iters):
                     self._step(i & 1, (i & 1) ^ 1)
             torch.cuda.current_stream(self.device).wait_stream(side)
+            # Reclaim side-stream warmup activation blocks BEFORE capturing into g0.pool() (-15 to -20 MB VRAM).
+            torch.cuda.synchronize(self.device)
+            torch.cuda.empty_cache()
 
             g0 = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g0):
@@ -1142,8 +1152,7 @@ class GraphRenderer(FastRenderer):
 
             self.graphs = (g0, g1)
             self.graph = g0
-            self.graph_shape = tuple(self.staging.shape)
-            self._graph_staging_ptr = int(self.staging.data_ptr())
+            self.graph_shape = target_shape
             self.fresh = True
             self.buf_idx = 0
 
@@ -1167,19 +1176,16 @@ class GraphRenderer(FastRenderer):
         render_shown_gpu(b["glyph"], b["fg"], b["bg"], masks, shown=b["shown"], alpha=(self.version >= 2))
 
     @torch.no_grad()
-    def render_staged(self):
+    def render_staged(self, frame_tensor=None):
+        src_frame = self.staging if frame_tensor is None else frame_tensor
         with torch.cuda.device(self.device):
-            if (
-                self.graphs is None
-                or self.graph_shape != tuple(self.staging.shape)
-                or self._graph_staging_ptr != int(self.staging.data_ptr())
-            ):
-                self.capture()
+            if self.graphs is None or self.graph_shape != tuple(src_frame.shape):
+                self.capture(shape=tuple(src_frame.shape))
             if self.fresh:
                 # First frame has no history, so it stands in as its own previous frame and output in buf[buf_idx].
                 b = self.buf[self.buf_idx]
-                b["img"].copy_(self.staging[None], non_blocking=True)
-                b["shown"].copy_(self.staging[None], non_blocking=True)
+                b["img"].copy_(src_frame[None], non_blocking=True)
+                b["shown"].copy_(src_frame[None], non_blocking=True)
                 b["glyph"].fill_(-1)
                 b["fg"].zero_()
                 b["bg"].zero_()
@@ -1187,7 +1193,9 @@ class GraphRenderer(FastRenderer):
                     b["state"].zero_()
                     b["age"].zero_()
                 self.fresh = False
+            dst_idx = self.buf_idx ^ 1
+            self.buf[dst_idx]["img"].copy_(src_frame[None], non_blocking=True)
             self.graphs[self.buf_idx].replay()
-            self.buf_idx ^= 1
+            self.buf_idx = dst_idx
             torch.cuda.current_stream(self.device).synchronize()
             return Cells(self.glyph_host.numpy().copy(), self.fg_host.numpy().copy(), self.bg_host.numpy().copy())

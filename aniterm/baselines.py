@@ -16,9 +16,7 @@ except ImportError:  # pragma: no cover (non-POSIX)
     termios = None
 
 import numpy as np
-import pyte
 import torch
-from PIL import Image
 
 from aniterm.ansi import DEFAULT_BG, DEFAULT_FG, SGR, parse_ansi
 from aniterm.cells import Cells, split_cells, to_uint8
@@ -177,7 +175,14 @@ def png_file(image, workdir=None):
     """The image saved as a temporary PNG; yields its path."""
     with tempfile.TemporaryDirectory(dir=workdir) as tmp:
         path = Path(tmp) / "frame.png"
-        Image.fromarray(image).save(path)
+        try:
+            from PIL import Image
+
+            Image.fromarray(image).save(path)
+        except ImportError:
+            from aniterm.export import write_rgb_png
+
+            write_rgb_png(path, image)
         yield str(path)
 
 
@@ -242,6 +247,8 @@ def read_answering_queries(master):
 
 def screen_cells(output, rows, cols):
     """Feed terminal output to a virtual screen and return what it shows as cells."""
+    import pyte
+
     screen = pyte.Screen(cols, rows)
     pyte.ByteStream(screen).feed(output)
     glyph = np.zeros((rows, cols), np.int64)

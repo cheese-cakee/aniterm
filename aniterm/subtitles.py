@@ -2,9 +2,10 @@
 
 Renders subtitles directly at native terminal font resolution inside the same `?2026h..l` flush as the
 video diff (never blurred through the 6x12 glyph cells!), with row-only `DiffWriter.invalidate_rows`
-cleanup so disappearing captions never trigger a full-screen flash.
+cleanup, lazy `pysubs2`/`wcwidth` imports, O(log N + k) prefix-max-end cue lookup, and 6-key layout caching.
 """
 
+from bisect import bisect_right
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -13,25 +14,47 @@ import subprocess
 
 from aniterm.sources import build_ffmpeg_header_args, ffmpeg_input_spec, is_url
 
-try:
-    import pysubs2
-except ImportError:  # pragma: no cover
-    pysubs2 = None
-
-try:
-    from wcwidth import wcswidth
-except ImportError:  # pragma: no cover
-    def wcswidth(s):
-        return len(s)
-
 BITMAP_SUB_CODECS = {"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub", "pgssub"}
 _ASS_TAG_RE = re.compile(r"\{[^}]*\}")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_ANSI_ESC_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])")
+_CTRL_ALL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_CTRL_KEEP_NL_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 _SRT_TIME_RE = re.compile(
     r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"
 )
 
 
-@dataclass
+def sanitize_terminal_text(text, *, allow_newlines=False):
+    """Strip ANSI escape sequences and C0/C1 control characters so untrusted media text cannot hijack the TTY."""
+    if not text:
+        return ""
+    s = _ANSI_ESC_RE.sub("", str(text))
+    s = s.replace("\r\n", "\n").replace("\r", "\n" if allow_newlines else " ").replace("\t", " ")
+    return (_CTRL_KEEP_NL_RE if allow_newlines else _CTRL_ALL_RE).sub("", s)
+
+_WCSWIDTH_FN = None
+
+
+def _disp_width(s):
+    """Display column width with zero-overhead ASCII fast path and lazy `wcwidth` import."""
+    if not s:
+        return 0
+    if s.isascii():
+        return len(s)
+    global _WCSWIDTH_FN
+    if _WCSWIDTH_FN is None:
+        try:
+            from wcwidth import wcswidth as _w
+
+            _WCSWIDTH_FN = _w
+        except ImportError:  # pragma: no cover
+            _WCSWIDTH_FN = len
+    w = _WCSWIDTH_FN(s)
+    return w if w >= 0 else len(s)
+
+
+@dataclass(slots=True)
 class StreamTrack:
     stream_type: str  # "audio" or "subtitle"
     rel_index: int    # 0-based index within its type (for 0:a:N / 0:s:N)
@@ -46,7 +69,7 @@ class StreamTrack:
         return " ".join(parts) if parts else f"#{self.rel_index + 1} ({self.codec})"
 
 
-@dataclass
+@dataclass(slots=True)
 class SubtitleCue:
     start_s: float
     end_s: float
@@ -55,16 +78,97 @@ class SubtitleCue:
     top: bool = False
 
 
+class SubtitleIndex:
+    """Fast O(log N + k) interval lookup + 6-key layout-cached overlay builder for sorted SubtitleCues.
+
+    Preserves long overlapping anime signs/karaoke via `prefix_max_end` so backward scans terminate early
+    without ever dropping an active sign when shorter dialogue cues finish.
+    """
+
+    def __init__(self, cues):
+        self.cues = sorted(cues, key=lambda c: c.start_s) if cues else []
+        self._starts = [c.start_s for c in self.cues]
+        self._prefix_max_end = []
+        mx = -1.0
+        for c in self.cues:
+            if c.end_s > mx:
+                mx = c.end_s
+            self._prefix_max_end.append(mx)
+        self._cache_key = None
+        self._cache_val = (b"", frozenset())
+
+    def __len__(self):
+        return len(self.cues)
+
+    def __bool__(self):
+        return bool(self.cues)
+
+    def active_indices(self, pos_s):
+        """Return tuple of indices of all cues active at `pos_s` seconds (in chronological order)."""
+        if not self.cues:
+            return ()
+        hi = bisect_right(self._starts, pos_s) - 1
+        if hi < 0 or self._prefix_max_end[hi] < pos_s:
+            return ()
+        hits = []
+        i = hi
+        while i >= 0 and self._prefix_max_end[i] >= pos_s:
+            if self.cues[i].end_s >= pos_s:
+                hits.append(i)
+            i -= 1
+        hits.reverse()
+        return tuple(hits)
+
+    def format_overlay(self, pos_s, term_rows, term_cols, *, grid_top=0, grid_rows=None, reserve_bottom=1):
+        """Return cached `(overlay_bytes, frozenset_grid_rows)` with zero per-frame allocs on steady cues."""
+        hit_ids = self.active_indices(pos_s)
+        if not hit_ids:
+            return b"", frozenset()
+        key = (hit_ids, term_rows, term_cols, grid_top, grid_rows, reserve_bottom)
+        if key == self._cache_key:
+            return self._cache_val
+        hits = [self.cues[i] for i in hit_ids]
+        val = _format_hits_overlay(
+            hits, term_rows, term_cols, grid_top=grid_top, grid_rows=grid_rows, reserve_bottom=reserve_bottom
+        )
+        self._cache_key = key
+        self._cache_val = val
+        return val
+
+
+def _extract_rotation(video_stream):
+    """Return display rotation degrees (0, 90, 180, 270) from stream tags or side_data_list."""
+    tags = video_stream.get("tags") or {}
+    for k in ("rotate", "ROTATE"):
+        if k in tags:
+            try:
+                return int(round(float(tags[k]))) % 360
+            except (TypeError, ValueError):
+                pass
+    for sd in video_stream.get("side_data_list") or ():
+        if "rotation" in sd:
+            try:
+                return int(round(float(sd["rotation"]))) % 360
+            except (TypeError, ValueError):
+                pass
+    return 0
+
+
 def probe_media_info(path_or_url, headers=None, input_args=None):
-    """Single ffprobe call returning video metadata, total duration, audio tracks, and subtitle tracks."""
+    """Single ffprobe call returning video metadata (incl. portrait rotation), duration, audio & sub tracks."""
     cmd = ["ffprobe", "-v", "error"]
     if input_args:
         cmd += list(input_args)
     elif headers:
-        cmd += build_ffmpeg_header_args(headers, is_network=is_url(path_or_url))
+        cmd += build_ffmpeg_header_args(headers, is_network=is_url(path_or_url), url=path_or_url)
     cmd += [
         "-show_entries",
-        "format=duration:stream=index,codec_type,codec_name,avg_frame_rate,r_frame_rate,width,height,sample_aspect_ratio:stream_tags=language,title",
+        (
+            "format=duration:"
+            "stream=index,codec_type,codec_name,avg_frame_rate,r_frame_rate,width,height,sample_aspect_ratio:"
+            "stream_tags=language,title,rotate:"
+            "stream_side_data=rotation"
+        ),
         "-of", "json",
         ffmpeg_input_spec(path_or_url),
     ]
@@ -116,6 +220,10 @@ def probe_media_info(path_or_url, headers=None, input_args=None):
     h = int(video_stream.get("height") or 0)
     if w <= 0 or h <= 0:
         raise ValueError(f"{path_or_url}: invalid video dimensions {w}x{h}")
+    rot = _extract_rotation(video_stream)
+    if rot in (90, 270):
+        w, h = h, w
+        sar_num, sar_den = sar_den, sar_num
     aspect = (w * sar_num) / (h * sar_den)
 
     fps = None
@@ -160,7 +268,7 @@ def _parse_srt_fallback(text):
                 end = h2 * 3600 + m2 * 60 + s2 + ms2 / (1000.0 if len(m.group(8)) == 3 else 10.0 ** len(m.group(8)))
                 body = "\n".join(lines[i + 1 :]).strip()
                 italic = "<i>" in body.lower()
-                clean = re.sub(r"<[^>]+>", "", body).strip()
+                clean = sanitize_terminal_text(_HTML_TAG_RE.sub("", body), allow_newlines=True).strip()
                 if clean:
                     cues.append(SubtitleCue(start, end, clean, italic=italic, top=False))
                 break
@@ -168,10 +276,12 @@ def _parse_srt_fallback(text):
 
 
 def parse_subtitle_text(raw_text, fmt_hint=None):
-    """Parse ASS/SSA/SRT/WebVTT subtitle text into clean `SubtitleCue` items (filtering vector drawings)."""
+    """Parse ASS/SSA/SRT/WebVTT subtitle text into clean `SubtitleCue` items (lazy-loading pysubs2)."""
     if not raw_text or not raw_text.strip():
         return []
-    if pysubs2 is None:
+    try:
+        import pysubs2
+    except ImportError:  # pragma: no cover
         return _parse_srt_fallback(raw_text)
     try:
         subs = pysubs2.SSAFile.from_string(raw_text, format_=fmt_hint)
@@ -187,12 +297,15 @@ def parse_subtitle_text(raw_text, fmt_hint=None):
         raw = ev.text or ""
         if r"\p1" in raw or r"\p2" in raw or r"\p3" in raw or r"\p4" in raw:
             continue
-        italic = (r"\i1" in raw) or bool(getattr(subs.styles.get(ev.style), "italic", False))
-        top = any(tag in raw for tag in (r"\an7", r"\an8", r"\an9"))
-        # Convert ASS line breaks (\N, \n) and hard space (\h), then strip override tags {...}
+        style_obj = subs.styles.get(ev.style)
+        italic = (r"\i1" in raw) or bool(getattr(style_obj, "italic", False))
+        style_align = int(getattr(style_obj, "alignment", 2) or 2)
+        top = any(tag in raw for tag in (r"\an7", r"\an8", r"\an9")) or (
+            style_align in (7, 8, 9) and not any(tag in raw for tag in (r"\an1", r"\an2", r"\an3", r"\an4", r"\an5", r"\an6"))
+        )
         txt = raw.replace(r"\N", "\n").replace(r"\n", "\n").replace(r"\h", " ")
         txt = _ASS_TAG_RE.sub("", txt)
-        txt = re.sub(r"<[^>]+>", "", txt).strip()
+        txt = sanitize_terminal_text(_HTML_TAG_RE.sub("", txt), allow_newlines=True).strip()
         if not txt:
             continue
         cues.append(SubtitleCue(ev.start / 1000.0, ev.end / 1000.0, txt, italic=italic, top=top))
@@ -215,33 +328,82 @@ def load_external_subtitles(path_or_url, headers=None):
     return parse_subtitle_text(raw)
 
 
-def extract_embedded_subtitles(path_or_url, track_index=0, headers=None, input_args=None):
-    """Extract embedded text subtitle stream `0:s:<track_index>` via ffmpeg as ASS into memory."""
+def _embedded_sub_cmd(path_or_url, track_index=0, headers=None, input_args=None):
     cmd = ["ffmpeg", "-v", "error", "-nostdin"]
     if input_args:
         cmd += list(input_args)
     elif headers:
-        cmd += build_ffmpeg_header_args(headers, is_network=is_url(path_or_url))
+        cmd += build_ffmpeg_header_args(headers, is_network=is_url(path_or_url), url=path_or_url)
     cmd += [
         "-i", ffmpeg_input_spec(path_or_url),
-        "-vn", "-an",
+        "-vn", "-an", "-dn",
         "-map", f"0:s:{int(track_index)}",
         "-f", "ass", "pipe:1",
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    if res.returncode != 0:
+    return cmd
+
+
+def extract_embedded_subtitles(
+    path_or_url,
+    track_index=0,
+    headers=None,
+    input_args=None,
+    proc_holder=None,
+    cancel_event=None,
+    proc_lock=None,
+):
+    """Extract embedded text subtitle stream `0:s:<track_index>` via tracked ffmpeg Popen (killable on quit/cycle)."""
+    if cancel_event is not None and cancel_event.is_set():
         return []
-    return parse_subtitle_text(res.stdout, fmt_hint="ass")
+    cmd = _embedded_sub_cmd(path_or_url, track_index=track_index, headers=headers, input_args=input_args)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    if proc_holder is not None:
+        if proc_lock is not None:
+            with proc_lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+                    return []
+                proc_holder["proc"] = proc
+        else:
+            proc_holder["proc"] = proc
+    try:
+        out, _ = proc.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        return []
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+        return []
+    finally:
+        if proc_holder is not None:
+            if proc_lock is not None:
+                with proc_lock:
+                    if proc_holder.get("proc") is proc:
+                        proc_holder["proc"] = None
+            elif proc_holder.get("proc") is proc:
+                proc_holder["proc"] = None
+    if (cancel_event is not None and cancel_event.is_set()) or proc.returncode != 0:
+        return []
+    return parse_subtitle_text(out, fmt_hint="ass")
 
 
 def _split_long_token(token, max_cols):
-    """Split a single unbroken token (e.g. space-free CJK subtitle) so it never wraps past `max_cols`."""
+    """Split a single unbroken token (e.g. space-free CJK subtitle) keeping combining marks attached."""
     parts = []
     cur = []
     cur_w = 0
     for ch in token:
-        cw = max(1, wcswidth(ch))
-        if cur and cur_w + cw > max_cols:
+        cw = _disp_width(ch)
+        if cur and cw > 0 and cur_w + cw > max_cols:
             parts.append("".join(cur))
             cur = [ch]
             cur_w = cw
@@ -261,7 +423,7 @@ def _wrap_line(text, max_cols):
     cur = ""
     cur_w = 0
     for w in words:
-        ww = max(len(w), wcswidth(w))
+        ww = _disp_width(w)
         if ww > max_cols:
             if cur:
                 lines.append(cur)
@@ -269,7 +431,7 @@ def _wrap_line(text, max_cols):
             chunks = _split_long_token(w, max_cols)
             lines.extend(chunks[:-1])
             cur = chunks[-1]
-            cur_w = max(len(cur), wcswidth(cur))
+            cur_w = _disp_width(cur)
             continue
         if not cur:
             cur, cur_w = w, ww
@@ -285,22 +447,15 @@ def _wrap_line(text, max_cols):
 
 
 def active_cues(cues, pos_s):
-    """Return all cues active at `pos_s` seconds."""
+    """Return all cues active at `pos_s` seconds (supports SubtitleIndex or plain list)."""
     if not cues:
         return []
+    if isinstance(cues, SubtitleIndex):
+        return [cues.cues[i] for i in cues.active_indices(pos_s)]
     return [c for c in cues if c.start_s <= pos_s <= c.end_s]
 
 
-def format_subtitle_overlay(cues, pos_s, term_rows, term_cols, *, grid_top=0, grid_rows=None, reserve_bottom=1):
-    """Format active subtitles as crisp native UTF-8 ANSI overlay bytes + affected 0-based grid rows.
-
-    Returns `(overlay_bytes, covered_grid_rows)` so the caller can invalidate ONLY those rows in
-    `DiffWriter.prev` when captions change or disappear (zero full-screen flash).
-    """
-    hits = active_cues(cues, pos_s)
-    if not hits:
-        return b"", set()
-
+def _format_hits_overlay(hits, term_rows, term_cols, *, grid_top=0, grid_rows=None, reserve_bottom=1):
     max_w = max(12, term_cols - 6)
     bottom_lines = []
     top_lines = []
@@ -323,8 +478,9 @@ def format_subtitle_overlay(cues, pos_s, term_rows, term_cols, *, grid_top=0, gr
     def _emit_at(term_row_1based, text, italic):
         if term_row_1based < 1 or term_row_1based > term_rows:
             return
-        padded = f" {text} "
-        disp_w = max(len(padded), wcswidth(padded))
+        safe_txt = sanitize_terminal_text(text, allow_newlines=False)
+        padded = f" {safe_txt} "
+        disp_w = _disp_width(padded)
         col_1based = max(1, (term_cols - disp_w) // 2 + 1)
         style = "\x1b[0;3;38;2;248;250;252;48;2;12;14;20m" if italic else "\x1b[0;38;2;248;250;252;48;2;12;14;20m"
         out.append(f"\x1b[{term_row_1based};{col_1based}H{style}{padded}\x1b[0m")
@@ -343,4 +499,18 @@ def format_subtitle_overlay(cues, pos_s, term_rows, term_cols, *, grid_top=0, gr
         for idx, (ln, ital) in enumerate(top_lines):
             _emit_at(start_r + idx, ln, ital)
 
-    return "".join(out).encode("utf-8", errors="replace"), covered_grid_rows
+    return "".join(out).encode("utf-8", errors="replace"), frozenset(covered_grid_rows)
+
+
+def format_subtitle_overlay(cues, pos_s, term_rows, term_cols, *, grid_top=0, grid_rows=None, reserve_bottom=1):
+    """Format active subtitles as crisp native UTF-8 ANSI overlay bytes + affected 0-based grid rows."""
+    if isinstance(cues, SubtitleIndex):
+        return cues.format_overlay(
+            pos_s, term_rows, term_cols, grid_top=grid_top, grid_rows=grid_rows, reserve_bottom=reserve_bottom
+        )
+    hits = active_cues(cues, pos_s)
+    if not hits:
+        return b"", frozenset()
+    return _format_hits_overlay(
+        hits, term_rows, term_cols, grid_top=grid_top, grid_rows=grid_rows, reserve_bottom=reserve_bottom
+    )

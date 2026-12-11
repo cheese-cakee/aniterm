@@ -7,13 +7,7 @@ import tempfile
 import time
 import tomllib
 
-from aniterm.weights import cache_dir
-
-PRESETS = {
-    "crisp": {"tolerance": 0, "perceptual": True, "keep_bias": 0.0, "description": "Maximum edge detail (zero diff snapping)"},
-    "balanced": {"tolerance": 2, "perceptual": True, "keep_bias": 0.0, "description": "Default v3.2 balance of sharpness & stability"},
-    "smooth": {"tolerance": 4, "perceptual": True, "keep_bias": 2.0, "description": "Extra steady & lower bandwidth (great for SSH/tmux)"},
-}
+from aniterm._constants import GLYPH_TIER_NAMES, PRESETS
 
 
 def config_path(override=None):
@@ -39,8 +33,6 @@ def load_config(path=None):
     except Exception:
         return {}
 
-    from aniterm.glyphs import GLYPH_TIER_NAMES
-
     clean = {}
     if isinstance(raw.get("net"), str):
         clean["net"] = raw["net"]
@@ -65,6 +57,8 @@ def load_config(path=None):
 
 
 def history_path(cache_root=None):
+    from aniterm.weights import cache_dir
+
     return cache_dir(cache_root) / "history.json"
 
 
@@ -85,7 +79,8 @@ def save_watch_position(source, pos_s, duration_s=None, title="", cache_root=Non
     if not src or src in ("-", "pipe:0") or src.startswith("live:"):
         return
     entries = [e for e in load_history(cache_root) if e.get("source") != src]
-    finished = bool(duration_s and duration_s > 20.0 and pos_s >= duration_s - 8.0)
+    eof_margin = min(8.0, max(1.0, 0.15 * float(duration_s))) if duration_s else 0.0
+    finished = bool(duration_s and duration_s > 0.0 and pos_s >= float(duration_s) - eof_margin)
     if not finished and pos_s >= 2.0:
         entries.insert(
             0,

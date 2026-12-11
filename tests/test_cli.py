@@ -195,5 +195,35 @@ def test_demo_keep_bias_and_cuda_without_nvcc_fallback(monkeypatch, tmp_path):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(sys.stdout, "fileno", lambda: 1)
 
-    rc = demo_mod.run_demo(net_spec="v3.2", duration=0.05, fps=24.0, keep_bias=2.5)
+    rc = demo_mod.run_demo(net_spec="v3.2", duration=0.05, fps=24.0, keep_bias=2.5, synthetic=True)
     assert rc == 0 and used_keep == [2.5]
+
+
+def test_demo_default_uses_official_jjk_specialz_url(monkeypatch, tmp_path):
+    from aniterm import demo as demo_mod
+    from aniterm import play as play_mod
+    from aniterm.sources import MediaSource
+
+    seen_urls = []
+    played = []
+
+    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        "aniterm.sources.resolve_source",
+        lambda spec, **kw: (seen_urls.append(spec), MediaSource(video_url=str(tmp_path / "op.mkv"), title=kw.get("title", "op")))[1],
+    )
+    monkeypatch.setattr(
+        "aniterm.subtitles.probe_media_info",
+        lambda url, **kw: {"fps": 23.976, "aspect": 16.0 / 9.0, "duration": 90.0, "audio_tracks": [], "subtitle_tracks": []},
+    )
+    monkeypatch.setattr(
+        play_mod,
+        "play",
+        lambda ns, rows, cols, top, left, fps, aspect=None, source=None, media_info=None: played.append((ns, rows, cols, source, media_info)),
+    )
+
+    rc = demo_mod.run_demo(net_spec="v3.2", duration=5.0)
+    assert rc == 0
+    assert seen_urls == [demo_mod.DEMO_URL]
+    assert "5yb2N3pnztU" in demo_mod.DEMO_URL
+    assert len(played) == 1 and played[0][3].title == demo_mod.DEMO_TITLE and played[0][4]["duration"] == 90.0

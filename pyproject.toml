@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aniterm-cli"
-version = "0.4.0"
+version = "0.4.1"
 description = "Watch anime in your terminal at 222+ fps using pure UTF-8 text — neural glyph selection (PyTorch + RL), CUDA Tensor-Core kernels, native UTF-8 subtitles, and a C audio/ANSI engine."
 readme = "README.md"
 license = "MIT"
@@ -28,18 +28,16 @@ dependencies = [
     "safetensors",
     "pysubs2",
     "wcwidth",
+    "yt-dlp",
 ]
 
 [project.optional-dependencies]
 stream = [
     "yt-dlp",
 ]
-export = [
-    "pillow",
-]
+export = []
 full = [
     "yt-dlp",
-    "pillow",
 ]
 eval = [
     "pillow",

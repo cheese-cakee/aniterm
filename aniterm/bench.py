@@ -12,15 +12,8 @@ import time
 from pathlib import Path
 
 import numpy as np
-import torch
 
-from aniterm.ansi import DiffWriter, to_ansi_diff, to_ansi_diff_bytes, tables_for_net
-from aniterm.baselines import exact_cells
-from aniterm.cells import render
-from aniterm.fast import FastRenderer, GraphRenderer
-from aniterm.glyphs import CELL_H, CELL_W, MASKS
-from aniterm.net import NetRenderer, load_net
-from aniterm.train import load_frames, split
+from aniterm._constants import DEFAULT_PRESET
 
 GPU_FIELDS = (
     "name",
@@ -48,6 +41,8 @@ def parse_grid(spec):
 
 def environment():
     """Capture live GPU clocks, temperature, power, driver, and runtime versions."""
+    import torch
+
     gpu_info = {}
     try:
         proc = subprocess.run(
@@ -71,12 +66,28 @@ def environment():
     }
 
 
+def load_frames(*args, **kwargs):
+    """Lazy proxy to `aniterm.train.load_frames` (keeps `aniterm bench` usable without [eval] deps)."""
+    from aniterm.train import load_frames as _lf
+
+    return _lf(*args, **kwargs)
+
+
+def split(*args, **kwargs):
+    """Lazy proxy to `aniterm.train.split`."""
+    from aniterm.train import split as _sp
+
+    return _sp(*args, **kwargs)
+
+
 def load_bench_frames(cols, rows, count):
-    """Load held-out Sol Levante frames (or procedural anime frames if local dataset is absent)."""
+    """Load held-out Sol Levante frames (or procedural anime frames if local dataset/cv2 is absent)."""
+    from aniterm.glyphs import CELL_H, CELL_W
+
     width, height = cols * CELL_W, rows * CELL_H
     try:
         _, held_out = split(load_frames())
-    except FileNotFoundError:
+    except (FileNotFoundError, ImportError):
         from aniterm.demo import generate_demo_frame
 
         print(
@@ -87,7 +98,12 @@ def load_bench_frames(cols, rows, count):
     selected = held_out[:count]
     if selected.shape[1:3] == (height, width):
         return np.ascontiguousarray(selected)
-    import cv2
+    try:
+        import cv2
+    except ImportError:
+        from aniterm.demo import generate_demo_frame
+
+        return np.stack([generate_demo_frame(i, height, width) for i in range(count)])
 
     resized = np.empty((len(selected), height, width, 3), dtype=np.uint8)
     for i, frame in enumerate(selected):
@@ -96,6 +112,8 @@ def load_bench_frames(cols, rows, count):
 
 
 def _sync_device():
+    import torch
+
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
@@ -147,6 +165,8 @@ def _chunks(seq, rounds):
 
 def checkpoint_info(net, checkpoint_path=None):
     """Describe loaded GlyphNet version, dimensions, and glyph vocabulary size."""
+    from aniterm.glyphs import MASKS
+
     info = {
         "net_version": int(getattr(net, "version", 1)),
         "net_width": int(getattr(net, "width", 0)),
@@ -161,6 +181,9 @@ def checkpoint_info(net, checkpoint_path=None):
 def parity_check(graph_cells, ref_cells, pair, is_v2, tolerance=0, perceptual=False, use_rep=True,
                  masks=None, custom_tables=None):
     """Verify pixel parity (graph fp16 vs NetRenderer fp32) and exact C-vs-Python ANSI diff parity."""
+    from aniterm.ansi import to_ansi_diff, to_ansi_diff_bytes
+    from aniterm.cells import render
+
     g_img = render(graph_cells, alpha=is_v2, masks=masks).astype(np.float32)
     r_img = render(ref_cells, alpha=is_v2, masks=masks).astype(np.float32)
     diff = np.abs(g_img - r_img)
@@ -185,10 +208,7 @@ def parity_check(graph_cells, ref_cells, pair, is_v2, tolerance=0, perceptual=Fa
 
 
 def main(argv=None):
-    from aniterm.play import cuda_kernels_built
-    from aniterm.weights import DEFAULT_PRESET, resolve_net_path
-
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog="aniterm bench", description=__doc__)
     parser.add_argument("checkpoint", nargs="?", default=None, help="Optional checkpoint path or preset")
     parser.add_argument("--net", default=None, help=f"Checkpoint path or preset (default: {DEFAULT_PRESET})")
     parser.add_argument("--out", type=Path, default=None, help="Optional directory to save bench.json & profile.txt")
@@ -203,6 +223,15 @@ def main(argv=None):
     parser.add_argument("--oracle-frames", type=int, default=30, help="max timed frames for Python to_ansi_diff oracle")
     args = parser.parse_args(argv)
 
+    import torch
+    from aniterm.ansi import DiffWriter, c_encoder_available, tables_for_net, to_ansi_diff, to_ansi_diff_bytes
+    from aniterm.baselines import exact_cells
+    from aniterm.fast import GraphRenderer, cuda_kernels_compatible
+    from aniterm.glyphs import CELL_H, CELL_W
+    from aniterm.net import NetRenderer, load_net
+    from aniterm.play import cuda_kernels_built
+    from aniterm.weights import resolve_net_path
+
     ckpt_spec = args.net or args.checkpoint or DEFAULT_PRESET
     ckpt_path = resolve_net_path(ckpt_spec)
     cols, rows = parse_grid(args.grid)
@@ -212,11 +241,15 @@ def main(argv=None):
 
     has_cuda = torch.cuda.is_available()
     has_mps = (not has_cuda) and hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
-    has_graph = has_cuda and cuda_kernels_built()
     device = "cuda" if has_cuda else ("mps" if has_mps else "cpu")
     sync_gpu = has_cuda or has_mps
     net = load_net(ckpt_path, device=device)
     is_v2 = int(getattr(net, "version", 1)) >= 2
+    has_graph = (
+        has_cuda
+        and cuda_kernels_built()
+        and cuda_kernels_compatible(n_glyphs=int(getattr(net, "n_glyphs", 739)), version=int(getattr(net, "version", 1)))[0]
+    )
     custom_tables = tables_for_net(net)
     masks_np = (
         net.masks.detach().float().cpu().numpy().reshape(-1, CELL_H, CELL_W)
@@ -225,7 +258,7 @@ def main(argv=None):
     graph_renderer = GraphRenderer(net, half=True) if has_graph else None
     compiled_renderer = GraphRenderer(net, half=True, compile=True) if (has_graph and args.compile) else None
     net_renderer = NetRenderer(net)
-    exact_fn = lambda f: exact_cells(f, oklab=is_v2, alpha=is_v2)
+    exact_fn = lambda f: exact_cells(f, oklab=is_v2, alpha=is_v2, device=device)
 
     # Pre-render consecutive real cell frames so ANSI diff benchmarks measure genuine frame-to-frame diffs.
     pre_renderer = GraphRenderer(net, half=True) if has_graph else NetRenderer(net)
@@ -235,9 +268,12 @@ def main(argv=None):
     timed_pairs = cell_pairs[max(0, args.warmup - 1):]
     rounds = max(1, min(args.rounds, len(timed_frames), len(timed_pairs)))
 
-    diff_writer = DiffWriter(
-        -1, rows, cols, tolerance=args.tolerance, perceptual=args.perceptual, use_rep=use_rep,
-        custom_tables=custom_tables,
+    diff_writer = (
+        DiffWriter(
+            -1, rows, cols, tolerance=args.tolerance, perceptual=args.perceptual, use_rep=use_rep,
+            custom_tables=custom_tables,
+        )
+        if c_encoder_available() else None
     )
 
     # Warm up all candidates before interleaved timing (and capture last warmup output for parity verification).
@@ -256,11 +292,12 @@ def main(argv=None):
         if compiled_renderer is not None:
             compiled_renderer(timed_frames[0])
     for cur, prev in warmup_pairs:
-        diff_writer.encode(cur)
-        to_ansi_diff_bytes(
-            cur, prev, tolerance=args.tolerance, perceptual=args.perceptual, use_rep=use_rep,
-            custom_tables=custom_tables,
-        )
+        if diff_writer is not None:
+            diff_writer.encode(cur)
+            to_ansi_diff_bytes(
+                cur, prev, tolerance=args.tolerance, perceptual=args.perceptual, use_rep=use_rep,
+                custom_tables=custom_tables,
+            )
         to_ansi_diff(
             cur, prev, tolerance=args.tolerance, perceptual=args.perceptual, use_rep=use_rep,
             custom_tables=custom_tables,
@@ -289,24 +326,25 @@ def main(argv=None):
     runners.update({
         "net_fp32": (net_renderer, frame_chunks, sync_gpu),
         "exact_frame": (exact_fn, frame_chunks, sync_gpu),
-        "c_diff_writer": (lambda pair: diff_writer.encode(pair[0]), pair_chunks, False),
-        "c_diff_bytes": (
+    })
+    if diff_writer is not None:
+        runners["c_diff_writer"] = (lambda pair: diff_writer.encode(pair[0]), pair_chunks, False)
+        runners["c_diff_bytes"] = (
             lambda pair: to_ansi_diff_bytes(
                 pair[0], pair[1], tolerance=args.tolerance, perceptual=args.perceptual, use_rep=use_rep,
                 custom_tables=custom_tables,
             ),
             pair_chunks,
             False,
+        )
+    runners["py_diff_oracle"] = (
+        lambda pair: to_ansi_diff(
+            pair[0], pair[1], tolerance=args.tolerance, perceptual=args.perceptual, use_rep=use_rep,
+            custom_tables=custom_tables,
         ),
-        "py_diff_oracle": (
-            lambda pair: to_ansi_diff(
-                pair[0], pair[1], tolerance=args.tolerance, perceptual=args.perceptual, use_rep=use_rep,
-                custom_tables=custom_tables,
-            ),
-            oracle_chunks,
-            False,
-        ),
-    })
+        oracle_chunks,
+        False,
+    )
 
     env_before = environment()
     samples = interleaved_bench(runners, rounds)

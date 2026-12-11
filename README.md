@@ -28,16 +28,22 @@ No Sixel, no Kitty graphics. **222+ fps** on a laptop GPU.
 |---|---|---|
 | **Linux / WSL2 + NVIDIA GPU (RTX 20xx+)** | FP16 Tensor-Core CUDA Graphs + C | **445 fps** / **222 fps** *(measured on RTX 4050)* |
 | **macOS Apple Silicon (M2–M4) / AMD ROCm** | Optimized GEMM PyTorch MPS / ROCm + C | **Real-time** at `160×45` (GPU-accelerated) |
-| **Linux / macOS / Windows CPU-only** | PyTorch CPU fallback + C ANSI | Low FPS — best at smaller terminal grids (`~100×28`) |
+| **Linux / macOS / Windows CPU-only** | PyTorch CPU fallback (+ C ANSI on Linux/macOS) | Low FPS — best at smaller terminal grids (`~100×28`) |
 
 ## Quickstart
 
 Needs Python 3.12+, `ffmpeg`/`ffprobe`, and any 24-bit truecolor terminal. Weights auto-download on first run (SHA-256 verified `.safetensors`).
 
-**Install from PyPI (recommended — installs the `aniterm` CLI + prebuilt C/CUDA binaries):**
+**One-command install (skips `ffmpeg`, `uv`, or PyTorch if already present on your system):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/cheese-cakee/aniterm/main/install.sh | sh
+```
+
+**Or install directly from PyPI (includes `yt-dlp`, subtitles, and prebuilt Linux CUDA / macOS ARM64 binaries):**
 ```bash
 uv tool install aniterm-cli --torch-backend=auto   # auto-picks CUDA / MPS / CPU PyTorch
-# or: pipx install aniterm-cli
+# or inside an existing PyTorch venv (skips re-downloading torch):
+pip install aniterm-cli
 ```
 
 **Or build from source:**
@@ -49,11 +55,11 @@ PATH=/usr/local/cuda/bin:$PATH make all        # builds C ANSI/player/audio + CU
 
 **Play anything:**
 ```bash
-aniterm demo                                   # 8-second interactive demo (no local files needed)
+aniterm demo                                   # stream JJK S2 OP ("SPECIALZ") via YouTube (cached after 1st run)
 aniterm video.mp4                              # audio, native UTF-8 subtitles & perceptual diff ON
 aniterm ./episodes/ --loop                     # play a folder or .m3u playlist (< / > prev/next)
 aniterm -c                                     # resume right where you left off
-aniterm "https://www.youtube.com/watch?v=..."  # YouTube / web URLs (requires yt-dlp)
+aniterm "https://www.youtube.com/watch?v=..."  # any YouTube / web URL (yt-dlp included)
 aniterm export clip.mp4 -s 10 -d 8 -o out.mp4 --split   # shareable MP4, GIF, or .cast
 ```
 
@@ -138,7 +144,7 @@ aniterm video.mp4 --net vq1024
 
 - **Seeing `□` tofu boxes?** Your terminal font lacks Unicode 16 octants (`U+1CD00..`). `aniterm` auto-selects a safe tier by default; force `--glyphs octants` (Ghostty/Kitty), `--glyphs sextants`, or `--glyphs blocks`, or install **Cascadia Mono ≥ 2404.23** (`aniterm setup`).
 - **YouTube URL fails with HTTP 403 / format error?** Install `yt-dlp` plus a JS runtime (`deno` or Node 20+), or pass `--cookies-from-browser chrome`.
-- **No sound in WSL2 / SSH?** Audio auto-disables over SSH. Locally, run `make audio` (builds the native C `miniaudio` engine) or install `ffplay`.
+- **No sound in WSL2 / SSH?** Audio auto-disables over SSH. Locally, prebuilt wheels include the native C `miniaudio` engine (from source: `make audio`), or install `ffplay`.
 - **Low FPS?** Run `aniterm doctor` to confirm CUDA/MPS is active. On CPU-only hosts, shrink the terminal window or pass `--preset smooth`.
 
 ## Weights
@@ -174,8 +180,8 @@ ffmpeg / yt-dlp cache -> C pthread DecoderReader (or Python fallback)
 ```bash
 aniterm video.mp4                     # play file, folder, playlist, URL, webcam, or `-`
 aniterm -c                            # resume last watched video
-aniterm demo [--synthetic]            # interactive 8-second demo
-aniterm export clip.mp4 -o out.mp4    # export MP4 / GIF / .cast / PNG (--split)
+aniterm demo [--synthetic]            # stream JJK S2 OP ("SPECIALZ") via YouTube (or offline scene)
+aniterm export clip.mp4 -o out.mp4    # export MP4 / WebM / GIF / .cast / PNG (--split)
 aniterm history [--clear]             # view watch-later timestamps
 aniterm doctor [--json]               # GPU/CUDA/MPS/ROCm, fonts, glyph tier & ffmpeg check
 aniterm setup [--apply] [--vq1024]    # Windows Terminal fragment + Linux/macOS font snippets

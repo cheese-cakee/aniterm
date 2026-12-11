@@ -23,33 +23,16 @@ import tempfile
 import time
 from pathlib import Path
 
-RELEASE_TAG = "v3.2"
-REPO_SLUG = "cheese-cakee/aniterm"
-RELEASE_BASE = f"https://github.com/{REPO_SLUG}/releases/download/{RELEASE_TAG}"
-HF_MIRROR_BASE = f"https://huggingface.co/{REPO_SLUG}/resolve/{RELEASE_TAG}"
-USER_AGENT = f"aniterm/{RELEASE_TAG.lstrip('v')}"
-
-# Pinned release manifest: name -> (filename, sha256_hex_or_None, description)
-ASSETS = {
-    "v3.2": (
-        "aniterm_v32.safetensors",
-        "708ca378470e83442f0477cf4f84522e1d3210410500c69f46c9efca6e87544f",
-        "GlyphNet v3.2 flagship (stock 739 Cascadia Mono, nonlinear reranker + Stage-2 RL)",
-    ),
-    "vq1024": (
-        "aniterm_vq1024.safetensors",
-        "de6caadd98dccecc550fb7ced655c4a8655ee8bfab6534d06933e20fdc26460c",
-        "GlyphNet v3 VQ-1024a custom-font upgrade (requires AnitermVQ1024.ttf)",
-    ),
-    "vq1024-font": (
-        "AnitermVQ1024.ttf",
-        "14903e637cbe9b55e81542e075628daa2c024d8bb2aed03e8d91c87d767021c6",
-        "Custom monospace TrueType PUA font (U+E000..U+E3FF) for --net vq1024",
-    ),
-}
-
-DEFAULT_PRESET = "v3.2"
-MODEL_PRESETS = ("v3.2", "vq1024")
+from aniterm._constants import (
+    ASSETS,
+    DEFAULT_PRESET,
+    HF_MIRROR_BASE,
+    MODEL_PRESETS,
+    RELEASE_BASE,
+    RELEASE_TAG,
+    REPO_SLUG,
+    USER_AGENT,
+)
 
 
 def _truthy_env(key):
@@ -171,11 +154,12 @@ def fetch_asset(
     import urllib.request
 
     lock_fd = None
-    lock_path = dst_dir / f".{filename}.lock"
+    lock_key = hashlib.sha256(str(dst.resolve()).encode("utf-8")).hexdigest()[:16]
+    lock_path = Path(tempfile.gettempdir()) / f"aniterm-{lock_key}.lock"
     try:
         try:
             import fcntl
-            lock_fd = open(lock_path, "wb")
+            lock_fd = open(lock_path, "a+b")
             fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
             # Another process may have completed the download while we waited for the lock.
             if dst.is_file() and (expected_sha is None or sha256_file(dst) == expected_sha):
@@ -187,11 +171,12 @@ def fetch_asset(
             for attempt in range(retries):
                 tmp_path = None
                 t0 = time.monotonic()
+                last_bar = 0.0
                 try:
                     if not quiet and not show_bar:
                         print(f"[aniterm] downloading {filename} from {url} ...", file=sys.stderr)
                     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-                    with urllib.request.urlopen(req, timeout=45) as resp:
+                    with urllib.request.urlopen(req, timeout=15) as resp:
                         clen = resp.headers.get("Content-Length")
                         total = int(clen) if clen and clen.isdigit() else 0
                         done = 0
@@ -199,14 +184,17 @@ def fetch_asset(
                             tmp_path = Path(tmp.name)
                             h = hashlib.sha256()
                             while True:
-                                chunk = resp.read(1 << 16)
+                                chunk = resp.read(1 << 18)
                                 if not chunk:
                                     break
                                 tmp.write(chunk)
                                 h.update(chunk)
                                 done += len(chunk)
                                 if show_bar:
-                                    _render_progress(name, done, total, time.monotonic() - t0, sys.stderr)
+                                    now = time.monotonic()
+                                    if now - last_bar >= 0.08 or (total > 0 and done >= total):
+                                        _render_progress(name, done, total, now - t0, sys.stderr)
+                                        last_bar = now
                     if show_bar:
                         sys.stderr.write("\n")
                         sys.stderr.flush()
@@ -240,7 +228,7 @@ def fetch_asset(
                     if tmp_path is not None:
                         tmp_path.unlink(missing_ok=True)
                     if attempt + 1 < retries:
-                        time.sleep(0.75 * (attempt + 1))
+                        time.sleep(0.5 * (attempt + 1))
                 except BaseException:
                     if show_bar:
                         sys.stderr.write("\n")
@@ -254,7 +242,6 @@ def fetch_asset(
                 lock_fd.close()
             except OSError:
                 pass
-            lock_path.unlink(missing_ok=True)
 
     hint = f" (expected sha256={expected_sha})" if expected_sha else ""
     raise RuntimeError(
@@ -367,11 +354,24 @@ def main(argv=None):
         elif sub == "dir":
             raw = ["--dir", *tail]
         elif sub == "download":
-            raw = ["--download", *(tail or [DEFAULT_PRESET])]
+            if any(t in ("-h", "--help") for t in tail):
+                raw = ["--help"]
+            else:
+                pos_assets = [t for t in tail if not t.startswith("-")]
+                flag_tail = [t for t in tail if t.startswith("-")]
+                raw = ["--download", *(pos_assets or [DEFAULT_PRESET]), *flag_tail]
 
     p = argparse.ArgumentParser(
         prog="aniterm weights",
-        description="List, download, or clean verified aniterm release weights & fonts",
+        description=(
+            "List, download, or clean verified aniterm release weights & fonts.\n\n"
+            "Subcommands:\n"
+            "  aniterm weights list              List assets and cache status\n"
+            "  aniterm weights download [NAME]   Download preset (default: v3.2, or vq1024, vq1024-font)\n"
+            "  aniterm weights clean             Remove cached weights & fonts\n"
+            "  aniterm weights dir               Print the cache directory path"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("--list", action="store_true", help="List available release assets and cache status")
     p.add_argument("--download", nargs="+", metavar="ASSET", help="Download one or more assets by preset name")
@@ -384,17 +384,22 @@ def main(argv=None):
     cdir = cache_dir(args.cache_dir)
     if args.dir:
         print(cdir)
-        return
+        return 0
     if args.clean:
         removed, freed = clean_cache(cdir)
         if removed:
             print(f"Removed {len(removed)} file(s) ({_fmt_bytes(freed)}) from {cdir}")
         else:
             print(f"Cache already clean ({cdir})")
-        return
+        return 0
     if args.download:
         for name in args.download:
-            path = fetch_asset(name, cache_root=cdir, offline=args.offline)
+            try:
+                path = fetch_asset(name, cache_root=cdir, offline=args.offline)
+            except (KeyError, RuntimeError, OSError) as exc:
+                msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
+                print(f"error: {msg}", file=sys.stderr)
+                return 1
             print(f"{name}: {path} (sha256={sha256_file(path)[:16]}...)")
     if args.list or not args.download:
         info = cache_summary(cdir)
@@ -406,6 +411,7 @@ def main(argv=None):
             sha_s = row["sha256_pinned"][:12] if row["sha256_pinned"] else "unpinned"
             sz = _fmt_bytes(row["size_bytes"]) if row["cached"] else "-"
             print(f"  {row['name']:<12} {tag:<9} {row['filename']:<28} {sz:>9}  sha={sha_s}  {row['description']}")
+    return 0
 
 
 if __name__ == "__main__":

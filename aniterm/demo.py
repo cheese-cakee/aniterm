@@ -1,17 +1,19 @@
-"""Interactive demo (`aniterm demo`): real CC-BY anime clip with automatic zero-ffmpeg procedural fallback.
+"""Interactive demo (`aniterm demo`): streams the official JJK S2 Shibuya OP ("SPECIALZ") via yt-dlp.
 
-- Tries a cached/local CC-BY 4.0 Sol Levante clip when ffmpeg is installed and not `--synthetic`.
-- Automatically falls back to the zero-file, zero-ffmpeg cel-shaded NumPy anime-stress demo whenever
-  `--synthetic` is passed, `ffmpeg` is absent, `--offline` is set, or no clip is cached.
-- Full live `KeyReader` support: Space pause, k/K steady bias, A split-screen A/B, i HUD, q/Esc quit.
+- Streams & caches the official TOHO animation creditless OP from YouTube (no copyrighted media hosted in repo).
+- Repeat `aniterm demo` runs play instantly from `~/.cache/aniterm/media/` with full audio and live controls.
+- Keep `--synthetic` (and `generate_demo_frame`) for offline tests and `aniterm bench`.
 """
 
 import math
-from pathlib import Path
 import shutil
 import sys
 import time
 import numpy as np
+
+# Official TOHO animation creditless Jujutsu Kaisen S2 Shibuya Incident Opening — King Gnu "SPECIALZ"
+DEMO_URL = "https://www.youtube.com/watch?v=5yb2N3pnztU"
+DEMO_TITLE = 'JJK S2 OP — "SPECIALZ" (TOHO animation)'
 
 
 def generate_demo_frame(frame_idx, height, width, fps=24.0):
@@ -75,17 +77,9 @@ def generate_demo_frame(frame_idx, height, width, fps=24.0):
     return np.clip(img, 0.0, 255.0).astype(np.uint8)
 
 
-def _find_local_cc_by_clip():
-    """Find a cached CC-BY Sol Levante clip if installed in aniterm's cache directory."""
-    from aniterm.weights import cache_dir
-
-    p = cache_dir() / "sol_levante_demo.mp4"
-    return p if (p.is_file() and p.stat().st_size > 10_000) else None
-
-
 def run_demo(
     net_spec="v3.2",
-    duration=8.0,
+    duration=None,
     fps=24.0,
     tolerance=2,
     perceptual=True,
@@ -93,8 +87,9 @@ def run_demo(
     offline=False,
     glyph_tier="auto",
     synthetic=False,
+    cookies_from_browser=None,
 ):
-    """Run an interactive demo live in the terminal (real CC-BY clip when cached + ffmpeg, else procedural)."""
+    """Run the interactive demo live in the terminal (official JJK S2 OP via yt-dlp; `--synthetic` offline fallback)."""
     from types import SimpleNamespace
     from aniterm.ansi import tables_for_net
     from aniterm.controls import KeyReader, format_hud_bytes
@@ -106,34 +101,89 @@ def run_demo(
         _half_block_left_half,
         fit_grid,
         make_diff_writer,
-        make_renderer,
         play,
-        probe,
         select_device,
         write_all,
     )
     _enable_win32_vt()
 
-    # If a CC-BY Sol Levante clip is cached locally and ffmpeg/ffprobe are available, play real anime!
-    if not synthetic and shutil.which("ffmpeg") and shutil.which("ffprobe"):
-        clip = _find_local_cc_by_clip()
-        if clip is not None:
-            size = shutil.get_terminal_size((120, 36))
-            clip_fps, clip_aspect = probe(clip)
+    # Default: stream & cache official TOHO animation JJK S2 OP ("SPECIALZ") via yt-dlp
+    if not synthetic and not offline:
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            raise SystemExit(
+                "aniterm demo needs `ffmpeg` and `ffprobe` on PATH.\n"
+                "  Install with: brew install ffmpeg   (macOS)  |  sudo apt install ffmpeg   (Ubuntu/WSL)\n"
+                "  Or run offline synthetic stress test: aniterm demo --synthetic"
+            )
+        size = shutil.get_terminal_size((120, 36))
+        est_rows, _, _, _ = fit_grid(size.columns, size.lines, 16.0 / 9.0)
+        if est_rows < 12:
+            raise SystemExit(f"terminal is {size.columns}x{size.lines}; zoom out or resize to at least 12 rows")
+
+        import threading
+        from aniterm._constants import MODEL_PRESETS
+        from aniterm.sources import resolve_source
+        from aniterm.subtitles import probe_media_info
+
+        # Overlap release weight fetch (on first run) with yt-dlp media fetch!
+        weight_thread = None
+        if net_spec in MODEL_PRESETS:
+            from aniterm.weights import fetch_asset
+
+            def _prefetch_weights():
+                try:
+                    fetch_asset(net_spec, quiet=True)
+                except Exception:
+                    pass
+
+            weight_thread = threading.Thread(target=_prefetch_weights, name="aniterm-weights", daemon=True)
+            weight_thread.start()
+
+        max_h = 720 if size.lines * 12 > 480 else 480
+        src = None
+        try:
+            src = resolve_source(
+                DEMO_URL,
+                title=DEMO_TITLE,
+                max_height=max_h,
+                cookies_from_browser=cookies_from_browser,
+                quiet=False,
+            )
+        except KeyboardInterrupt:
+            return 130
+        except RuntimeError as exc:
+            first_line = str(exc).splitlines()[0]
+            print(
+                f"[aniterm] Could not fetch online demo ({first_line}); falling back to offline --synthetic demo.\n"
+                "          Tip: pass `--cookies-from-browser chrome` if YouTube blocks your IP, or play any local file: `aniterm video.mp4`",
+                file=sys.stderr,
+            )
+            src = None
+        else:
+            if weight_thread is not None:
+                weight_thread.join(timeout=30.0)
+
+        if src is not None:
+            src.title = DEMO_TITLE
+            info = probe_media_info(src.video_url, headers=src.headers, input_args=src.input_args)
+            clip_fps, clip_aspect = info["fps"], info["aspect"]
             rows, cols, top, left = fit_grid(size.columns, size.lines, clip_aspect)
-            if rows >= 12:
-                ns = SimpleNamespace(
-                    video=clip, net=net_spec, start=0.0, duration=duration,
-                    audio=True, tolerance=tolerance, perceptual=perceptual,
-                    av_offset=0.0, sync_shown=False, compile=False,
-                    keep_bias=keep_bias, lam=0.0, hud=True, offline=offline,
-                    quiet=False, glyphs=glyph_tier, mouse=False, loop=False,
-                    volume=100, sub_burn=False, no_subs=True, json_stats=False,
-                    save_history=False, stats=None,
-                )
-                play(ns, rows, cols, top, left, clip_fps, aspect=clip_aspect)
-                print("Try your own video or URL: aniterm video.mp4  |  aniterm https://youtube.com/...", file=sys.stderr)
-                return 0
+            if rows < 12:
+                raise SystemExit(f"terminal is {size.columns}x{size.lines}; zoom out or resize to at least 12 rows")
+            ns = SimpleNamespace(
+                video=src.video_url, source=src, net=net_spec, start=0.0, duration=duration,
+                audio=True, tolerance=tolerance, perceptual=perceptual,
+                av_offset=0.0, sync_shown=False, compile=False,
+                keep_bias=keep_bias, lam=0.0, hud=False, offline=offline,
+                quiet=False, glyphs=glyph_tier, mouse=False, loop=False,
+                volume=100, sub_burn=False, no_subs=True, json_stats=False,
+                save_history=False, stats=None,
+            )
+            play(ns, rows, cols, top, left, clip_fps, aspect=clip_aspect, source=src, media_info=info)
+            print("Play any local file, folder, or YouTube URL: aniterm video.mp4  |  aniterm https://youtube.com/...", file=sys.stderr)
+            return 0
+
+    duration = 8.0 if duration is None else float(duration)
 
     size = shutil.get_terminal_size((120, 36))
     term_rows, term_cols = size.lines, size.columns
@@ -142,7 +192,6 @@ def run_demo(
         raise SystemExit(f"terminal is {term_cols}x{term_rows}; zoom out or resize to at least 12 rows")
 
     import inspect
-    import torch
     from aniterm.fast import GraphRenderer, cuda_kernels_compatible
     from aniterm.glyphs import apply_glyph_tier
     from aniterm.net import NetRenderer, load_net

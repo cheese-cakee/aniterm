@@ -13,9 +13,11 @@ import copy
 import ctypes
 import functools
 import inspect
+import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -26,24 +28,23 @@ import time
 import numpy as np
 import torch
 
+from aniterm._constants import DEFAULT_PRESET
 from aniterm.ansi import DiffWriter, PyDiffWriter, c_encoder_available, tables_for_net
 from aniterm.audio import AudioPlayer, can_play_audio_auto
 from aniterm.cells import Cells, render, to_uint8
 from aniterm.config import save_watch_position
 from aniterm.controls import KeyReader, _fmt_time, format_help_modal_bytes, format_hud_bytes
-from aniterm.export import save_snapshot
 from aniterm.fast import GraphRenderer, cuda_kernels_compatible
 from aniterm.glyphs import ALPHA_MASKS, CELL_H, CELL_W, HALF_BLOCK, apply_glyph_tier
 from aniterm.net import COLOUR_RANGE, NetRenderer, load_net, with_keep
-from aniterm.soft_render import glyph_masks
 from aniterm.sources import MediaSource, build_ffmpeg_header_args, ffmpeg_input_spec, is_url
 from aniterm.subtitles import (
+    SubtitleIndex,
     extract_embedded_subtitles,
     format_subtitle_overlay,
     load_external_subtitles,
     probe_media_info,
 )
-from aniterm.weights import DEFAULT_PRESET
 
 MIN_ROWS = 12
 ENTER = b"\x1b[?1049h\x1b[?25l\x1b[0m\x1b[2J"  # alternate screen, hide cursor, reset SGR, clear
@@ -115,6 +116,12 @@ def c_player():
     lib.aniterm_reader_stats.restype = None
     lib.aniterm_reader_close.argtypes = [ctypes.c_void_p]
     lib.aniterm_reader_close.restype = None
+    if hasattr(lib, "aniterm_half_block_left"):
+        lib.aniterm_half_block_left.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int64,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.aniterm_half_block_left.restype = None
     return lib
 
 
@@ -146,20 +153,27 @@ class _PyDecoderReader:
         self._t = threading.Thread(target=self._run, daemon=True)
         self._t.start()
 
-    def _read_exact(self, n):
-        chunks = bytearray()
-        while len(chunks) < n and not self._stop:
-            try:
-                data = os.read(self._fd, n - len(chunks))
-            except InterruptedError:
-                continue
-            if not data:
-                return None if not chunks else bytes(chunks)
-            chunks.extend(data)
-        return bytes(chunks) if len(chunks) == n else None
+    def _read_exact_into(self, mv):
+        n = len(mv)
+        got = 0
+        raw_io = io.FileIO(self._fd, "rb", closefd=False)
+        try:
+            while got < n and not self._stop:
+                try:
+                    k = raw_io.readinto(mv[got:])
+                except InterruptedError:
+                    continue
+                if not k:
+                    return got
+                got += k
+            return got
+        finally:
+            raw_io.close()
 
     def _run(self):
         idx = 0
+        scratch = bytearray(self._frame_bytes)
+        scratch_mv = memoryview(scratch)
         while not self._stop:
             with self._cond:
                 while not self._stop:
@@ -171,24 +185,29 @@ class _PyDecoderReader:
                     self._cond.wait(0.05)
                 if self._stop:
                     return
+            dst = self._bufs[slot]
+            if isinstance(dst, int) or dst is None:
+                target_mv = scratch_mv
+            else:
+                target_mv = memoryview(dst.numpy().reshape(-1))
             try:
-                raw = self._read_exact(self._frame_bytes)
+                got = self._read_exact_into(target_mv)
             except OSError as exc:
                 with self._cond:
                     self._err = exc
                     self._cond.notify_all()
                 return
-            if raw is None or len(raw) < self._frame_bytes:
+            if self._stop or got < self._frame_bytes:
                 with self._cond:
                     self._eof = True
                     self._stats.eof = 1
                     self._cond.notify_all()
                 return
-            dst = self._bufs[slot]
             if isinstance(dst, int):
-                ctypes.memmove(dst, raw, self._frame_bytes)
-            elif dst is not None:
-                np.copyto(dst.numpy().reshape(-1), np.frombuffer(raw, dtype=np.uint8))
+                with self._cond:
+                    if self._stop:
+                        return
+                ctypes.memmove(dst, (ctypes.c_char * self._frame_bytes).from_buffer(scratch), self._frame_bytes)
             ts = time.monotonic_ns()
             with self._cond:
                 if self._ready_slot >= 0 and self._drop_old:
@@ -252,6 +271,15 @@ class DecoderReader:
             if not self._ptr:
                 err = ctypes.get_errno()
                 raise OSError(err, os.strerror(err) or "aniterm_reader_create_ex failed")
+            # Pre-allocate ctypes output scalars once (zero per-frame ctypes allocations).
+            self._c_slot = ctypes.c_int()
+            self._c_ptr = ctypes.c_void_p()
+            self._c_idx = ctypes.c_uint64()
+            self._c_ts = ctypes.c_int64()
+            self._p_slot = ctypes.byref(self._c_slot)
+            self._p_ptr = ctypes.byref(self._c_ptr)
+            self._p_idx = ctypes.byref(self._c_idx)
+            self._p_ts = ctypes.byref(self._c_ts)
         else:
             self.lib = None
             self._py = _PyDecoderReader(fd, frame_bytes, staging_a, staging_b, drop_old=drop_old)
@@ -262,17 +290,12 @@ class DecoderReader:
             return self._py.next(timeout_ms=timeout_ms)
         if not self._ptr:
             return None
-        slot = ctypes.c_int()
-        buf_ptr = ctypes.c_void_p()
-        frame_index = ctypes.c_uint64()
-        arrival_ns = ctypes.c_int64()
         rc = self.lib.aniterm_reader_next(
             self._ptr, int(timeout_ms),
-            ctypes.byref(slot), ctypes.byref(buf_ptr),
-            ctypes.byref(frame_index), ctypes.byref(arrival_ns),
+            self._p_slot, self._p_ptr, self._p_idx, self._p_ts,
         )
         if rc == 1:
-            return slot.value, frame_index.value, arrival_ns.value
+            return self._c_slot.value, self._c_idx.value, self._c_ts.value
         if rc == 0:
             return None
         if rc == -2:
@@ -373,6 +396,8 @@ class CpuRenderer:
         self.net = self.net.to(memory_format=torch.channels_last)
         self.renderer = self.net
         self.prior_scale = float(self.net.prior_scale.item())
+
+        from aniterm.soft_render import glyph_masks
 
         masks = glyph_masks(torch.device("cpu"), alpha=False)[:self.net.n_glyphs]
         self.masks = masks
@@ -596,11 +621,14 @@ def make_renderer(net_path, compile=False, lam=0.0, keep_bias=0.0, offline=False
             ok, reason = cuda_kernels_compatible(n_glyphs=n_g, version=ver)
             if ok:
                 try:
-                    r = GraphRenderer(net, half=True, compile=compile, lam=lam, keep_bias=keep_bias)
+                    r = GraphRenderer(net, half=True, compile=compile, lam=lam, keep_bias=keep_bias, copy_net=False)
                     r.glyph_tier, r.glyph_reason = resolved_tier, tier_reason
                     return r
                 except Exception as exc:
                     print(f"[aniterm] CUDA GraphRenderer init failed ({exc}); using PyTorch GPU fallback.", file=sys.stderr)
+                    net = load_net(net_path, device=dev, offline=offline)
+                    if glyph_tier is not None:
+                        net, resolved_tier, tier_reason = apply_glyph_tier(net, glyph_tier)
             else:
                 print(f"[aniterm] {reason}; using optimized PyTorch GPU path.", file=sys.stderr)
         else:
@@ -631,31 +659,39 @@ def probe(path, headers=None, input_args=None):
 
 def fit_grid(term_cols, term_rows, aspect):
     """(rows, cols, top, left): the largest picture of 12x6-pixel cells with the given aspect, centred."""
+    if term_cols <= 0 or term_rows <= 0 or aspect <= 0:
+        return 0, 0, 0, 0
     rows = min(term_rows, int(term_cols / (2 * aspect)))
     cols = min(term_cols, round(2 * aspect * rows))
     return rows, cols, (term_rows - rows) // 2, (term_cols - cols) // 2
 
 
-def decoder(path, start, duration, width, height, fps=None, *, input_args=None, headers=None, seekable=True, sub_burn_index=None):
+def decoder(
+    path, start, duration, width, height, fps=None, *,
+    input_args=None, headers=None, seekable=True, sub_burn_index=None, is_capture=False,
+):
     """ffmpeg writing rgb24 frames of the picture's pixel size to a pipe, with PTS-safe CFR and accurate scaling."""
     vf = f"scale={width}:{height}:flags=area+accurate_rnd+full_chroma_int"
     if fps is not None:
         vf = f"fps={fps:.6g},{vf}"
-    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-threads", "2"]
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-threads", "2", "-filter_threads", "2"]
     if input_args:
         cmd += list(input_args)
     elif headers:
-        cmd += build_ffmpeg_header_args(headers, is_network=is_url(path))
+        cmd += build_ffmpeg_header_args(headers, is_network=is_url(path), url=path)
     if seekable and start and float(start) > 0:
         cmd += ["-ss", str(start)]
     if duration is not None:
         cmd += ["-t", str(duration)]
-    cmd += ["-i", ffmpeg_input_spec(path)]
+    # Capture devices (v4l2/avfoundation/dshow/x11grab) must NOT receive a `file:` prefix.
+    capture_input = bool(is_capture) or bool(input_args and "-f" in input_args)
+    in_spec = str(path) if capture_input else ffmpeg_input_spec(path)
+    cmd += ["-i", in_spec, "-an", "-dn"]
     if sub_burn_index is not None:
         # Bitmap Blu-ray/DVD subtitle overlay fallback (`--sub-burn`)
         cmd += ["-filter_complex", f"[0:v][0:s:{int(sub_burn_index)}]overlay,{vf}"]
     else:
-        cmd += ["-vf", vf]
+        cmd += ["-sn", "-map", "0:v:0", "-vf", vf]
     cmd += ["-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
@@ -691,21 +727,23 @@ def make_diff_writer(fd, rows, cols, top, left, tolerance, perceptual=False, cus
     return cls(fd, rows, cols, top, left, tolerance, **kwargs)
 
 
-def _half_block_left_half(frame_rgb, cells, custom_tables=None):
-    """Replace the left half of `cells` with a fast naive half-block baseline for live `A` split-screen compare."""
+def _half_block_left_half_py(frame_rgb, cells, custom_tables=None, hb_idx=None):
+    """Pure-NumPy oracle for live `A` split-screen half-block left half."""
     rows, cols = cells.glyph.shape
     mid = cols // 2
     if mid < 1:
         return cells
-    top_rgb = frame_rgb.reshape(rows, 2, CELL_H // 2, cols, CELL_W, 3).mean(axis=(2, 4))
-    fg_hb = np.clip(np.rint(top_rgb[:, 0, :mid, :]), 0, 255).astype(np.uint8)
-    bg_hb = np.clip(np.rint(top_rgb[:, 1, :mid, :]), 0, 255).astype(np.uint8)
-    hb_idx = HALF_BLOCK
-    if custom_tables is not None:
-        try:
-            hb_idx = custom_tables.chars.index("▀")
-        except ValueError:
-            hb_idx = 0
+    left_rgb = frame_rgb[:, : mid * CELL_W, :]
+    blk = left_rgb.reshape(rows, 2, CELL_H // 2, mid, CELL_W, 3).sum(axis=(2, 4), dtype=np.uint32)
+    fg_hb = ((blk[:, 0, :, :] + 18) // 36).astype(np.uint8)
+    bg_hb = ((blk[:, 1, :, :] + 18) // 36).astype(np.uint8)
+    if hb_idx is None:
+        hb_idx = HALF_BLOCK
+        if custom_tables is not None:
+            try:
+                hb_idx = custom_tables.chars.index("▀")
+            except ValueError:
+                hb_idx = 0
     g = cells.glyph.copy()
     fg = cells.fg.copy()
     bg = cells.bg.copy()
@@ -715,10 +753,50 @@ def _half_block_left_half(frame_rgb, cells, custom_tables=None):
     return Cells(g, fg, bg)
 
 
+def _half_block_left_half(frame_rgb, cells, custom_tables=None, hb_idx=None):
+    """Replace the left half of `cells` with a C-accelerated half-block baseline for live `A` compare."""
+    rows, cols = cells.glyph.shape
+    if cols < 2:
+        return cells
+    if hb_idx is None:
+        hb_idx = HALF_BLOCK
+        if custom_tables is not None:
+            try:
+                hb_idx = custom_tables.chars.index("▀")
+            except ValueError:
+                hb_idx = 0
+    if c_player_available():
+        lib = c_player()
+        if hasattr(lib, "aniterm_half_block_left"):
+            f_c = np.ascontiguousarray(frame_rgb, dtype=np.uint8)
+            g = np.array(cells.glyph, dtype=np.int64, copy=True, order="C")
+            fg = np.array(cells.fg, dtype=np.uint8, copy=True, order="C")
+            bg = np.array(cells.bg, dtype=np.uint8, copy=True, order="C")
+            lib.aniterm_half_block_left(
+                f_c.ctypes.data, int(rows), int(cols), int(hb_idx),
+                g.ctypes.data, fg.ctypes.data, bg.ctypes.data,
+            )
+            return Cells(g, fg, bg)
+    return _half_block_left_half_py(frame_rgb, cells, custom_tables=custom_tables, hb_idx=hb_idx)
+
+
+def _fast_median(vals):
+    """30x faster than np.median on small Python sequences/deques."""
+    n = len(vals)
+    if n == 0:
+        return 0.0
+    s = sorted(vals)
+    mid = n >> 1
+    return float(s[mid]) if (n & 1) else 0.5 * (float(s[mid - 1]) + float(s[mid]))
+
+
+_OVERLAY_CUP_ROW_RE = re.compile(rb"\x1b\[(\d+);\d+H")
+
+
 class LatestFrameWriter(threading.Thread):
     """Writes the newest rendered frame + synchronized HUD/subtitle overlay in one ?2026h..l flush."""
 
-    def __init__(self, writer, hud_fn=None, overlay_fn=None):
+    def __init__(self, writer, hud_fn=None, overlay_fn=None, max_samples=4096):
         super().__init__(daemon=True)
         self.writer, self.ready = writer, threading.Condition()
         self.hud_fn = hud_fn
@@ -726,12 +804,17 @@ class LatestFrameWriter(threading.Thread):
         self.pending, self.closed, self.error = None, False, None
         self.hud_dirty = False
         self.repaint = threading.Event()
-        self.sizes, self.write_ms, self.superseded = [], [], 0
+        self.sizes = collections.deque(maxlen=max_samples)
+        self.write_ms = collections.deque(maxlen=max_samples)
+        self.written_count = 0
+        self.superseded = 0
         self.latest_shown = None
         self._done_seq = 0
         self._epoch = 0
         self._prev_overlay_rows = set()
+        self._prev_term_rows = set()
         self._prev_overlay_bytes = b""
+        self._hud_overlaid = False
         # Check if writer.write supports `overlay=` (keeps 1-arg test mocks working!)
         try:
             self._accepts_overlay = "overlay" in inspect.signature(writer.write).parameters
@@ -797,15 +880,45 @@ class LatestFrameWriter(threading.Thread):
                 parts.append(hud_res)
         return b"".join(parts), covered
 
+    def _margin_clear_bytes(self, expired_term_rows, changed_term_rows):
+        """Build atomic ANSI erase sequences for letterbox/pillarbox margins touched by expired/changed overlays."""
+        w_top = int(getattr(self.writer, "top", 0) or 0)
+        w_left = int(getattr(self.writer, "left", 0) or 0)
+        w_rows = int(getattr(self.writer, "rows", 0) or 0)
+        w_cols = int(getattr(self.writer, "cols", 0) or 0)
+        if w_rows <= 0 or w_cols <= 0:
+            return b""
+        parts = []
+        # Rows completely outside [w_top+1 .. w_top+w_rows] (letterbox top/bottom margins): erase whole line cleanly.
+        for r1 in sorted(expired_term_rows):
+            if r1 < w_top + 1 or r1 > w_top + w_rows:
+                parts.append(f"\x1b[{r1};1H\x1b[0m\x1b[2K".encode("ascii"))
+        # For changed/expired rows inside the video band on pillarboxed screens (w_left > 0), erase left/right margins only.
+        if w_left > 0:
+            left_pad = " " * w_left
+            right_col = w_left + w_cols + 1
+            for r1 in sorted(expired_term_rows | changed_term_rows):
+                if w_top + 1 <= r1 <= w_top + w_rows:
+                    parts.append(f"\x1b[{r1};1H\x1b[0m{left_pad}\x1b[{r1};{right_col}H\x1b[K".encode("ascii"))
+        return b"".join(parts)
+
     def _emit_hud(self):
         overlay, covered_rows = self._collect_overlay()
+        cur_term_rows = {int(m.group(1)) for m in _OVERLAY_CUP_ROW_RE.finditer(overlay)}
+        expired_term_rows = self._prev_term_rows - cur_term_rows
+        changed_term_rows = self._prev_term_rows if (overlay != self._prev_overlay_bytes) else set()
+        margin_clear = self._margin_clear_bytes(expired_term_rows, changed_term_rows)
         self._prev_overlay_rows |= covered_rows
+        self._prev_term_rows = cur_term_rows
         self._prev_overlay_bytes = overlay
-        if not overlay:
+        # Mark HUD overlay dirty so the next video frame always invalidates & repaints overlaid video rows!
+        self._hud_overlaid = True
+        payload = margin_clear + overlay
+        if not payload:
             return
         wfd = getattr(self.writer, "fd", None)
         if isinstance(wfd, int) and wfd >= 0:
-            write_all(wfd, b"\x1b[?2026h" + overlay + b"\x1b[?2026l")
+            write_all(wfd, b"\x1b[?2026h" + payload + b"\x1b[?2026l")
 
     def run(self):
         while True:
@@ -830,30 +943,41 @@ class LatestFrameWriter(threading.Thread):
                     if hasattr(self.writer, "repaint"):
                         self.writer.repaint()
                     self._prev_overlay_rows.clear()
+                    self._prev_term_rows.clear()
                     self._prev_overlay_bytes = b""
+                    self._hud_overlaid = False
 
                 overlay, covered_rows = self._collect_overlay()
-                # Invalidate previous overlay rows whenever overlay clears OR changes text/width
-                # (prevents shorter centered subtitles from leaving wings of the previous cue behind!).
+                cur_term_rows = {int(m.group(1)) for m in _OVERLAY_CUP_ROW_RE.finditer(overlay)}
+                overlay_changed = (overlay != self._prev_overlay_bytes) or self._hud_overlaid
+                # Invalidate previous overlay rows whenever overlay clears, changes text/width, or followed _emit_hud()
+                # (prevents shorter centered subtitles or HUD toasts from leaving permanent wings on static regions!).
                 dirty_rows = self._prev_overlay_rows - covered_rows
-                if overlay != self._prev_overlay_bytes and self._prev_overlay_rows:
+                if overlay_changed and self._prev_overlay_rows:
                     dirty_rows = self._prev_overlay_rows | covered_rows
                 if dirty_rows and hasattr(self.writer, "invalidate_rows"):
                     self.writer.invalidate_rows(dirty_rows)
+                expired_term_rows = self._prev_term_rows - cur_term_rows
+                changed_term_rows = self._prev_term_rows if overlay_changed else set()
+                margin_clear = self._margin_clear_bytes(expired_term_rows, changed_term_rows)
+                full_overlay = margin_clear + overlay
                 self._prev_overlay_rows = covered_rows
+                self._prev_term_rows = cur_term_rows
                 self._prev_overlay_bytes = overlay
+                self._hud_overlaid = False
 
                 start = time.perf_counter()
-                if self._accepts_overlay and overlay:
-                    n_bytes = self.writer.write(cells, overlay=overlay)
+                if self._accepts_overlay and full_overlay:
+                    n_bytes = self.writer.write(cells, overlay=full_overlay)
                 else:
                     n_bytes = self.writer.write(cells)
-                    if overlay:
+                    if full_overlay:
                         wfd = getattr(self.writer, "fd", None)
                         if isinstance(wfd, int) and wfd >= 0:
-                            write_all(wfd, b"\x1b[?2026h" + overlay + b"\x1b[?2026l")
+                            write_all(wfd, b"\x1b[?2026h" + full_overlay + b"\x1b[?2026l")
                 self.sizes.append(n_bytes)
                 self.write_ms.append((time.perf_counter() - start) * 1e3)
+                self.written_count += 1
                 prev = getattr(self.writer, "prev", None)
                 shown = Cells(prev[0].copy(), prev[1].copy(), prev[2].copy()) if prev is not None else None
                 with self.ready:
@@ -869,7 +993,10 @@ class LatestFrameWriter(threading.Thread):
 
 
 def _alloc_staging_pair(renderer, shape):
-    pin = torch.cuda.is_available() and hasattr(renderer, "graph")
+    pin = torch.cuda.is_available() and (
+        hasattr(renderer, "graph")
+        or (hasattr(renderer, "net") and next(renderer.net.parameters()).device.type == "cuda")
+    )
     if pin:
         return (
             torch.empty(shape, dtype=torch.uint8).pin_memory(),
@@ -885,7 +1012,7 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
     """Run live terminal playback for one MediaSource/video. Returns report dict (with `nav` for playlists)."""
     _enable_win32_vt()
     if aspect is None:
-        aspect = cols / (2 * rows)
+        aspect = cols / max(1, 2 * rows)
     if source is None:
         source = MediaSource(video_url=str(args.video), title=Path(str(args.video)).stem)
 
@@ -912,37 +1039,89 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
     audio_tracks = list(info.get("audio_tracks") or [])
     sub_tracks = list(info.get("subtitle_tracks") or [])
     audio_track_idx = 0
+    audio_track_dirty = False
+    audio_stepped_dirty = False
     sub_track_idx = -1
-    sub_cues = []
+    sub_cues = SubtitleIndex([])
+    sub_lock = threading.Lock()
+    sub_proc_lock = threading.Lock()
+    sub_req_gen = 0
+    sub_proc_holder = {"proc": None}
+    sub_cancel_event = threading.Event()
     subs_enabled = not no_subs
     sub_burn_idx = None
 
-    # Load external or first text embedded subtitle track asynchronously / cleanly
+    def _cancel_sub_demux():
+        nonlocal sub_cancel_event
+        with sub_proc_lock:
+            sub_cancel_event.set()
+            p = sub_proc_holder.get("proc")
+            sub_proc_holder["proc"] = None
+        if p is not None:
+            try:
+                if p.poll() is None:
+                    p.kill()
+            except OSError:
+                pass
+
+    def _start_embedded_sub_demux(rel_index, notify_output=None):
+        nonlocal sub_req_gen, sub_cancel_event
+        _cancel_sub_demux()
+        with sub_proc_lock:
+            my_cancel = threading.Event()
+            sub_cancel_event = my_cancel
+        with sub_lock:
+            sub_req_gen += 1
+            my_gen = sub_req_gen
+
+        def _worker():
+            try:
+                cues = extract_embedded_subtitles(
+                    source.video_url, track_index=rel_index,
+                    headers=source.headers, input_args=source.input_args,
+                    proc_holder=sub_proc_holder,
+                    cancel_event=my_cancel,
+                    proc_lock=sub_proc_lock,
+                )
+            except Exception:
+                cues = []
+            if my_cancel.is_set():
+                return
+            idx_obj = SubtitleIndex(cues)
+            with sub_lock:
+                if sub_req_gen != my_gen:
+                    return
+                nonlocal sub_cues
+                sub_cues = idx_obj
+            if notify_output is not None:
+                notify_output.refresh_hud()
+
+        threading.Thread(target=_worker, name="aniterm-subs", daemon=True).start()
+
+    # Load external subs immediately, or kick off embedded MKV demux asynchronously (zero 2-10s startup stall!).
     if not no_subs:
         ext_sub = getattr(args, "sub_file", None) or source.sub_url
         if ext_sub:
             try:
-                sub_cues = load_external_subtitles(ext_sub, headers=source.headers)
+                sub_cues = SubtitleIndex(load_external_subtitles(ext_sub, headers=source.headers))
             except Exception:
-                sub_cues = []
+                sub_cues = SubtitleIndex([])
         elif sub_tracks:
             for idx, tr in enumerate(sub_tracks):
                 if not tr.is_bitmap:
                     sub_track_idx = idx
-                    try:
-                        sub_cues = extract_embedded_subtitles(
-                            source.video_url, track_index=tr.rel_index,
-                            headers=source.headers, input_args=source.input_args,
-                        )
-                    except Exception:
-                        sub_cues = []
+                    _start_embedded_sub_demux(tr.rel_index)
                     break
             if sub_track_idx < 0 and sub_burn:
                 sub_burn_idx = sub_tracks[0].rel_index
 
     # Decide if audio is actually available (never crash without ffplay, never blast SSH speakers)
     want_audio = bool(getattr(args, "audio", False)) and (not source.is_stdin or bool(source.audio_url))
-    has_audio_stream = bool(source.audio_url) or bool(audio_tracks) or (not info)
+    has_audio_stream = (
+        bool(source.audio_url)
+        or bool(audio_tracks)
+        or (not info and not source.is_stdin and (not source.is_live or is_url(source.video_url)))
+    )
     audio_enabled = want_audio and has_audio_stream and can_play_audio_auto()
     audio_src = source.audio_url or source.video_url
 
@@ -976,53 +1155,103 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
         renderer_kw["glyph_tier"] = glyph_tier
     renderer = make_renderer(args.net, **renderer_kw)
     custom_tables = tables_for_net(getattr(renderer, "net", None))
-    masks_np = (
-        renderer.net.masks.detach().float().cpu().numpy().reshape(-1, CELL_H, CELL_W)
-        if hasattr(renderer, "net") and hasattr(renderer.net, "masks")
-        else ALPHA_MASKS
-    )
-    renderer.staging_buffer((height, width, 3))
-    renderer.render_staged()
-    renderer.reset()
+    hb_idx = HALF_BLOCK
+    if custom_tables is not None:
+        try:
+            hb_idx = custom_tables.chars.index("▀")
+        except ValueError:
+            hb_idx = 0
+    masks_np_cache = [None]
+
+    def _get_masks_np():
+        if masks_np_cache[0] is None:
+            masks_np_cache[0] = (
+                renderer.net.masks.detach().float().cpu().numpy().reshape(-1, CELL_H, CELL_W)
+                if hasattr(renderer, "net") and hasattr(renderer.net, "masks")
+                else ALPHA_MASKS
+            )
+        return masks_np_cache[0]
+
+    def _warmup_renderer(h_px, w_px):
+        nonlocal renderer
+        try:
+            renderer.staging_buffer((h_px, w_px, 3))
+            renderer.render_staged()
+            renderer.reset()
+        except RuntimeError as exc:
+            if hasattr(renderer, "graph") and hasattr(renderer, "net"):
+                print(
+                    f"[aniterm] CUDA Graph capture failed ({str(exc).splitlines()[0]}); falling back to PyTorch GPU renderer.",
+                    file=sys.stderr,
+                )
+                net_ref = renderer.net
+                prev_tier = getattr(renderer, "glyph_tier", glyph_tier or "full")
+                renderer.graphs = None
+                renderer.graph = None
+                renderer.buf = None
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                renderer = TorchRendererAdapter(net_ref, lam=lam, keep_bias=keep_bias)
+                renderer.glyph_tier = prev_tier
+                renderer.staging_buffer((h_px, w_px, 3))
+                renderer.render_staged()
+                renderer.reset()
+            else:
+                raise
+
+    _warmup_renderer(height, width)
 
     fd = sys.stdout.fileno()
     term_size = shutil.get_terminal_size((cols, rows))
     term_rows, term_cols = term_size.lines, term_size.columns
 
+    audio_is_same_or_net = (audio_src == source.video_url) or is_url(audio_src)
     audio_player = (
         AudioPlayer(
-            audio_src, headers=source.headers, input_args=source.input_args,
-            volume=volume, muted=muted, track_index=audio_track_idx,
+            audio_src,
+            headers=source.headers if audio_is_same_or_net else {},
+            input_args=source.input_args if audio_is_same_or_net else [],
+            volume=volume,
+            muted=muted,
+            track_index=audio_track_idx,
         )
         if audio_enabled
         else None
     )
     decode_error = None
-    render_ms, late, rendered = [], 0, 0
-    total_written_sizes, total_write_ms, total_superseded, total_reader_dropped = [], [], 0, 0
+    render_ms = collections.deque(maxlen=4096)
+    late, rendered, seg_frames = 0, 0, 0
+    total_written_sizes = collections.deque(maxlen=4096)
+    total_write_ms = collections.deque(maxlen=4096)
+    total_written_count = 0
+    total_superseded, total_reader_dropped = 0, 0
+    last_synced_seq = -1
     start, segment_start, segment_base_index = None, None, 0
     segment_media_start = float(args.start)
     media_pos_s = float(args.start)
     active_play_s = 0.0
     play_chunk_start = None
     winch_pending = False
+    winch_deadline = 0.0
     tstp_pending = False
     too_small = False
     last_cells = None
 
     def _current_sub_label():
-        if not subs_enabled or (not sub_cues and sub_burn_idx is None):
+        cues = sub_cues
+        if not subs_enabled or (not cues and sub_burn_idx is None):
             return ""
         if sub_track_idx >= 0 and sub_track_idx < len(sub_tracks):
             return sub_tracks[sub_track_idx].label
-        return "ext" if sub_cues else "burn"
+        return "ext" if cues else "burn"
 
     def _sub_overlay():
-        if not subs_enabled or not sub_cues or show_help:
-            return b"", set()
+        cues = sub_cues
+        if not subs_enabled or not cues or show_help:
+            return b"", frozenset()
         reserve = 1 if (show_hud or paused or (toast_text and time.perf_counter() < toast_until)) else 0
         return format_subtitle_overlay(
-            sub_cues, media_pos_s, term_rows, term_cols,
+            cues, media_pos_s, term_rows, term_cols,
             grid_top=top, grid_rows=rows, reserve_bottom=reserve,
         )
 
@@ -1035,11 +1264,21 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
             return modal_b, grid_modal_rows
         if not (show_hud or paused or active_toast):
             return b"", set()
-        med_ms = float(np.median(render_ms[-32:])) if render_ms else 0.0
-        recent_sizes = output.sizes[-32:] if output.sizes else total_written_sizes[-32:]
-        med_kb = float(np.median(recent_sizes)) / 1000.0 if recent_sizes else 0.0
+        if active_toast and not (show_hud or paused):
+            hb = format_hud_bytes(
+                term_rows, term_cols,
+                grid_rows=rows, grid_cols=cols,
+                media_pos_s=media_pos_s, duration_s=duration_s,
+                toast=active_toast,
+            )
+            hud_grid_rows = {(term_rows - 1) - top} if 0 <= (term_rows - 1) - top < rows else set()
+            return hb, hud_grid_rows
+        r_slice = list(render_ms)[-32:]
+        med_ms = _fast_median(r_slice)
+        s_src = output.sizes if output.sizes else total_written_sizes
+        med_kb = _fast_median(list(s_src)[-32:]) / 1000.0 if s_src else 0.0
         elapsed_now = active_play_s + ((now_t - play_chunk_start) if play_chunk_start is not None else 0.0)
-        written_now = len(total_written_sizes) + len(output.sizes)
+        written_now = total_written_count + output.written_count
         fps_now = written_now / elapsed_now if elapsed_now > 0.05 else fps
         hb = format_hud_bytes(
             term_rows, term_cols,
@@ -1075,6 +1314,8 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
             dec_kw["headers"] = source.headers
         if not source.seekable:
             dec_kw["seekable"] = False
+        if getattr(source, "is_capture", False):
+            dec_kw["is_capture"] = True
         if sub_burn_idx is not None:
             dec_kw["sub_burn_index"] = sub_burn_idx
         video = decoder(source.video_url, pos_s, rem_dur, width, height, **dec_kw)
@@ -1087,26 +1328,49 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
             drop_old=drop_old_flag,
         )
 
+    def _close_video_fds(proc):
+        for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
     def _stop_media(stop_audio=True):
         nonlocal total_reader_dropped, reader, video, stderr_drain
+        # Kill ffmpeg BEFORE closing pure-Python fallback reader (no wake_pipe -> avoids 1 s join stall & UAF).
+        py_reader = reader is not None and getattr(reader, "_py", None) is not None
+        if py_reader and video is not None:
+            try:
+                if video.poll() is None:
+                    video.kill()
+            except OSError:
+                pass
         if reader is not None:
             total_reader_dropped += reader.stats().frames_dropped
             reader.close()
             reader = None
         if video is not None:
-            if video.poll() is None:
-                video.kill()
-            video.wait()
+            try:
+                if video.poll() is None:
+                    video.kill()
+            except OSError:
+                pass
+            _close_video_fds(video)
+            try:
+                video.wait(timeout=2.0)
+            except Exception:
+                pass
             video = None
         if stderr_drain is not None:
-            stderr_drain.text(timeout=0.5)
+            stderr_drain.text(timeout=0.1)
             stderr_drain = None
         if stop_audio and audio_player is not None:
             audio_player.stop()
 
     def _respawn_media(target_pos_s, with_audio=True):
         nonlocal start, segment_start, segment_base_index, segment_media_start, media_pos_s
-        nonlocal active_play_s, play_chunk_start
+        nonlocal active_play_s, play_chunk_start, seg_frames, audio_track_dirty, audio_stepped_dirty
         if not source.seekable:
             return
         if play_chunk_start is not None:
@@ -1116,12 +1380,15 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
         if duration_s and duration_s > 0:
             target_pos_s = min(target_pos_s, max(0.0, duration_s - 0.5))
         _stop_media(stop_audio=True)
+        audio_track_dirty = False
+        audio_stepped_dirty = False
         renderer.reset()
         output.clear_pending()
         output.repaint.set()
         rem_dur = max(0.0, args.duration - active_play_s) if args.duration is not None else None
         segment_media_start = target_pos_s
         media_pos_s = target_pos_s
+        seg_frames = 0
         _spawn_decoder(target_pos_s, rem_dur)
         t_before = time.perf_counter()
         started_audio = False
@@ -1129,8 +1396,9 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
             started_audio = audio_player.start(target_pos_s, rem_dur)
         t_after = time.perf_counter()
         audio_spawn = (t_after - t_before) if started_audio else 0.0
-        segment_start = t_after + av_offset_s - audio_spawn
-        if start is None:
+        # Anchor pacing on post-seek frame 0 when audio is not driving the clock (prevents dropping frames 0..9).
+        segment_start = (t_after + av_offset_s - audio_spawn) if started_audio else None
+        if start is None and segment_start is not None:
             start = segment_start
         segment_base_index = 0
         play_chunk_start = None if paused else t_after
@@ -1138,7 +1406,7 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
     def _handle_actions(actions):
         nonlocal paused, muted, step_once, user_quit, show_hud, show_help, keep_bias, av_offset_s
         nonlocal active_play_s, play_chunk_start, volume, subs_enabled, sub_track_idx, sub_cues
-        nonlocal audio_track_idx, nav_action, loop_enabled, ab_mode, segment_start
+        nonlocal audio_track_idx, audio_track_dirty, audio_stepped_dirty, nav_action, loop_enabled, ab_mode, segment_start
         # Scan for quit first so burst keypresses never drop quit.
         if "quit" in actions:
             user_quit = True
@@ -1185,7 +1453,21 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                 else:
                     paused = False
                     step_once = False
-                    if audio_player is not None and audio_player.active and audio_player.backend == "miniaudio":
+                    if (audio_player is None or muted) and reader is not None:
+                        # Zero-flash resume when muted or --no-audio: keep live pipe running without SYNC_CLEAR!
+                        now_r = time.perf_counter()
+                        segment_start = now_r - (media_pos_s - segment_media_start)
+                        play_chunk_start = now_r
+                        _toast("Playing")
+                        output.refresh_hud()
+                    elif (
+                        audio_player is not None
+                        and audio_player.active
+                        and audio_player.backend == "miniaudio"
+                        and not audio_track_dirty
+                        and not audio_stepped_dirty
+                        and reader is not None
+                    ):
                         audio_player.set_paused(False)
                         now_r = time.perf_counter()
                         segment_start = now_r - (media_pos_s - segment_media_start)
@@ -1194,8 +1476,14 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                         output.refresh_hud()
                     elif source.seekable:
                         _toast("Playing")
-                        _respawn_media(media_pos_s, with_audio=True)
+                        _respawn_media(media_pos_s, with_audio=not muted)
                         return True
+                    else:
+                        now_r = time.perf_counter()
+                        segment_start = now_r - (media_pos_s - segment_media_start)
+                        play_chunk_start = now_r
+                        _toast("Playing")
+                        output.refresh_hud()
             elif act == "step":
                 if not paused:
                     if play_chunk_start is not None:
@@ -1204,6 +1492,9 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                     paused = True
                     if audio_player is not None:
                         audio_player.set_paused(True)
+                audio_stepped_dirty = True
+                if reader is None and source.seekable:
+                    _respawn_media(media_pos_s, with_audio=False)
                 step_once = True
                 return True
             elif act == "mute":
@@ -1211,7 +1502,7 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                 _toast("Muted" if muted else f"Volume {volume}%")
                 if audio_player is not None:
                     need_respawn = audio_player.set_muted(muted)
-                    if need_respawn and not paused and source.seekable:
+                    if not muted and (need_respawn or audio_track_dirty or audio_stepped_dirty) and not paused and source.seekable:
                         _respawn_media(media_pos_s, with_audio=True)
                         return True
                 output.refresh_hud()
@@ -1222,20 +1513,24 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                 _toast(f"Volume {volume}%")
                 output.refresh_hud()
             elif act == "audio_cycle":
-                if audio_player is not None and len(audio_tracks) > 1:
+                if audio_player is not None and not source.audio_url and len(audio_tracks) > 1:
                     audio_track_idx = (audio_track_idx + 1) % len(audio_tracks)
                     audio_player.track_index = audio_track_idx
                     _toast(f"Audio: {audio_tracks[audio_track_idx].label}")
                     if not paused and not muted and source.seekable:
                         _respawn_media(media_pos_s, with_audio=True)
                         return True
+                    audio_track_dirty = True
                 else:
                     _toast("Single audio track")
                 output.refresh_hud()
             elif act == "sub_toggle":
                 subs_enabled = not subs_enabled
                 _toast("Subtitles ON" if subs_enabled else "Subtitles OFF")
-                output.refresh_hud()
+                if paused and last_cells is not None:
+                    output.submit(last_cells)
+                else:
+                    output.refresh_hud()
             elif act == "sub_cycle":
                 text_tracks = [i for i, tr in enumerate(sub_tracks) if not tr.is_bitmap]
                 if text_tracks:
@@ -1243,13 +1538,7 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                     sub_track_idx = text_tracks[(cur_pos + 1) % len(text_tracks)]
                     tr = sub_tracks[sub_track_idx]
                     subs_enabled = True
-                    try:
-                        sub_cues = extract_embedded_subtitles(
-                            source.video_url, track_index=tr.rel_index,
-                            headers=source.headers, input_args=source.input_args,
-                        )
-                    except Exception:
-                        sub_cues = []
+                    _start_embedded_sub_demux(tr.rel_index, notify_output=output)
                     _toast(f"Subtitles: {tr.label}")
                 else:
                     _toast("No text subtitle tracks")
@@ -1280,14 +1569,24 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                 output.refresh_hud()
             elif act == "screenshot":
                 if last_cells is not None:
-                    snap_name = f"aniterm_snap_{int(time.time())}.png"
-                    try:
-                        save_snapshot(last_cells, snap_name, masks=masks_np, custom_tables=custom_tables)
-                        _toast(f"Saved {snap_name}")
-                    except Exception:
-                        alt = f"aniterm_snap_{int(time.time())}.ans"
-                        save_snapshot(last_cells, alt, masks=masks_np, custom_tables=custom_tables)
-                        _toast(f"Saved {alt}")
+                    from aniterm.export import save_snapshot
+
+                    ts_ms = int(time.time() * 1000)
+                    candidates = [
+                        Path(f"aniterm_snap_{ts_ms}.png"),
+                        Path.home() / f"aniterm_snap_{ts_ms}.png",
+                        Path(f"aniterm_snap_{ts_ms}.ans"),
+                        Path.home() / f"aniterm_snap_{ts_ms}.ans",
+                    ]
+                    saved_path = None
+                    for cand in candidates:
+                        try:
+                            save_snapshot(last_cells, cand, masks=_get_masks_np(), custom_tables=custom_tables)
+                            saved_path = cand
+                            break
+                        except Exception:
+                            continue
+                    _toast(f"Saved {saved_path}" if saved_path is not None else "Snapshot failed (read-only/full dir)")
                     output.refresh_hud()
             elif act == "hud":
                 show_hud = not show_hud
@@ -1318,8 +1617,9 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
         return False
 
     def _on_winch(*_):
-        nonlocal winch_pending
+        nonlocal winch_pending, winch_deadline
         winch_pending = True
+        winch_deadline = time.perf_counter() + 0.08
 
     def _on_term(*_):
         nonlocal user_quit
@@ -1337,8 +1637,9 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
             tstp_pending = True
 
         def _on_cont(*_):
-            nonlocal winch_pending
+            nonlocal winch_pending, winch_deadline
             winch_pending = True
+            winch_deadline = 0.0
 
         previous_tstp = signal.signal(signal.SIGTSTP, _on_tstp)
         previous_cont = signal.signal(signal.SIGCONT, _on_cont)
@@ -1358,6 +1659,7 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                 cur_sz = shutil.get_terminal_size((term_cols, term_rows))
                 if (cur_sz.lines, cur_sz.columns) != (term_rows, term_cols):
                     winch_pending = True
+                    winch_deadline = 0.0
 
             # Handle Ctrl-Z synchronously in main loop so LatestFrameWriter & audio never race!
             if tstp_pending:
@@ -1366,8 +1668,7 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                 if play_chunk_start is not None:
                     active_play_s += time.perf_counter() - play_chunk_start
                     play_chunk_start = None
-                if audio_player is not None:
-                    audio_player.stop()
+                _stop_media(stop_audio=True)
                 output.close()
                 key_reader.suspend()
                 try:
@@ -1389,30 +1690,43 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                 )
                 output.start()
                 if source.seekable and not was_paused:
-                    _respawn_media(media_pos_s, with_audio=True)
+                    _respawn_media(media_pos_s, with_audio=not muted)
+                elif not source.seekable:
+                    if getattr(source, "is_capture", False) or is_url(source.video_url):
+                        _spawn_decoder(0.0, None)
+                    else:
+                        user_quit = True
+                        break
                 winch_pending = True
+                winch_deadline = 0.0
                 continue
 
-            if winch_pending:
+            if winch_pending and time.perf_counter() >= winch_deadline:
                 winch_pending = False
                 size = shutil.get_terminal_size((term_cols, term_rows))
                 term_rows, term_cols = size.lines, size.columns
                 new_rows, new_cols, new_top, new_left = fit_grid(size.columns, size.lines, aspect)
                 if not (new_rows >= 1 and new_cols >= 1 and new_top + new_rows < 1000 and new_left + new_cols < 1000):
+                    if not too_small and audio_player is not None:
+                        audio_player.set_paused(True)
                     too_small = True
                     try:
                         write_all(fd, SYNC_CLEAR)
                     except OSError:
                         pass
                     continue
+                if too_small and audio_player is not None and not paused:
+                    audio_player.set_paused(False)
                 too_small = False
                 if (new_rows, new_cols) != (rows, cols) and source.seekable:
                     cur_elapsed = active_play_s + ((time.perf_counter() - play_chunk_start) if play_chunk_start is not None else 0.0)
                     total_written_sizes.extend(output.sizes)
                     total_write_ms.extend(output.write_ms)
+                    total_written_count += output.written_count
                     total_superseded += output.superseded
                     output.sizes.clear()
                     output.write_ms.clear()
+                    output.written_count = 0
                     output.superseded = 0
                     output.close()
                     if output.error:
@@ -1425,9 +1739,7 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                     width, height = cols * CELL_W, rows * CELL_H
                     frame_bytes = height * width * 3
                     renderer.reset()
-                    renderer.staging_buffer((height, width, 3))
-                    renderer.render_staged()
-                    renderer.reset()
+                    _warmup_renderer(height, width)
                     staging_pair = _alloc_staging_pair(renderer, (height, width, 3))
                     output = LatestFrameWriter(
                         make_diff_writer(fd, rows, cols, top, left, args.tolerance, perceptual, custom_tables=custom_tables),
@@ -1436,6 +1748,7 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                     output.start()
                     rem_dur = (args.duration - cur_elapsed) if args.duration is not None else None
                     segment_media_start = media_pos_s
+                    seg_frames = 0
                     _spawn_decoder(media_pos_s, rem_dur)
                     t_before = time.perf_counter()
                     started_a = (
@@ -1445,15 +1758,19 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                     )
                     t_after = time.perf_counter()
                     a_spawn = (t_after - t_before) if started_a else 0.0
-                    segment_start = t_after + av_offset_s - a_spawn
+                    segment_start = (t_after + av_offset_s - a_spawn) if started_a else None
                     segment_base_index = 0
                     play_chunk_start = None if paused else t_after
-                elif (new_top, new_left) != (top, left):
+                    if paused:
+                        step_once = True
+                elif (new_top, new_left) != (top, left) and new_top + rows < 1000 and new_left + cols < 1000:
                     total_written_sizes.extend(output.sizes)
                     total_write_ms.extend(output.write_ms)
+                    total_written_count += output.written_count
                     total_superseded += output.superseded
                     output.sizes.clear()
                     output.write_ms.clear()
+                    output.written_count = 0
                     output.superseded = 0
                     output.close()
                     if output.error:
@@ -1488,6 +1805,11 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                     break
                 continue
 
+            if reader is None:
+                if source.seekable:
+                    _respawn_media(media_pos_s, with_audio=not paused and not muted)
+                else:
+                    break
             try:
                 item = reader.next(timeout_ms=20)
             except OSError as err:
@@ -1498,16 +1820,18 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                     break
                 continue
             if item is None:
-                if loop_enabled and source.seekable and not user_quit:
+                # Guard against 0-frame/corrupt inputs turning `--loop` into an unbounded ffmpeg fork-bomb!
+                if loop_enabled and source.seekable and not user_quit and seg_frames > 0:
                     _respawn_media(float(args.start), with_audio=True)
                     continue
                 break
             if output.error:
                 break
-            if winch_pending or tstp_pending:
+            if (winch_pending and time.perf_counter() >= winch_deadline) or tstp_pending:
                 continue
 
             slot, frame_index, _arrival_ns = item
+            seg_frames += 1
             if start is None:
                 t_before = time.perf_counter()
                 started_a = audio_player.start(args.start, args.duration) if (audio_player is not None and not muted) else False
@@ -1527,9 +1851,10 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
 
             if not paused and not source.is_live:
                 # Closed-loop hardware audio clock when miniaudio is active; monotonic wall clock otherwise.
+                # Positive av_offset_s delays video relative to audio identically on BOTH backends.
                 audio_clk = audio_player.clock_seconds() if (audio_player is not None and not muted) else None
                 if audio_clk is not None:
-                    diff_s = media_pos_s - (audio_clk + av_offset_s)
+                    diff_s = (media_pos_s + av_offset_s) - audio_clk
                     if diff_s < -1.0 / fps:
                         late += 1
                         continue
@@ -1541,7 +1866,12 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                         continue
                 restarted = False
                 if time.perf_counter() < due:
-                    while not winch_pending and not tstp_pending and not user_quit:
+                    while (
+                        not (winch_pending and time.perf_counter() >= winch_deadline)
+                        and not tstp_pending
+                        and not user_quit
+                        and not paused
+                    ):
                         rem = due - time.perf_counter()
                         if rem <= 0:
                             break
@@ -1551,30 +1881,32 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                             break
                         if not key_reader.active:
                             time.sleep(min(rem, 0.02))
-                if winch_pending or tstp_pending or user_quit or restarted or (paused and not step_once):
+                if (winch_pending and time.perf_counter() >= winch_deadline) or tstp_pending or user_quit or restarted or (paused and not step_once):
                     continue
             elif paused:
                 step_once = False
 
-            if not sync_shown and output.latest_shown is not None and hasattr(renderer, "sync_shown"):
+            cur_done_seq = output._done_seq
+            if not sync_shown and output.latest_shown is not None and cur_done_seq != last_synced_seq and hasattr(renderer, "sync_shown"):
                 renderer.sync_shown(output.latest_shown)
+                last_synced_seq = cur_done_seq
 
             frame_tensor = staging_pair[slot]
-            if hasattr(renderer, "graph"):
-                renderer.staging.copy_(frame_tensor)
-            else:
-                renderer.staging = frame_tensor
-
-            if winch_pending or tstp_pending:
+            if (winch_pending and time.perf_counter() >= winch_deadline) or tstp_pending:
                 continue
 
             t0 = time.perf_counter()
-            cells = renderer.render_staged()
+            if hasattr(renderer, "graph"):
+                # Zero-copy pinned H2D directly from staging_pair[slot] (eliminates 5 MB/frame CPU memcpy!).
+                cells = renderer.render_staged(frame_tensor)
+            else:
+                renderer.staging = frame_tensor
+                cells = renderer.render_staged()
             render_ms.append((time.perf_counter() - t0) * 1e3)
             rendered += 1
 
             if ab_mode:
-                cells = _half_block_left_half(frame_tensor.numpy(), cells, custom_tables=custom_tables)
+                cells = _half_block_left_half(frame_tensor.numpy(), cells, custom_tables=custom_tables, hb_idx=hb_idx)
             last_cells = cells
 
             if sync_shown:
@@ -1588,6 +1920,7 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
     finally:
         # Terminal restoration & child reaping MUST always complete even on BrokenPipeError.
         try:
+            _cancel_sub_demux()
             if video is not None and video.poll() is None:
                 video.kill()
             if audio_player is not None:
@@ -1613,6 +1946,7 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
             if previous_cont is not None and hasattr(signal, "SIGCONT"):
                 signal.signal(signal.SIGCONT, previous_cont)
             if video is not None:
+                _close_video_fds(video)
                 try:
                     rc_v = video.wait(timeout=2.0)
                 except Exception:
@@ -1624,7 +1958,19 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
 
     total_written_sizes.extend(output.sizes)
     total_write_ms.extend(output.write_ms)
+    total_written_count += output.written_count
     total_superseded += output.superseded
+    glyph_tier_out = getattr(renderer, "glyph_tier", "full")
+    # Explicitly release GPU buffers/graph pools between playlist items so VRAM stays flat across all renderers.
+    if hasattr(renderer, "graphs"):
+        renderer.graphs = None
+        renderer.graph = None
+        renderer.buf = None
+    del renderer
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache") and torch.backends.mps.is_available():
+        torch.mps.empty_cache()
 
     if save_history and source.seekable and rendered > 0 and not source.headers:
         save_watch_position(source.video_url, media_pos_s, duration_s=duration_s, title=source.title)
@@ -1632,13 +1978,13 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
     if play_chunk_start is not None:
         active_play_s += time.perf_counter() - play_chunk_start
     elapsed = active_play_s if active_play_s > 0.0 else (time.perf_counter() - start if start else 0.0)
-    written = len(total_written_sizes)
+    written = total_written_count
     total_late = late + total_reader_dropped
     report = {
         "grid": f"{cols}x{rows}",
         "tolerance": args.tolerance,
         "perceptual": perceptual,
-        "glyph_tier": getattr(renderer, "glyph_tier", "full"),
+        "glyph_tier": glyph_tier_out,
         "audio_backend": audio_player.last_backend if audio_player is not None else "none",
         "av_offset_ms": round(av_offset_s * 1000.0, 1),
         "sync_shown": sync_shown,

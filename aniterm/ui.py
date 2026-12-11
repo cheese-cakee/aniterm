@@ -77,13 +77,26 @@ class Style:
         return self.red(text) if self.enabled else "[FAIL]"
 
 
+def safe_print(text="", file=None, **kwargs):
+    """Print text without crashing under LC_ALL=C / Windows cp1252 narrow encodings."""
+    out = sys.stdout if file is None else file
+    try:
+        print(text, file=out, **kwargs)
+    except UnicodeEncodeError:
+        enc = getattr(out, "encoding", None) or "ascii"
+        safe = str(text).encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe, file=out, **kwargs)
+
+
 def format_wordmark(version, color_mode="auto", stream=None):
     """Render the aniterm wordmark for interactive TTY views (degrades cleanly on <80 cols or non-color)."""
     target = stream if stream is not None else sys.stdout
     st = Style(use_color(color_mode, target))
+    if not st.enabled:
+        return f"aniterm v{version} - pure UTF-8 neural terminal video renderer"
     cols = shutil.get_terminal_size((80, 24)).columns
-    if cols < 66 or not st.enabled:
-        return f"{st.bold('aniterm')} {st.dim(f'v{version}')} — pure UTF-8 neural terminal video renderer"
+    if cols < 66:
+        return f"{st.bold('aniterm')} {st.dim(f'v{version}')} - pure UTF-8 neural terminal video renderer"
 
     # ANSI 16 semantic gradient across rows (magenta -> red/coral -> cyan) so it reads nicely on dark & light themes.
     row_codes = ("35", "31", "33", "36", "34")

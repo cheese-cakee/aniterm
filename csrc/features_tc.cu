@@ -729,7 +729,7 @@ static __device__ __forceinline__ uint32_t warp_bitonic_merge32(uint32_t v, int 
  * - Zero smem_rmse buffer (~21 KB constant SMEM for any glyphs <= 1024 -> high occupancy).
  * - Tracks top-2 per (warp, j) bucket (128 candidates/cell) + exact 128->32 warp bitonic merge
  *   -> sorted Top-32 sparse (uint16 idx, fp16 rel) with >99.8% true Top-16 recall! */
-static __global__ void oklab_solve_tc_topk_kernel(
+static __global__ __launch_bounds__(128, 3) void oklab_solve_tc_topk_kernel(
     const uint8_t *__restrict__ cur, const half *__restrict__ masks_fp16,
     const float *__restrict__ a_arr, const float *__restrict__ b_arr,
     const float *__restrict__ c_arr, const float *__restrict__ inv_det,
@@ -745,7 +745,7 @@ static __global__ void oklab_solve_tc_topk_kernel(
     __shared__ float w_min2[WARPS][TILE];              /*   256 B */
     __shared__ float w_sum[WARPS][TILE];               /*   256 B */
     __shared__ float w_sumsq[WARPS][TILE];             /*   256 B */
-    __shared__ uint32_t w_best_k[WARPS][TILE][TILE][2]; /* 8,192 B */
+    __shared__ uint32_t w_best_k[WARPS][TILE][33];     /* 8,448 B (odd stride avoids 2-way bank conflicts) */
     __shared__ uint16_t w_min1_g[WARPS][TILE];         /*   128 B */
 
     float *lin_lut = sums;
@@ -815,13 +815,6 @@ static __global__ void oklab_solve_tc_topk_kernel(
     int j = lane % TILE;
     int m0 = lane / TILE;
 
-    wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a_frag[3][K_PAD / 16];
-#pragma unroll
-    for (int k = 0; k < 3; k++)
-#pragma unroll
-        for (int t = 0; t < K_PAD / 16; t++)
-            wmma::load_matrix_sync(a_frag[k][t], &c_hi[(k * TILE) * K_PAD + t * 16], K_PAD);
-
     float b1_r[8], b2_r[8], c_sum[8], c_sumsq[8];
     uint16_t b1_g[8], b2_g[8];
 #pragma unroll
@@ -842,7 +835,11 @@ static __global__ void oklab_solve_tc_topk_kernel(
             wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b_hi;
             wmma::load_matrix_sync(b_hi, masks_fp16 + (size_t)g0 * K_PAD + t * 16, K_PAD);
 #pragma unroll
-            for (int k = 0; k < 3; k++) wmma::mma_sync(acc[k], a_frag[k][t], b_hi, acc[k]);
+            for (int k = 0; k < 3; k++) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a_t;
+                wmma::load_matrix_sync(a_t, &c_hi[(k * TILE) * K_PAD + t * 16], K_PAD);
+                wmma::mma_sync(acc[k], a_t, b_hi, acc[k]);
+            }
         }
         /* Register-fused L^2 + A^2 + B^2 -> single store_matrix_sync instead of 3! */
 #pragma unroll
@@ -855,14 +852,16 @@ static __global__ void oklab_solve_tc_topk_kernel(
 
         int g = g0 + j;
         if (g < glyphs) {
+            /* Exact identity: a_g + 2*b_g + c_g == PIXELS (72.0f), saving 3 global loads/glyph! */
             float idet = inv_det[g];
-            float w_exp = (idet > 0.0f) ? (a_arr[g] + 2.0f * b_arr[g] + c_arr[g]) * idet : 0.0f;
+            float w_exp = (idet > 0.0f) ? idet : 0.0f;
+            float inv_px = 1.0f / (float)PIXELS;
 #pragma unroll
             for (int r = 0; r < 8; r++) {
                 int m = m0 + 2 * r;
                 if (block_cell0 + m >= cells) break;
                 float n2 = sums[warp * TILE * TILE + m * TILE + j];
-                float err = fmaxf(energy[m] - w_exp * n2, 0.0f) * (1.0f / (float)PIXELS);
+                float err = fmaxf(energy[m] * inv_px - w_exp * n2, 0.0f);
                 float rmse = (err > 1e-12f) ? (err * rsqrtf(err)) : 0.0f;
                 c_sum[r] += rmse;
                 c_sumsq[r] = fmaf(rmse, rmse, c_sumsq[r]);
@@ -885,8 +884,8 @@ static __global__ void oklab_solve_tc_topk_kernel(
 #pragma unroll
     for (int r = 0; r < 8; r++) {
         int m = m0 + 2 * r;
-        w_best_k[warp][m][j][0] = (b1_r[r] < 3.0e38f) ? pack_cand_key(b1_r[r], b1_g[r]) : 0xFFFFFFFFu;
-        w_best_k[warp][m][j][1] = (b2_r[r] < 3.0e38f) ? pack_cand_key(b2_r[r], b2_g[r]) : 0xFFFFFFFFu;
+        w_best_k[warp][m][j * 2 + 0] = (b1_r[r] < 3.0e38f) ? pack_cand_key(b1_r[r], b1_g[r]) : 0xFFFFFFFFu;
+        w_best_k[warp][m][j * 2 + 1] = (b2_r[r] < 3.0e38f) ? pack_cand_key(b2_r[r], b2_g[r]) : 0xFFFFFFFFu;
 
         float m1 = b1_r[r], m2 = b2_r[r], sm = c_sum[r], sq = c_sumsq[r];
         uint16_t m1g = b1_g[r];
@@ -945,12 +944,10 @@ static __global__ void oklab_solve_tc_topk_kernel(
         min1_g = (uint16_t)__shfl_sync(0xffffffff, (int)min1_g, 0);
 
         /* Exact 128 -> Top-32 bitonic merge across the 32 lanes (4 warps x 32 keys each). */
-        int col_j = lane & 15;
-        int slot_k = lane >> 4;
-        uint32_t a = warp_bitonic_sort32(w_best_k[0][c][col_j][slot_k], lane);
+        uint32_t a = warp_bitonic_sort32(w_best_k[0][c][lane], lane);
 #pragma unroll
         for (int w = 1; w < WARPS; w++) {
-            uint32_t b = warp_bitonic_sort32(w_best_k[w][c][col_j][slot_k], lane);
+            uint32_t b = warp_bitonic_sort32(w_best_k[w][c][lane], lane);
             uint32_t b_rev = __shfl_sync(0xffffffff, b, 31 - lane);
             a = warp_bitonic_merge32(min(a, b_rev), lane);
         }

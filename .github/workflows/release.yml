@@ -24,6 +24,13 @@ jobs:
           auditwheel repair --exclude libcuda.so.1 --plat manylinux_2_28_x86_64 -w dist dist_raw/*.whl
           ls -lh dist/
 
+      - name: Smoke-test Linux wheel native libraries
+        run: |
+          export PATH=/opt/python/cp312-cp312/bin:$PATH
+          python -m venv /tmp/smoke
+          /tmp/smoke/bin/pip install --no-deps dist/*.whl
+          /tmp/smoke/bin/python -c "import ctypes, pathlib, aniterm; pkg = pathlib.Path(aniterm.__file__).parent; [ctypes.CDLL(str(pkg / f)) for f in ('_ansi.so', '_player.so', '_audio.so')]; print('Linux wheel smoke OK:', sorted(p.name for p in pkg.glob('*.so')))"
+
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-linux-x86_64
@@ -41,11 +48,19 @@ jobs:
       - name: Build macOS ARM64 wheel (ansi, player, CoreAudio audio)
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
+          _PYTHON_HOST_PLATFORM: "macosx-11.0-arm64"
         run: |
           CFLAGS="-O3 -Wall -Wextra -fPIC -mmacosx-version-min=11.0" make cpu
           python -m pip install --upgrade pip build wheel
           python -m build --wheel --outdir dist
           ls -lh dist/
+          test -n "$(ls dist/*macosx_11_0_arm64.whl 2>/dev/null)" || (echo "ERROR: macOS wheel not tagged macosx_11_0_arm64" && exit 1)
+
+      - name: Smoke-test macOS ARM64 wheel native libraries
+        run: |
+          python -m venv /tmp/smoke
+          /tmp/smoke/bin/pip install --no-deps dist/*.whl
+          /tmp/smoke/bin/python -c "import ctypes, pathlib, subprocess, aniterm; pkg = pathlib.Path(aniterm.__file__).parent; libs = ('_ansi.dylib', '_player.dylib', '_audio.dylib'); [ctypes.CDLL(str(pkg / f)) for f in libs]; archs = {f: subprocess.check_output(['lipo', '-archs', str(pkg / f)], text=True).strip() for f in libs}; assert all(a == 'arm64' for a in archs.values()), archs; print('macOS ARM64 wheel smoke OK:', archs)"
 
       - uses: actions/upload-artifact@v4
         with:

@@ -1,31 +1,54 @@
 """Shareable clip exporter (`aniterm export`) and zero-install pre-baked ANSI preview generator.
 
 Renders crisp `.mp4` (H.264 + AAC), `.gif` (palettegen), `.cast` (asciinema v2), `.png` / `.ans`
-snapshots, or side-by-side `--split` comparisons directly from `aniterm`'s alpha-mask renderer —
-no OBS / screen-recorder blur or DPI cropping required.
+snapshots, or side-by-side `--split` comparisons directly from `aniterm`'s C float32 alpha-mask
+rasterizer with zero Pillow dependency and deadlock-free drained pipes.
 """
 
 import json
 import os
 from pathlib import Path
-import shutil
+import struct
 import subprocess
-import sys
-import tempfile
+import zlib
 
 import numpy as np
 
-from aniterm.ansi import to_ansi_diff_bytes, tables_for_net
-from aniterm.cells import render
+from aniterm.ansi import render_cells_rgb_fast, tables_for_net, to_ansi_diff_bytes
 from aniterm.glyphs import ALPHA_MASKS, CELL_H, CELL_W
-from aniterm.sources import ffmpeg_input_spec, resolve_source
+from aniterm.sources import build_ffmpeg_header_args, ffmpeg_input_spec, is_url, resolve_source
 from aniterm.subtitles import probe_media_info
 
 
-def render_cells_rgb(cells, masks=None):
-    """Render Cells into a crisp uint8 (H, W, 3) RGB image using exact glyph alpha masks."""
+def write_rgb_png(path, rgb):
+    """Zero-dependency stdlib RGB24 PNG writer (replaces Pillow ~18 MB runtime dependency)."""
+    arr = np.ascontiguousarray(rgb, dtype=np.uint8)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError(f"expected (H, W, 3) uint8 RGB image, got {arr.shape}")
+    h, w, _ = arr.shape
+    raw = bytearray(h * (1 + w * 3))
+    stride = w * 3
+    row_view = arr.reshape(h, stride)
+    for y in range(h):
+        off = y * (1 + stride)
+        raw[off] = 0  # PNG filter type 0 (None)
+        raw[off + 1 : off + 1 + stride] = row_view[y].tobytes()
+
+    def _chunk(tag, data):
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=6)
+    png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    Path(path).write_bytes(png)
+    return Path(path)
+
+
+def render_cells_rgb(cells, masks=None, out=None):
+    """Render Cells into a crisp uint8 (H, W, 3) RGB image using exact C float32 glyph alpha masks."""
     m = ALPHA_MASKS if masks is None else masks
-    return render(cells, masks=m)
+    return render_cells_rgb_fast(cells, masks=m, out=out)
 
 
 def save_snapshot(cells, out_path, masks=None, custom_tables=None):
@@ -36,11 +59,31 @@ def save_snapshot(cells, out_path, masks=None, custom_tables=None):
         data, _ = to_ansi_diff_bytes(cells, prev=None, tolerance=0, custom_tables=custom_tables)
         p.write_bytes(b"\x1b[2J\x1b[H" + data + b"\x1b[0m\n")
         return p
-    from PIL import Image
-
     rgb = render_cells_rgb(cells, masks=masks)
-    Image.fromarray(rgb).save(p)
-    return p
+    return write_rgb_png(p, rgb)
+
+
+def _close_proc(proc):
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except OSError:
+        pass
+    for stream in (getattr(proc, "stdin", None), getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=3.0)
+    except Exception:
+        pass
+
+
+SUPPORTED_EXPORT_EXTS = (".mp4", ".webm", ".gif", ".cast", ".png", ".ans", ".ansi", ".txt")
 
 
 def export_clip(
@@ -62,8 +105,15 @@ def export_clip(
     offline=False,
     quiet=False,
 ):
-    """Export a video clip to `.mp4`, `.gif`, `.cast` (asciinema v2), `.ansi`, or `.png`."""
-    from aniterm.play import make_renderer
+    """Export a video clip to `.mp4`, `.webm`, `.gif`, `.cast` (asciinema v2), `.ans`/`.txt`, or `.png`."""
+    from aniterm.play import StderrDrain, make_renderer
+
+    out = Path(out_path)
+    ext = out.suffix.lower()
+    if ext not in SUPPORTED_EXPORT_EXTS:
+        raise ValueError(
+            f"unsupported export format {ext or '(none)'!r}; choose from {', '.join(SUPPORTED_EXPORT_EXTS)} (or .sh)"
+        )
 
     src = resolve_source(source_spec, quiet=quiet)
     info = probe_media_info(src.video_url, headers=src.headers, input_args=src.input_args)
@@ -84,35 +134,41 @@ def export_clip(
     net = getattr(renderer, "net", None)
     custom_tables = tables_for_net(net)
     masks_np = (
-        net.masks.detach().float().cpu().numpy().reshape(-1, CELL_H, CELL_W)
+        np.ascontiguousarray(net.masks.detach().float().cpu().numpy().reshape(-1, CELL_H, CELL_W), dtype=np.float32)
         if (net is not None and hasattr(net, "masks"))
-        else ALPHA_MASKS
+        else np.ascontiguousarray(ALPHA_MASKS, dtype=np.float32)
     )
 
-    out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    ext = out.suffix.lower()
 
-    # Decode frames via ffmpeg
-    vf = f"fps={fps:.6g},scale={width}:{height}:flags=area+accurate_rnd+full_chroma_int"
-    dec_cmd = ["ffmpeg", "-v", "error", "-nostdin"]
+    # Decode frames via ffmpeg (fast area scaling + audio/data disabled + drained stderr to prevent 64 KB deadlocks)
+    vf = f"fps={fps:.6g},scale={width}:{height}:flags=area"
+    dec_cmd = ["ffmpeg", "-v", "error", "-nostdin", "-threads", "0"]
     if src.input_args:
-        dec_cmd += src.input_args
+        dec_cmd += list(src.input_args)
+    elif src.headers:
+        dec_cmd += build_ffmpeg_header_args(src.headers, is_network=is_url(src.video_url), url=src.video_url)
     if start > 0:
         dec_cmd += ["-ss", f"{float(start):.3f}"]
-    if duration is not None and ext != ".png":
+    if duration is not None and ext not in (".png", ".ans", ".ansi", ".txt"):
         dec_cmd += ["-t", f"{float(duration):.3f}"]
-    dec_cmd += ["-i", ffmpeg_input_spec(src.video_url), "-vf", vf, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    dec_cmd += [
+        "-i", ffmpeg_input_spec(src.video_url),
+        "-an", "-sn", "-dn", "-map", "0:v:0",
+        "-vf", vf, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    ]
 
     frame_bytes = width * height * 3
     dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    dec_err_drain = StderrDrain(dec.stderr)
 
     n_frames = 0
     try:
-        if ext in (".png", ".ans", ".ansi"):
+        if ext in (".png", ".ans", ".ansi", ".txt"):
             raw = dec.stdout.read(frame_bytes)
             if len(raw) < frame_bytes:
-                raise RuntimeError(f"Could not decode a frame from {source_spec}")
+                err_txt = dec_err_drain.text(timeout=1.0).strip()
+                raise RuntimeError(f"Could not decode a frame from {source_spec}" + (f": {err_txt}" if err_txt else ""))
             frame = np.frombuffer(raw, np.uint8).reshape(height, width, 3)
             cells = renderer(frame)
             save_snapshot(cells, out, masks=masks_np, custom_tables=custom_tables)
@@ -123,7 +179,7 @@ def export_clip(
                 "version": 2,
                 "width": cols,
                 "height": rows,
-                "title": f"aniterm — {src.title}",
+                "title": f"aniterm - {src.title}",
                 "env": {"TERM": "xterm-256color", "COLORTERM": "truecolor"},
             }
             prev_cells = None
@@ -142,45 +198,68 @@ def export_clip(
                     payload = ("\x1b[2J\x1b[H" if n_frames == 0 else "") + "\x1b[?2026h" + chunk.decode("utf-8") + "\x1b[0m\x1b[?2026l"
                     fh.write(json.dumps([round(n_frames / fps, 4), "o", payload]) + "\n")
                     n_frames += 1
+            if n_frames == 0:
+                out.unlink(missing_ok=True)
+                err_txt = dec_err_drain.text(timeout=1.0).strip()
+                raise RuntimeError(f"Decoded 0 frames from {source_spec} (check --start / source)" + (f": {err_txt}" if err_txt else ""))
             return {"output": str(out), "frames": n_frames, "grid": f"{cols}x{rows}", "glyph_tier": resolved_tier}
 
-        # .mp4 / .gif / .webm visual video export
+        # .mp4 / .webm / .gif visual video export
         out_w = width * 2 if split else width
         out_h = height
-        # Ensure even dimensions for yuv420p
+        need_pad = (out_w % 2 != 0) or (out_h % 2 != 0)
         enc_w = out_w + (out_w % 2)
         enc_h = out_h + (out_h % 2)
-        pad_vf = f"pad={enc_w}:{enc_h}:0:0:color=0x0D1117"
+        pad_vf = f"pad={enc_w}:{enc_h}:0:0:color=0x0D1117" if need_pad else None
 
         if ext == ".gif":
-            gif_vf = f"{pad_vf},split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a"
+            prefix = f"{pad_vf}," if pad_vf else ""
+            gif_vf = f"{prefix}split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a"
             enc_cmd = [
                 "ffmpeg", "-v", "error", "-nostdin", "-y",
                 "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{out_w}x{out_h}", "-r", f"{fps:.6g}", "-i", "-",
                 "-vf", gif_vf, str(out),
             ]
         else:
-            has_audio = include_audio and bool(info.get("audio_tracks"))
+            audio_src = src.audio_url or src.video_url
+            has_audio = include_audio and (bool(src.audio_url) or bool(info.get("audio_tracks")))
             enc_cmd = [
                 "ffmpeg", "-v", "error", "-nostdin", "-y",
                 "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{out_w}x{out_h}", "-r", f"{fps:.6g}", "-i", "-",
             ]
             if has_audio:
+                if src.input_args and (audio_src == src.video_url or is_url(audio_src)):
+                    enc_cmd += list(src.input_args)
+                elif src.headers and is_url(audio_src):
+                    enc_cmd += build_ffmpeg_header_args(src.headers, is_network=True, url=audio_src)
                 if start > 0:
                     enc_cmd += ["-ss", f"{float(start):.3f}"]
                 if duration is not None:
                     enc_cmd += ["-t", f"{float(duration):.3f}"]
-                enc_cmd += ["-i", ffmpeg_input_spec(src.video_url), "-map", "0:v:0", "-map", "1:a:0?"]
-            enc_cmd += [
-                "-vf", pad_vf,
-                "-c:v", "libx264", "-preset", "medium", "-crf", "16",
-                "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-            ]
-            if has_audio:
-                enc_cmd += ["-c:a", "aac", "-b:a", "192k", "-shortest"]
+                enc_cmd += ["-i", ffmpeg_input_spec(audio_src), "-map", "0:v:0", "-map", "1:a:0?"]
+            if pad_vf:
+                enc_cmd += ["-vf", pad_vf]
+            if ext == ".webm":
+                enc_cmd += ["-c:v", "libvpx-vp9", "-crf", "24", "-b:v", "0", "-pix_fmt", "yuv420p"]
+                if has_audio:
+                    enc_cmd += ["-c:a", "libopus", "-b:a", "128k", "-shortest"]
+            else:
+                enc_cmd += [
+                    "-c:v", "libx264", "-preset", "fast", "-crf", "16",
+                    "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                ]
+                if has_audio:
+                    enc_cmd += ["-c:a", "aac", "-b:a", "192k", "-shortest"]
             enc_cmd.append(str(out))
 
         enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        enc_err_drain = StderrDrain(enc.stderr)
+        rendered_buf = np.empty((height, width, 3), dtype=np.uint8)
+        combined_buf = np.empty((height, width * 2, 3), dtype=np.uint8) if split else None
+        if combined_buf is not None:
+            combined_buf[:, width - 1 : width + 1] = (255, 95, 86)
+
+        broken_pipe = False
         try:
             while True:
                 raw = dec.stdout.read(frame_bytes)
@@ -188,26 +267,49 @@ def export_clip(
                     break
                 frame = np.frombuffer(raw, np.uint8).reshape(height, width, 3)
                 cells = renderer(frame)
-                rendered = render_cells_rgb(cells, masks=masks_np)
-                if split:
-                    combined = np.concatenate([frame, rendered], axis=1)
-                    # Draw subtle 2px divider line down the middle
-                    combined[:, width - 1 : width + 1] = (255, 95, 86)
-                    enc.stdin.write(np.ascontiguousarray(combined).tobytes())
-                else:
-                    enc.stdin.write(np.ascontiguousarray(rendered).tobytes())
+                render_cells_rgb(cells, masks=masks_np, out=rendered_buf)
+                try:
+                    if split:
+                        combined_buf[:, : width - 1] = frame[:, : width - 1]
+                        combined_buf[:, width + 1 :] = rendered_buf[:, 1:]
+                        enc.stdin.write(memoryview(combined_buf))
+                    else:
+                        enc.stdin.write(memoryview(rendered_buf))
+                except BrokenPipeError:
+                    broken_pipe = True
+                    break
                 n_frames += 1
-        finally:
-            if enc.stdin:
+        except BaseException:
+            _close_proc(enc)
+            out.unlink(missing_ok=True)
+            raise
+        if enc.stdin:
+            try:
                 enc.stdin.close()
-        enc_err = enc.stderr.read().decode("utf-8", errors="replace") if enc.stderr else ""
-        if enc.wait() != 0:
-            raise RuntimeError(f"ffmpeg export failed: {enc_err.strip()}")
+            except OSError:
+                pass
+        rc_enc = enc.wait()
+        enc_err = enc_err_drain.text(timeout=2.0).strip()
+        if enc.stderr:
+            try:
+                enc.stderr.close()
+            except OSError:
+                pass
+        if rc_enc != 0 or broken_pipe:
+            out.unlink(missing_ok=True)
+            raise RuntimeError(f"ffmpeg export failed: {enc_err or 'encoder exited early'}")
+        if n_frames == 0:
+            out.unlink(missing_ok=True)
+            err_txt = dec_err_drain.text(timeout=1.0).strip()
+            raise RuntimeError(f"Decoded 0 frames from {source_spec} (check --start / source)" + (f": {err_txt}" if err_txt else ""))
         return {"output": str(out), "frames": n_frames, "grid": f"{cols}x{rows}", "glyph_tier": resolved_tier}
+    except BaseException:
+        if ext in (".png", ".ans", ".ansi", ".txt", ".cast"):
+            out.unlink(missing_ok=True)
+        raise
     finally:
-        if dec.poll() is None:
-            dec.kill()
-        dec.wait()
+        _close_proc(dec)
+        dec_err_drain.text(timeout=0.5)
 
 
 def build_zero_install_preview_script(
@@ -217,33 +319,44 @@ def build_zero_install_preview_script(
     start=0.0,
     duration=6.0,
     cols=120,
-    rows=34,
+    rows=None,
     fps=15.0,
     net_spec="v3.2",
     glyph_tier="octants",
     offline=False,
 ):
     """Generate a self-contained zero-install bash+ANSI preview stream playable via `curl -sL <url> | bash`."""
-    from aniterm.play import make_renderer
+    import base64
+    from aniterm.play import StderrDrain, make_renderer
 
     src = resolve_source(source_spec, quiet=True)
+    cols = max(20, int(cols))
+    if rows is None:
+        info = probe_media_info(src.video_url, headers=src.headers, input_args=src.input_args)
+        rows = max(12, int(round(cols / (2.0 * info["aspect"]))))
+    else:
+        rows = max(12, int(rows))
     width, height = cols * CELL_W, rows * CELL_H
     renderer = make_renderer(net_spec, offline=offline, glyph_tier=glyph_tier)
     resolved_tier = getattr(renderer, "glyph_tier", glyph_tier)
     custom_tables = tables_for_net(getattr(renderer, "net", None))
 
-    vf = f"fps={fps:.6g},scale={width}:{height}:flags=area+accurate_rnd+full_chroma_int"
-    cmd = [
-        "ffmpeg", "-v", "error", "-nostdin",
+    vf = f"fps={fps:.6g},scale={width}:{height}:flags=area"
+    cmd = ["ffmpeg", "-v", "error", "-nostdin"]
+    if src.input_args:
+        cmd += list(src.input_args)
+    elif src.headers:
+        cmd += build_ffmpeg_header_args(src.headers, is_network=is_url(src.video_url), url=src.video_url)
+    cmd += [
         "-ss", f"{float(start):.3f}", "-t", f"{float(duration):.3f}",
         "-i", ffmpeg_input_spec(src.video_url),
+        "-an", "-sn", "-dn", "-map", "0:v:0",
         "-vf", vf, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
     ]
     frame_bytes = width * height * 3
-    dec = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    dec = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    dec_err_drain = StderrDrain(dec.stderr)
     frames_b64 = []
-    import base64
-    import zlib
 
     prev = None
     try:
@@ -258,9 +371,11 @@ def build_zero_install_preview_script(
             )
             frames_b64.append(base64.b64encode(zlib.compress(chunk, 9)).decode("ascii"))
     finally:
-        if dec.poll() is None:
-            dec.kill()
-        dec.wait()
+        _close_proc(dec)
+        err_txt = dec_err_drain.text(timeout=0.5).strip()
+
+    if not frames_b64:
+        raise RuntimeError(f"Decoded 0 frames from {source_spec} (check --start / source)" + (f": {err_txt}" if err_txt else ""))
 
     out = Path(out_sh_path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -286,7 +401,7 @@ try:
 finally:
     sys.stdout.write("\\x1b[?2026l\\x1b[0m\\x1b[?25h\\x1b[?1049l")
     sys.stdout.flush()
-print("aniterm — pure UTF-8 terminal anime (222+ fps on GPU). Install: uv tool install aniterm-cli --torch-backend=auto")
+print("aniterm - pure UTF-8 terminal anime (222+ fps on GPU). Install: uv tool install aniterm-cli --torch-backend=auto")
 PY
 """
     out.write_text(script, encoding="utf-8")

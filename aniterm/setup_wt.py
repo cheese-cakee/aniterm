@@ -106,27 +106,52 @@ def install_wt_fragment(target_path, fragment_dict):
 
 def terminal_config_snippets(vq1024=False, font_size=6):
     """Return safe copy-pasteable config snippets for major macOS/Linux terminals (never mutating user configs)."""
-    face = "Aniterm VQ1024" if vq1024 else "Cascadia Mono"
+    if vq1024:
+        return {
+            "Ghostty (~/.config/ghostty/config)": (
+                "font-family = Cascadia Mono\n"
+                "font-family = Aniterm VQ1024\n"
+                f"font-size = {font_size}\n"
+                "window-padding-x = 0\n"
+                "window-padding-y = 0"
+            ),
+            "Kitty (~/.config/kitty/kitty.conf)": (
+                "font_family Cascadia Mono\n"
+                "symbol_map U+E000-U+E3FF Aniterm VQ1024\n"
+                f"font_size {font_size}\n"
+                "window_padding_width 0"
+            ),
+            "WezTerm (~/.wezterm.lua)": (
+                'config.font = wezterm.font_with_fallback({ "Cascadia Mono", "Aniterm VQ1024" })\n'
+                f"config.font_size = {font_size}\n"
+                "config.custom_block_glyphs = true\n"
+                "config.window_padding = { left = 0, right = 0, top = 0, bottom = 0 }"
+            ),
+            "Alacritty (~/.config/alacritty/alacritty.toml)": (
+                f'[font]\n# Install Aniterm VQ1024 (AnitermVQ1024.ttf) so fontconfig falls back for U+E000..U+E3FF\nnormal = {{ family = "Cascadia Mono" }}\nsize = {font_size}\n'
+                "[window.padding]\nx = 0\ny = 0"
+            ),
+        }
     return {
         "Ghostty (~/.config/ghostty/config)": (
-            f"font-family = {face}\n"
+            "font-family = Cascadia Mono\n"
             f"font-size = {font_size}\n"
             "window-padding-x = 0\n"
             "window-padding-y = 0"
         ),
         "Kitty (~/.config/kitty/kitty.conf)": (
-            f"font_family {face}\n"
+            "font_family Cascadia Mono\n"
             f"font_size {font_size}\n"
             "window_padding_width 0"
         ),
         "WezTerm (~/.wezterm.lua)": (
-            f'config.font = wezterm.font("{face}")\n'
+            'config.font = wezterm.font("Cascadia Mono")\n'
             f"config.font_size = {font_size}\n"
             "config.custom_block_glyphs = true\n"
             "config.window_padding = { left = 0, right = 0, top = 0, bottom = 0 }"
         ),
         "Alacritty (~/.config/alacritty/alacritty.toml)": (
-            f'[font]\nnormal = {{ family = "{face}" }}\nsize = {font_size}\n'
+            f'[font]\nnormal = {{ family = "Cascadia Mono" }}\nsize = {font_size}\n'
             "[window.padding]\nx = 0\ny = 0"
         ),
     }
@@ -135,52 +160,52 @@ def terminal_config_snippets(vq1024=False, font_size=6):
 def run_setup(apply=False, vq1024=False, distro="Ubuntu", font_size=6, stream=None):
     """Print terminal setup instructions, and optionally write the Windows Terminal JSON Fragment."""
     import sys
-    from aniterm.ui import Style, use_color
+    from aniterm.ui import Style, safe_print, use_color
 
     out = stream if stream is not None else sys.stdout
     st = Style(use_color("auto", out))
     frag = build_wt_fragment(vq1024=vq1024, distro=distro, font_size=font_size)
     target = detect_wt_fragment_path()
 
-    print(st.bold("Windows Terminal Profile Fragment (Cascadia Mono 6 pt, 0.6 × 1.2)"), file=out)
-    print(json.dumps(frag, indent=2), file=out)
+    safe_print(st.bold("Windows Terminal Profile Fragment (Cascadia Mono 6 pt, 0.6 × 1.2)"), file=out)
+    safe_print(json.dumps(frag, indent=2), file=out)
     print(file=out)
 
     if apply:
         if target is None:
-            print(
+            safe_print(
                 f"{st.warn()} Could not auto-detect Windows Terminal %LOCALAPPDATA% (not in Windows/WSL2).\n"
                 "  Copy the matching snippet below into your terminal config instead (aniterm never mutates non-WT configs).",
                 file=out,
             )
             for label, snippet in terminal_config_snippets(vq1024=vq1024, font_size=font_size).items():
-                print(f"\n{st.bold(label)}", file=out)
-                print(snippet, file=out)
+                safe_print(f"\n{st.bold(label)}", file=out)
+                safe_print(snippet, file=out)
             return 1
         written = install_wt_fragment(target, frag)
-        print(f"{st.ok()} Installed Windows Terminal fragment: {written}", file=out)
-        print(
+        safe_print(f"{st.ok()} Installed Windows Terminal fragment: {written}", file=out)
+        safe_print(
             st.dim(
                 "  Restart Windows Terminal to see the 'aniterm' profile (if previously deleted, remove its GUID from state.json)."
             ),
             file=out,
         )
-        print(
+        safe_print(
             f"  Launch with: {st.cyan('wt.exe -w new -M -p aniterm wsl.exe -d ' + distro + ' -- bash -lc \"aniterm demo\"')}",
             file=out,
         )
         return 0
 
     if target is not None:
-        print(f"Detected Windows Terminal fragment path: {st.cyan(str(target))}", file=out)
+        safe_print(f"Detected Windows Terminal fragment path: {st.cyan(str(target))}", file=out)
         flag = " --vq1024" if vq1024 else ""
-        print(f"Run {st.bold(f'aniterm setup --apply{flag}')} to install this profile safely (never touches settings.json).", file=out)
+        safe_print(f"Run {st.bold(f'aniterm setup --apply{flag}')} to install this profile safely (never touches settings.json).", file=out)
     else:
-        print(st.bold("Linux & macOS Terminal Config Snippets (Cascadia Mono ≥ 2404.23 unlocks all 739 glyphs):"), file=out)
-        print(st.dim("  Install Cascadia Mono: brew install --cask font-cascadia-mono   # or github.com/microsoft/cascadia-code/releases"), file=out)
+        safe_print(st.bold("Linux & macOS Terminal Config Snippets (Cascadia Mono >= 2404.23 unlocks all 739 glyphs):"), file=out)
+        safe_print(st.dim("  Install Cascadia Mono: brew install --cask font-cascadia-mono   # or github.com/microsoft/cascadia-code/releases"), file=out)
         for label, snippet in terminal_config_snippets(vq1024=vq1024, font_size=font_size).items():
-            print(f"\n{st.bold(label)}", file=out)
-            print(snippet, file=out)
+            safe_print(f"\n{st.bold(label)}", file=out)
+            safe_print(snippet, file=out)
     if vq1024:
-        print(f"\nAlso download & install the custom font: {st.cyan('aniterm weights download vq1024-font')}", file=out)
+        safe_print(f"\nAlso download & install the custom font: {st.cyan('aniterm weights download vq1024-font')}", file=out)
     return 0

@@ -35,14 +35,12 @@ GLYPH_BYTE_LEN = [len(char.encode()) for char in CHARS]
 _SIZE_MAX = ctypes.c_size_t(-1).value
 
 
-def _build_sorted_glyph_lookup():
+@functools.cache
+def _sorted_glyph_lookup():
     pairs = sorted((int.from_bytes(char.encode().ljust(4, b"\0"), "big"), i) for i, char in enumerate(CHARS))
     keys = np.array([k for k, _ in pairs], dtype=np.uint32)
     idx = np.array([i for _, i in pairs], dtype=np.int32)
     return keys, idx
-
-
-_GLYPH_SORTED_KEYS, _GLYPH_SORTED_IDX = _build_sorted_glyph_lookup()
 
 
 @functools.cache
@@ -73,7 +71,42 @@ def c_encoder():
             ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t
         ]
         lib.aniterm_write_frame_ext.restype = ctypes.c_int
+    if hasattr(lib, "aniterm_render_cells_rgb"):
+        lib.aniterm_render_cells_rgb.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+        lib.aniterm_render_cells_rgb.restype = ctypes.c_int
     return lib
+
+
+def render_cells_rgb_fast(cells, masks=None, out=None):
+    """Bit-exact C float32 cell rasterizer (0-LSB match with cells.render, ~15-30x faster)."""
+    from aniterm.cells import render as _py_render
+    from aniterm.glyphs import CELL_H, CELL_W
+
+    m = ALPHA_MASKS if masks is None else masks
+    rows, cols = cells.glyph.shape
+    if out is None:
+        out = np.empty((rows * CELL_H, cols * CELL_W, 3), dtype=np.uint8)
+    c_out = out if (out.dtype == np.uint8 and out.flags.c_contiguous and out.shape == (rows * CELL_H, cols * CELL_W, 3)) else None
+    try:
+        lib = c_encoder()
+        if c_out is not None and hasattr(lib, "aniterm_render_cells_rgb"):
+            glyph, fg, bg = c_arrays(cells, check_glyphs=False)
+            m_f = np.ascontiguousarray(m, dtype=np.float32)
+            rc = lib.aniterm_render_cells_rgb(
+                glyph.ctypes.data, fg.ctypes.data, bg.ctypes.data,
+                m_f.ctypes.data, int(m_f.shape[0]), int(rows), int(cols),
+                c_out.ctypes.data,
+            )
+            if rc == 0:
+                return out
+    except OSError:
+        pass
+    rendered = _py_render(cells, masks=m)
+    np.copyto(out, rendered)
+    return out
 
 
 def c_encoder_available():
@@ -181,14 +214,15 @@ class DiffWriter:
             self._glyph_len = custom_tables.lens
             self._glyph_comp = custom_tables.comp
             self._glyph_shows = custom_tables.shows
+        self._glyph_comp_ptr = self._glyph_comp.ctypes.data
+        self._glyph_shows_ptr = self._glyph_shows.ctypes.data
         self.buffer = ctypes.create_string_buffer(self.lib.aniterm_ansi_diff_capacity(rows, cols))
-        self._shown_bufs = [
-            (np.empty((rows, cols), dtype=np.int64),
-             np.empty((rows, cols, 3), dtype=np.uint8),
-             np.empty((rows, cols, 3), dtype=np.uint8))
-            for _ in range(2)
-        ]
-        self._buf_idx = 0
+        self._shown_buf = (
+            np.empty((rows, cols), dtype=np.int64),
+            np.empty((rows, cols, 3), dtype=np.uint8),
+            np.empty((rows, cols, 3), dtype=np.uint8),
+        )
+        self._shown_ptrs = tuple(a.ctypes.data for a in self._shown_buf)
 
     def encode(self, cells, cell_bytes=None):
         """Encode cells against what the screen shows into the buffer; returns the byte count. cell_bytes, an
@@ -198,24 +232,27 @@ class DiffWriter:
         if cell_bytes is not None and (cell_bytes.dtype != np.int32 or cell_bytes.shape != self.shape
                                        or not cell_bytes.flags.c_contiguous):
             raise ValueError(f"cell_bytes must be a contiguous int32 array of shape {self.shape}")
-        if self.prev is self._shown_bufs[self._buf_idx]:
-            self._buf_idx ^= 1
-        shown_glyph, shown_fg, shown_bg = self._shown_bufs[self._buf_idx]
-        prev = self.prev or (None, None, None)
+        # Safe in-place aliasing ONLY when self.prev is our own internal buffer (never mutates caller-owned prev!).
+        if self.prev is self._shown_buf:
+            prev_ptrs = self._shown_ptrs
+        elif self.prev is not None:
+            prev_ptrs = (self.prev[0].ctypes.data, self.prev[1].ctypes.data, self.prev[2].ctypes.data)
+        else:
+            prev_ptrs = (None, None, None)
+        sg_ptr, sf_ptr, sb_ptr = self._shown_ptrs
         size = self.lib.aniterm_ansi_diff(
             glyph.ctypes.data, fg.ctypes.data, bg.ctypes.data,
-            *(None if a is None else a.ctypes.data for a in prev),
-            *glyph.shape, self.top, self.left, self.tolerance, self._n_glyphs,
+            prev_ptrs[0], prev_ptrs[1], prev_ptrs[2],
+            self.shape[0], self.shape[1], self.top, self.left, self.tolerance, self._n_glyphs,
             int(self.perceptual), int(self.use_rep), int(self.use_reverse), int(self.canon_solid),
             self._glyph_utf8, self._glyph_len,
-            self._glyph_comp.ctypes.data, self._glyph_shows.ctypes.data, self.buffer,
-            shown_glyph.ctypes.data, shown_fg.ctypes.data, shown_bg.ctypes.data,
+            self._glyph_comp_ptr, self._glyph_shows_ptr, self.buffer,
+            sg_ptr, sf_ptr, sb_ptr,
             None if cell_bytes is None else cell_bytes.ctypes.data,
         )
         if size == _SIZE_MAX:
             raise ValueError("glyph index out of range")
-        self._buf_idx ^= 1
-        self.prev = (shown_glyph, shown_fg, shown_bg)
+        self.prev = self._shown_buf
         return size
 
     def repaint(self):
@@ -715,13 +752,17 @@ def parse_ansi(text, rows, cols):
     glyph = np.empty((rows, cols), dtype=np.int64)
     fg_out = np.empty((rows, cols, 3), dtype=np.uint8)
     bg_out = np.empty((rows, cols, 3), dtype=np.uint8)
-    rc = c_encoder().aniterm_parse_ansi(
-        data, len(data), rows, cols,
-        _GLYPH_SORTED_KEYS.ctypes.data, _GLYPH_SORTED_IDX.ctypes.data, len(CHARS),
-        glyph.ctypes.data, fg_out.ctypes.data, bg_out.ctypes.data,
-    )
-    if rc == 0:
-        return Cells(glyph, fg_out, bg_out)
+    sorted_keys, sorted_idx = _sorted_glyph_lookup()
+    try:
+        rc = c_encoder().aniterm_parse_ansi(
+            data, len(data), rows, cols,
+            sorted_keys.ctypes.data, sorted_idx.ctypes.data, len(CHARS),
+            glyph.ctypes.data, fg_out.ctypes.data, bg_out.ctypes.data,
+        )
+        if rc == 0:
+            return Cells(glyph, fg_out, bg_out)
+    except OSError:
+        pass
     return _parse_ansi_py(text, rows, cols)
 
 

@@ -99,18 +99,18 @@ class AudioPlayer:
         self.paused = False
 
         if self._use_c:
-            cmd = ["ffmpeg", "-v", "error", "-nostdin"]
+            cmd = ["ffmpeg", "-v", "error", "-nostdin", "-threads", "1"]
             if self.input_args:
                 cmd += self.input_args
             elif self.headers:
-                cmd += build_ffmpeg_header_args(self.headers, is_network=is_url(self.source_url))
+                cmd += build_ffmpeg_header_args(self.headers, is_network=is_url(self.source_url), url=self.source_url)
             if self._start_pos_s > 0.0:
                 cmd += ["-ss", f"{self._start_pos_s:.3f}"]
             if duration_s is not None:
                 cmd += ["-t", f"{max(0.0, float(duration_s)):.3f}"]
             cmd += [
                 "-i", ffmpeg_input_spec(self.source_url),
-                "-vn", "-sn",
+                "-vn", "-sn", "-dn",
                 "-map", f"0:a:{self.track_index}?",
                 "-f", "f32le", "-acodec", "pcm_f32le",
                 "-ar", "48000", "-ac", "2", "-",
@@ -146,8 +146,7 @@ class AudioPlayer:
                     proc.wait(timeout=2.0)
                 except Exception:
                     pass
-            # If miniaudio device init fails (e.g. headless container), fall back cleanly to ffplay if present.
-            self._use_c = False
+            # Only fall back to ffplay on this start(); do not permanently disable miniaudio on transient errors.
 
         ffplay = shutil.which("ffplay")
         if not ffplay or self.muted:
@@ -155,12 +154,16 @@ class AudioPlayer:
             return False
 
         cmd = [ffplay, "-v", "error", "-nodisp", "-autoexit", "-vn", "-sync", "audio"]
-        if self.headers:
-            cmd += build_ffmpeg_header_args(self.headers, is_network=False)
+        if self.input_args:
+            cmd += self.input_args
+        elif self.headers:
+            cmd += build_ffmpeg_header_args(self.headers, is_network=is_url(self.source_url), url=self.source_url)
         if self._start_pos_s > 0.0:
             cmd += ["-ss", f"{self._start_pos_s:.3f}"]
         if duration_s is not None:
             cmd += ["-t", f"{max(0.0, float(duration_s)):.3f}"]
+        if self.track_index > 0:
+            cmd += ["-ast", f"a:{self.track_index}"]
         cmd += ["-volume", str(min(100, self.volume))]
         cmd.append(ffmpeg_input_spec(self.source_url))
         try:

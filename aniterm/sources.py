@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 VIDEO_EXTENSIONS = {
@@ -38,6 +39,7 @@ class MediaSource:
     seekable: bool = True
     is_live: bool = False
     is_stdin: bool = False
+    is_capture: bool = False
     input_args: list[str] = field(default_factory=list)
     fps_override: float | None = None
     aspect_override: float | None = None
@@ -73,12 +75,16 @@ def ffmpeg_input_spec(path_or_url):
     return f"file:{s}"
 
 
-def build_ffmpeg_header_args(headers, is_network=False):
-    """Build safe ffmpeg/ffprobe input flags for HTTP headers & reconnect resilience."""
+def build_ffmpeg_header_args(headers, is_network=False, url=None):
+    """Build safe ffmpeg/ffprobe input flags for HTTP headers & reconnect resilience (HTTP/HTTPS only)."""
     args = []
-    if is_network:
+    use_http_reconnect = is_network
+    if url is not None:
+        low = str(url).strip().lower()
+        use_http_reconnect = low.startswith(("http://", "https://"))
+    if use_http_reconnect:
         args += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5", "-rw_timeout", "15000000"]
-    if headers:
+    if headers and (url is None or use_http_reconnect):
         lines = []
         for k, v in headers.items():
             k_clean = str(k).replace("\r", "").replace("\n", "").strip()
@@ -122,16 +128,81 @@ def prune_media_cache(cache_root=None, max_bytes=MEDIA_CACHE_MAX_BYTES, exclude=
     """Evict oldest cached yt-dlp files whenever total size exceeds `max_bytes` (never deleting `exclude`)."""
     d = media_cache_dir(cache_root)
     keep_resolved = Path(exclude).resolve() if exclude is not None else None
-    files = sorted((p for p in d.iterdir() if p.is_file() and not p.name.startswith(".")), key=lambda p: p.stat().st_mtime)
-    total = sum(p.stat().st_size for p in files)
-    for p in files:
+    entries = []
+    for p in d.iterdir():
+        if p.name.startswith(".") or p.suffix == ".meta":
+            continue
+        try:
+            st = p.stat()
+            if p.is_file():
+                entries.append((st.st_mtime, st.st_size, p))
+        except OSError:
+            continue
+    entries.sort(key=lambda item: item[0])
+    total = sum(sz for _, sz, _ in entries)
+    for _, sz, p in entries:
         if total <= max_bytes:
             break
         if keep_resolved is not None and p.resolve() == keep_resolved:
             continue
-        sz = p.stat().st_size
         p.unlink(missing_ok=True)
+        p.with_suffix(".meta").unlink(missing_ok=True)
         total -= sz
+
+
+def _find_ytdlp_cmd():
+    """Locate yt-dlp: prefer fresh bundled venv module first, then system PATH, then uvx."""
+    import importlib.util
+
+    if importlib.util.find_spec("yt_dlp") is not None:
+        return [sys.executable, "-m", "yt_dlp"]
+    ytdlp = shutil.which("yt-dlp")
+    if ytdlp:
+        return [ytdlp]
+    uvx = shutil.which("uvx")
+    if uvx:
+        return [uvx, "yt-dlp"]
+    return None
+
+
+def _resolve_ytdlp_live(url, *, max_height=720, cookies_from_browser=None, headers=None, quiet=False):
+    """Resolve a live webpage URL (YouTube Live / Twitch) to a direct stream URL via `yt-dlp -g`."""
+    ytdlp_cmd = _find_ytdlp_cmd()
+    if not ytdlp_cmd:
+        raise RuntimeError(
+            "Live URL playback requires `yt-dlp`.\n"
+            "  Install with: pip install yt-dlp   (or: uv tool install yt-dlp)"
+        )
+    if not quiet:
+        print(f"[aniterm] resolving <= {int(max_height)}p live stream via yt-dlp ...", file=sys.stderr)
+    fmt = f"b[height<={int(max_height)}]/b"
+    cmd = [*ytdlp_cmd, "--no-playlist", "--no-warnings", "-f", fmt, "--print", "title", "--get-url"]
+    if cookies_from_browser:
+        cmd += ["--cookies-from-browser", str(cookies_from_browser)]
+    for k, v in (headers or {}).items():
+        k_c = str(k).replace("\r", "").replace("\n", "").strip()
+        v_c = str(v).replace("\r", "").replace("\n", "").strip()
+        if k_c:
+            cmd += ["--add-header", f"{k_c}: {v_c}"]
+    cmd.append(str(url))
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"yt-dlp live resolve failed for {url}: {err[:400]}")
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if not lines:
+        raise RuntimeError(f"yt-dlp returned no live stream URL for {url}")
+    stream_url = lines[-1]
+    title = lines[0] if len(lines) >= 2 and not is_url(lines[0]) else ""
+    hdrs = dict(headers or {})
+    return MediaSource(
+        video_url=stream_url,
+        title=title or "live",
+        headers=hdrs,
+        seekable=False,
+        is_live=True,
+        input_args=build_ffmpeg_header_args(hdrs, is_network=True, url=stream_url),
+    )
 
 
 def _resolve_ytdlp_cached(
@@ -139,30 +210,43 @@ def _resolve_ytdlp_cached(
     *,
     max_height=720,
     cookies_from_browser=None,
+    headers=None,
     cache_root=None,
     quiet=False,
 ):
-    """Download a non-live web video URL via `yt-dlp` into an LRU local cache file for full audio/seek/resize.
+    """Download a non-live web video URL via `yt-dlp` into an isolated temp dir, then atomically publish to LRU cache.
 
-    Returns a MediaSource pointing at the cached local `.mkv`/`.mp4` file (zero pipe desync).
+    Returns a MediaSource pointing at the cached local `.mkv`/`.mp4` file (zero pipe desync, zero partial-cache poisoning).
     """
-    ytdlp = shutil.which("yt-dlp")
-    if not ytdlp:
+    ytdlp_cmd = _find_ytdlp_cmd()
+    if not ytdlp_cmd:
         raise RuntimeError(
-            "URL playback requires `yt-dlp` on PATH.\n"
+            "URL playback requires `yt-dlp`.\n"
             "  Install with: pip install yt-dlp   (or: uv tool install yt-dlp)"
         )
 
     cdir = media_cache_dir(cache_root)
     key = hashlib.sha256(f"{url}|h={int(max_height)}".encode("utf-8")).hexdigest()[:16]
+    meta_path = cdir / f"{key}.meta"
     # Reuse cached file immediately if already downloaded
     for existing in cdir.glob(f"{key}.*"):
-        if existing.is_file() and existing.stat().st_size > 0 and not existing.name.endswith((".part", ".ytdl")):
+        if (
+            existing.is_file()
+            and existing.stat().st_size > 0
+            and not existing.name.endswith((".part", ".ytdl", ".meta"))
+            and ".f" not in existing.stem[len(key):]
+        ):
             try:
                 os.utime(existing, None)
             except OSError:
                 pass
-            return MediaSource(video_url=str(existing), title=existing.stem, seekable=True, is_live=False)
+            saved_title = ""
+            if meta_path.is_file():
+                try:
+                    saved_title = meta_path.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    pass
+            return MediaSource(video_url=str(existing), title=saved_title or existing.stem, seekable=True, is_live=False)
 
     js_rt = shutil.which("deno") or shutil.which("node") or shutil.which("bun")
     if not quiet:
@@ -170,44 +254,64 @@ def _resolve_ytdlp_cached(
         print(f"[aniterm] fetching <= {int(max_height)}p media via yt-dlp{note} ...", file=sys.stderr)
 
     fmt = f"bv*[height<={int(max_height)}]+ba/b[height<={int(max_height)}]/b"
-    out_tpl = str(cdir / f"{key}.%(ext)s")
-    cmd = [
-        ytdlp,
-        "--no-playlist",
-        "--no-warnings",
-        "-f", fmt,
-        "--merge-output-format", "mkv",
-        "-o", out_tpl,
-        "--print", "after_move:filepath",
-        "--print", "title",
-    ]
-    if cookies_from_browser:
-        cmd += ["--cookies-from-browser", str(cookies_from_browser)]
-    cmd.append(str(url))
+    with tempfile.TemporaryDirectory(dir=cdir, prefix=".dl-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        out_tpl = str(tmp_root / f"{key}.%(ext)s")
+        cmd = [
+            *ytdlp_cmd,
+            "--no-playlist",
+            "--no-warnings",
+            "-f", fmt,
+            "--merge-output-format", "mkv",
+            "-o", out_tpl,
+            "--print", "after_move:filepath",
+            "--print", "title",
+        ]
+        if cookies_from_browser:
+            cmd += ["--cookies-from-browser", str(cookies_from_browser)]
+        for k, v in (headers or {}).items():
+            k_c = str(k).replace("\r", "").replace("\n", "").strip()
+            v_c = str(v).replace("\r", "").replace("\n", "").strip()
+            if k_c:
+                cmd += ["--add-header", f"{k_c}: {v_c}"]
+        cmd.append(str(url))
 
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()
-        hint = ""
-        if "403" in err or "Sign in" in err or "bot" in err.lower():
-            hint = "\n  Try passing: --cookies-from-browser chrome   (or firefox/edge)"
-        elif not js_rt:
-            hint = "\n  YouTube requires a JS runtime in 2026: install deno (https://deno.land) or Node 20+"
-        raise RuntimeError(f"yt-dlp failed for {url}: {err[:400]}{hint}")
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            hint = ""
+            if "403" in err or "Sign in" in err or "bot" in err.lower():
+                hint = "\n  Try passing: --cookies-from-browser chrome   (or firefox/edge)"
+            elif not js_rt:
+                hint = "\n  YouTube requires a JS runtime in 2026: install deno (https://deno.land) or Node 20+"
+            raise RuntimeError(f"yt-dlp failed for {url}: {err[:400]}{hint}")
 
-    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-    title = lines[0] if len(lines) >= 2 else ""
-    out_path = Path(lines[-1]) if lines else None
-    if out_path is None or not out_path.is_file():
-        matches = [p for p in cdir.glob(f"{key}.*") if p.is_file() and not p.name.endswith((".part", ".ytdl"))]
-        if not matches:
-            raise RuntimeError(f"yt-dlp completed but no output file was found in {cdir}")
-        out_path = matches[0]
+        lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        title = lines[0] if len(lines) >= 2 else ""
+        dl_path = Path(lines[-1]) if lines else None
+        if dl_path is None or not dl_path.is_file():
+            matches = [
+                p for p in tmp_root.glob(f"{key}.*")
+                if p.is_file() and not p.name.endswith((".part", ".ytdl", ".meta"))
+            ]
+            if not matches:
+                raise RuntimeError(f"yt-dlp completed but no output file was found in {tmp_root}")
+            dl_path = matches[0]
 
-    prune_media_cache(cache_root=cache_root, exclude=out_path)
+        dest_path = cdir / f"{key}{dl_path.suffix or '.mkv'}"
+        os.replace(dl_path, dest_path)
+        if title:
+            tmp_meta = tmp_root / f"{key}.meta"
+            try:
+                tmp_meta.write_text(title, encoding="utf-8")
+                os.replace(tmp_meta, meta_path)
+            except OSError:
+                pass
+
+    prune_media_cache(cache_root=cache_root, exclude=dest_path)
     return MediaSource(
-        video_url=str(out_path.resolve()),
-        title=title or out_path.stem,
+        video_url=str(dest_path.resolve()),
+        title=title or dest_path.stem,
         seekable=True,
         is_live=False,
     )
@@ -224,12 +328,13 @@ def _capture_source(spec, fps_override=None):
             fmt, inp = "v4l2", "/dev/video0"
     else:
         fmt, _, inp = str(spec).partition("://")
-    in_args = ["-f", fmt, "-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "0"]
+    in_args = ["-f", fmt, "-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "32768", "-analyzeduration", "250000"]
     return MediaSource(
         video_url=inp,
         title=f"live:{spec}",
         seekable=False,
         is_live=True,
+        is_capture=True,
         input_args=in_args,
         fps_override=fps_override or 30.0,
         aspect_override=16.0 / 9.0,
@@ -267,6 +372,8 @@ def expand_inputs(raw_specs):
                 else:
                     cand = Path(line) if Path(line).is_absolute() else (base / line)
                     items.append(str(cand))
+        elif p.is_file():
+            items.append(s)
         elif any(ch in s for ch in "*?["):
             matched = sorted(glob.glob(s), key=_natural_key)
             if not matched:
@@ -305,7 +412,7 @@ def resolve_source(
             sub_url=sub_url,
             headers=hdrs,
             seekable=False,
-            is_live=True,
+            is_live=bool(live),
             is_stdin=True,
             fps_override=fps_override or 24.0,
             aspect_override=aspect_override or (16.0 / 9.0),
@@ -318,7 +425,7 @@ def resolve_source(
         return src
 
     if is_url(s):
-        if direct or live or is_direct_media_url(s):
+        if direct or is_direct_media_url(s):
             return MediaSource(
                 video_url=s,
                 title=title or Path(s.split("?", 1)[0]).name or "stream",
@@ -327,17 +434,27 @@ def resolve_source(
                 headers=hdrs,
                 seekable=not live,
                 is_live=bool(live),
-                input_args=build_ffmpeg_header_args(hdrs, is_network=True),
+                input_args=build_ffmpeg_header_args(hdrs, is_network=True, url=s),
                 fps_override=fps_override,
                 aspect_override=aspect_override,
             )
-        src = _resolve_ytdlp_cached(
-            s,
-            max_height=max_height,
-            cookies_from_browser=cookies_from_browser,
-            cache_root=cache_root,
-            quiet=quiet,
-        )
+        if live:
+            src = _resolve_ytdlp_live(
+                s,
+                max_height=max_height,
+                cookies_from_browser=cookies_from_browser,
+                headers=hdrs,
+                quiet=quiet,
+            )
+        else:
+            src = _resolve_ytdlp_cached(
+                s,
+                max_height=max_height,
+                cookies_from_browser=cookies_from_browser,
+                headers=hdrs,
+                cache_root=cache_root,
+                quiet=quiet,
+            )
         if title:
             src.title = title
         if audio_url:

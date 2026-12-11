@@ -114,10 +114,13 @@ def collect_checks():
         add("nvcc", "warn", "nvcc not found on PATH (needed only to build CUDA kernels from source)", fix="Install CUDA Toolkit or prebuilt wheel")
 
     # 4. Media binaries & optional URL streaming tools
+    from aniterm.sources import _find_ytdlp_cmd
+
     ffmpeg = shutil.which("ffmpeg")
     ffprobe = shutil.which("ffprobe")
     ffplay = shutil.which("ffplay")
-    ytdlp = shutil.which("yt-dlp")
+    ytdlp_cmd = _find_ytdlp_cmd()
+    ytdlp = " ".join(ytdlp_cmd) if ytdlp_cmd else None
     js_rt = shutil.which("deno") or shutil.which("node") or shutil.which("bun")
     if ffmpeg and ffprobe:
         add("ffmpeg", "ok", f"ffmpeg & ffprobe found ({ffmpeg})")
@@ -260,7 +263,7 @@ def render_font_swatch(color_mode="auto", stream=None):
     return "\n".join(lines)
 
 
-def run_doctor(version="0.4.0", as_json=False, show_swatch=True, color_mode="auto", stream=None):
+def run_doctor(version="0.4.1", as_json=False, show_swatch=True, color_mode="auto", stream=None):
     """Execute doctor checks, print report, and return exit code (0 ok, 1 warn, 2 fail)."""
     out = stream if stream is not None else sys.stdout
     checks, rc = collect_checks()
@@ -268,32 +271,34 @@ def run_doctor(version="0.4.0", as_json=False, show_swatch=True, color_mode="aut
         print(json.dumps({"version": version, "exit_code": rc, "checks": checks}, indent=2), file=out)
         return rc
 
+    from aniterm.ui import safe_print
+
     st = Style(use_color(color_mode, out))
     if out.isatty():
-        print(format_wordmark(version, color_mode=color_mode, stream=out), file=out)
+        safe_print(format_wordmark(version, color_mode=color_mode, stream=out), file=out)
         print(file=out)
 
-    print(st.bold("Environment Checks"), file=out)
+    safe_print(st.bold("Environment Checks"), file=out)
     for c in checks:
         icon = st.ok() if c["status"] == "ok" else (st.warn() if c["status"] == "warn" else st.fail())
-        print(f"  {icon} {c['summary']}", file=out)
+        safe_print(f"  {icon} {c['summary']}", file=out)
         if c["fix"]:
             arrow = st.cyan("→") if st.enabled else "->"
-            print(f"      {arrow} {c['fix']}", file=out)
+            safe_print(f"      {arrow} {c['fix']}", file=out)
 
     if show_swatch:
         print(file=out)
-        print(render_font_swatch(color_mode=color_mode, stream=out), file=out)
-        print(
+        safe_print(render_font_swatch(color_mode=color_mode, stream=out), file=out)
+        safe_print(
             st.dim("  Tip: seeing □ on Octants/U16-Extra? aniterm auto-picks a zero-tofu tier, or run `aniterm setup`."),
             file=out,
         )
 
     print(file=out)
     if rc == 0:
-        print(f"{st.ok()} {st.bold('All systems ready!')} Try: {st.cyan('aniterm demo')}", file=out)
+        safe_print(f"{st.ok()} {st.bold('All systems ready!')} Try: {st.cyan('aniterm demo')}", file=out)
     elif rc == 1:
-        print(f"{st.warn()} {st.bold('Ready with warnings above.')} Try: {st.cyan('aniterm demo')}", file=out)
+        safe_print(f"{st.warn()} {st.bold('Ready with warnings above.')} Try: {st.cyan('aniterm demo')}", file=out)
     else:
-        print(f"{st.fail()} {st.bold('Fix the failing check(s) above before running playback.')}", file=out)
+        safe_print(f"{st.fail()} {st.bold('Fix the failing check(s) above before running playback.')}", file=out)
     return rc

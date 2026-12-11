@@ -1,5 +1,8 @@
 /* Hot-path playback reader: double-buffered POSIX pthread frame reader with non-blocking latest-frame drop. */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
@@ -11,6 +14,12 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define ANITERM_EXPORT __attribute__((visibility("default")))
+#else
+#define ANITERM_EXPORT
+#endif
 
 typedef struct {
     uint64_t frames_read;
@@ -52,6 +61,7 @@ typedef struct aniterm_decoder_reader {
     int eof;
     int error_errno;
     int stop;
+    int in_idle_poll;
 } aniterm_decoder_reader;
 
 static int64_t monotonic_ns(void) {
@@ -85,10 +95,23 @@ static int set_nonblock(int fd) {
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-/* Reads up to len bytes starting from got; returns 1 on success, 0 on clean EOF (got == 0),
- * -2 if stop was signalled, -1 on error (with errno set). */
+/* Reads up to len bytes starting from got using O_NONBLOCK drain before poll();
+ * returns 1 on success, 0 on clean/truncated EOF, -2 if stop was signalled, -1 on error. */
 static int read_exact_or_stop(aniterm_decoder_reader *r, uint8_t *buf, size_t got, size_t len) {
     while (got < len) {
+        ssize_t n = read(r->fd, buf + got, len - got);
+        if (n > 0) {
+            got += (size_t)n;
+            continue;
+        }
+        if (n == 0) {
+            if (got == 0) return 0;
+            errno = EIO;
+            return -1;
+        }
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) return -1;
+
         struct pollfd pfds[2];
         pfds[0].fd = r->fd;
         pfds[0].events = POLLIN;
@@ -110,17 +133,17 @@ static int read_exact_or_stop(aniterm_decoder_reader *r, uint8_t *buf, size_t go
             if (stopped) return -2;
         }
         if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) {
-            ssize_t n = read(r->fd, buf + got, len - got);
-            if (n < 0) {
+            ssize_t n2 = read(r->fd, buf + got, len - got);
+            if (n2 < 0) {
                 if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
                 return -1;
             }
-            if (n == 0) {
+            if (n2 == 0) {
                 if (got == 0) return 0;
                 errno = EIO;
                 return -1;
             }
-            got += (size_t)n;
+            got += (size_t)n2;
         }
     }
     return 1;
@@ -156,6 +179,9 @@ static void *reader_thread(void *arg) {
         pthread_mutex_unlock(&r->mutex);
 
         if (write_slot < 0) {
+            pthread_mutex_lock(&r->mutex);
+            r->in_idle_poll = 1;
+            pthread_mutex_unlock(&r->mutex);
             /* Both slots are occupied (consumer holds held_slot; ready_slot has latest unread frame).
              * Wait until either consumer claims ready_slot or new bytes arrive on fd. */
             struct pollfd pfds[2];
@@ -167,6 +193,9 @@ static void *reader_thread(void *arg) {
             pfds[1].revents = 0;
 
             int pr = poll(pfds, 2, -1);
+            pthread_mutex_lock(&r->mutex);
+            r->in_idle_poll = 0;
+            pthread_mutex_unlock(&r->mutex);
             if (pr < 0) {
                 if (errno == EINTR) continue;
                 int saved = errno ? errno : EIO;
@@ -269,12 +298,18 @@ static void free_reader_resources(aniterm_decoder_reader *r) {
     free(r);
 }
 
-aniterm_decoder_reader *aniterm_reader_create_ex(int fd, size_t frame_bytes, void *staging_a, void *staging_b,
+ANITERM_EXPORT aniterm_decoder_reader *aniterm_reader_create_ex(int fd, size_t frame_bytes, void *staging_a, void *staging_b,
                                                  int drop_old) {
     if (fd < 0 || frame_bytes == 0) {
         errno = EINVAL;
         return NULL;
     }
+
+    /* Switch decoder pipe to non-blocking + 1 MiB kernel buffer (best-effort) to slash syscalls. */
+    (void)set_nonblock(fd);
+#if defined(__linux__) && defined(F_SETPIPE_SZ)
+    (void)fcntl(fd, F_SETPIPE_SZ, 1024 * 1024);
+#endif
 
     aniterm_decoder_reader *r = (aniterm_decoder_reader *)calloc(1, sizeof *r);
     if (!r) return NULL;
@@ -354,13 +389,13 @@ aniterm_decoder_reader *aniterm_reader_create_ex(int fd, size_t frame_bytes, voi
     return r;
 }
 
-aniterm_decoder_reader *aniterm_reader_create(int fd, size_t frame_bytes, void *staging_a, void *staging_b) {
+ANITERM_EXPORT aniterm_decoder_reader *aniterm_reader_create(int fd, size_t frame_bytes, void *staging_a, void *staging_b) {
     return aniterm_reader_create_ex(fd, frame_bytes, staging_a, staging_b, 1);
 }
 
 /* Grabs the latest ready frame without blocking on stale ones.
  * Returns 1 with frame info, 0 on EOF, -2 on timeout (when timeout_ms >= 0), or -1 on error (errno set). */
-int aniterm_reader_next(aniterm_decoder_reader *r, int timeout_ms, int *out_slot, void **out_ptr,
+ANITERM_EXPORT int aniterm_reader_next(aniterm_decoder_reader *r, int timeout_ms, int *out_slot, void **out_ptr,
                         uint64_t *out_frame_index, int64_t *out_arrival_ns) {
     if (!r) {
         errno = EINVAL;
@@ -409,10 +444,11 @@ int aniterm_reader_next(aniterm_decoder_reader *r, int timeout_ms, int *out_slot
         r->frames_delivered++;
         r->last_delivered_index = fidx;
         r->last_delivered_ts_ns = ts;
+        int need_wake = r->in_idle_poll;
         pthread_cond_broadcast(&r->cond);
         pthread_mutex_unlock(&r->mutex);
 
-        if (r->wake_pipe[1] >= 0) wake_signal(r->wake_pipe[1]);
+        if (need_wake && r->wake_pipe[1] >= 0) wake_signal(r->wake_pipe[1]);
         if (out_slot) *out_slot = slot;
         if (out_ptr) *out_ptr = r->slots[slot];
         if (out_frame_index) *out_frame_index = fidx;
@@ -431,7 +467,7 @@ int aniterm_reader_next(aniterm_decoder_reader *r, int timeout_ms, int *out_slot
     return 0;
 }
 
-void aniterm_reader_stats(aniterm_decoder_reader *r, aniterm_reader_stats_t *out) {
+ANITERM_EXPORT void aniterm_reader_stats(aniterm_decoder_reader *r, aniterm_reader_stats_t *out) {
     if (!r || !out) return;
     pthread_mutex_lock(&r->mutex);
     out->frames_read = r->frames_read;
@@ -444,7 +480,7 @@ void aniterm_reader_stats(aniterm_decoder_reader *r, aniterm_reader_stats_t *out
     pthread_mutex_unlock(&r->mutex);
 }
 
-void aniterm_reader_close(aniterm_decoder_reader *r) {
+ANITERM_EXPORT void aniterm_reader_close(aniterm_decoder_reader *r) {
     if (!r) return;
     pthread_mutex_lock(&r->mutex);
     r->stop = 1;
@@ -453,4 +489,42 @@ void aniterm_reader_close(aniterm_decoder_reader *r) {
     if (r->wake_pipe[1] >= 0) wake_signal(r->wake_pipe[1]);
     if (r->thread_started) pthread_join(r->thread, NULL);
     free_reader_resources(r);
+}
+
+/* Fast integer C kernel for A/B split-screen left-half half-block ('▀', 6x6 upper/lower average).
+ * Mutates caller-owned copies of glyph (int64), fg (uint8[R*C*3]), bg (uint8[R*C*3]) for cols [0, cols/2). */
+ANITERM_EXPORT void aniterm_half_block_left(const uint8_t *frame_rgb, int rows, int cols, int64_t hb_idx,
+                                            int64_t *glyph, uint8_t *fg, uint8_t *bg) {
+    if (!frame_rgb || !glyph || !fg || !bg || rows <= 0 || cols < 2) return;
+    const int mid = cols / 2;
+    const int stride_px = cols * 6;
+    const int stride_b = stride_px * 3;
+    for (int r = 0; r < rows; r++) {
+        const uint8_t *row_top = frame_rgb + (size_t)r * 12 * (size_t)stride_b;
+        const uint8_t *row_bot = row_top + (size_t)6 * (size_t)stride_b;
+        int64_t *g_row = glyph + (size_t)r * (size_t)cols;
+        uint8_t *f_row = fg + (size_t)r * (size_t)cols * 3;
+        uint8_t *b_row = bg + (size_t)r * (size_t)cols * 3;
+        for (int c = 0; c < mid; c++) {
+            uint32_t tr = 0, tg = 0, tb = 0;
+            uint32_t br = 0, bg_s = 0, bb = 0;
+            const uint8_t *pt = row_top + (size_t)c * 18;
+            const uint8_t *pb = row_bot + (size_t)c * 18;
+            for (int y = 0; y < 6; y++) {
+                const uint8_t *lt = pt + (size_t)y * (size_t)stride_b;
+                const uint8_t *lb = pb + (size_t)y * (size_t)stride_b;
+                for (int x = 0; x < 18; x += 3) {
+                    tr += lt[x];     tg += lt[x + 1]; tb += lt[x + 2];
+                    br += lb[x];     bg_s += lb[x + 1]; bb += lb[x + 2];
+                }
+            }
+            g_row[c] = hb_idx;
+            f_row[c * 3 + 0] = (uint8_t)((tr + 18u) / 36u);
+            f_row[c * 3 + 1] = (uint8_t)((tg + 18u) / 36u);
+            f_row[c * 3 + 2] = (uint8_t)((tb + 18u) / 36u);
+            b_row[c * 3 + 0] = (uint8_t)((br + 18u) / 36u);
+            b_row[c * 3 + 1] = (uint8_t)((bg_s + 18u) / 36u);
+            b_row[c * 3 + 2] = (uint8_t)((bb + 18u) / 36u);
+        }
+    }
 }

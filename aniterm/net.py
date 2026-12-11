@@ -407,13 +407,19 @@ class Flow2x(nn.Module):
         dx = torch.tanh(raw[:, 0]) * (3.0 * 2.0 / max(cols_h, 1))
         dy = torch.tanh(raw[:, 1]) * (3.0 * 2.0 / max(rows_h, 1))
         conf = torch.sigmoid(raw[:, 2:3])
-        ys = (torch.arange(rows_h, device=u_in.device, dtype=torch.float32) + 0.5) * (2.0 / rows_h) - 1.0
-        xs = (torch.arange(cols_h, device=u_in.device, dtype=torch.float32) + 0.5) * (2.0 / cols_h) - 1.0
+        cache = getattr(self, "_grid_cache", None)
+        grid_key = (rows_h, cols_h, u_in.device)
+        if cache is not None and cache[0] == grid_key:
+            ys, xs = cache[1], cache[2]
+        else:
+            ys = ((torch.arange(rows_h, device=u_in.device, dtype=torch.float32) + 0.5) * (2.0 / rows_h) - 1.0).view(1, rows_h, 1)
+            xs = ((torch.arange(cols_h, device=u_in.device, dtype=torch.float32) + 0.5) * (2.0 / cols_h) - 1.0).view(1, 1, cols_h)
+            self._grid_cache = (grid_key, ys, xs)
         # Clamp to pixel centers so padding_mode="zeros" matches "border" exactly and avoids PyTorch MPS errors.
         lim_x = 1.0 - 1.0 / max(cols_h, 1)
         lim_y = 1.0 - 1.0 / max(rows_h, 1)
-        gy = (ys.view(1, rows_h, 1).expand(b, rows_h, cols_h) + dy.float()).clamp(-lim_y, lim_y)
-        gx = (xs.view(1, 1, cols_h).expand(b, rows_h, cols_h) + dx.float()).clamp(-lim_x, lim_x)
+        gy = (ys.expand(b, rows_h, cols_h) + dy.float()).clamp(-lim_y, lim_y)
+        gx = (xs.expand(b, rows_h, cols_h) + dx.float()).clamp(-lim_x, lim_x)
         grid = torch.stack([gx, gy], dim=-1).to(state.dtype)
         warped = nn.functional.grid_sample(state, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
         return warped * conf
@@ -473,7 +479,7 @@ class GlyphNetV3(nn.Module):
 
     def __init__(self, width=64, unet_width=96, pre_depth=1, unet_depth=4, post_depth=1,
                  basis_dim=32, n_glyphs=N_GLYPHS, use_film=True, custom_masks=None,
-                 use_rerank=False, rerank_dim=32):
+                 use_rerank=False, rerank_dim=32, init_basis=True):
         super().__init__()
         self.version = 3
         self.width = int(width)
@@ -494,10 +500,16 @@ class GlyphNetV3(nn.Module):
             masks_t = torch.from_numpy(ALPHA_MASKS[:self.n_glyphs].reshape(self.n_glyphs, -1)).to(torch.float32)
 
         self.register_buffer("masks", masks_t)
-        u, _, _ = torch.linalg.svd(masks_t, full_matrices=False)
-        eff_basis = min(int(basis_dim), u.shape[1])
-        self.basis_dim = eff_basis
-        self.register_buffer("mask_basis", u[:, :eff_basis].T.contiguous())
+        if init_basis:
+            u, _, _ = torch.linalg.svd(masks_t, full_matrices=False)
+            eff_basis = min(int(basis_dim), u.shape[1])
+            self.basis_dim = eff_basis
+            self.register_buffer("mask_basis", u[:, :eff_basis].T.contiguous())
+        else:
+            u = None
+            eff_basis = min(int(basis_dim), masks_t.shape[0], masks_t.shape[1])
+            self.basis_dim = eff_basis
+            self.register_buffer("mask_basis", torch.empty(eff_basis, self.n_glyphs, dtype=torch.float32))
 
         self.pixel_enc = nn.Sequential(
             nn.Conv2d(9, max(32, width // 2), kernel_size=(3, 3), stride=(3, 3), padding=0),
@@ -523,8 +535,9 @@ class GlyphNetV3(nn.Module):
             self.rerank_cell = nn.Conv2d(width, eff_rr, 1)
             self.rerank_out = nn.Conv2d(width, eff_rr, 1)
             cand_init = torch.zeros(self.n_glyphs, eff_rr, dtype=torch.float32)
-            k_copy = min(eff_rr, u.shape[1])
-            cand_init[:, :k_copy] = u[:, :k_copy] * (self.n_glyphs ** 0.5) * 0.5
+            if u is not None:
+                k_copy = min(eff_rr, u.shape[1])
+                cand_init[:, :k_copy] = u[:, :k_copy] * (self.n_glyphs ** 0.5) * 0.5
             self.cand_h = nn.Parameter(cand_init.contiguous())
             self.w_rel = nn.Parameter(torch.linspace(-0.3, 0.3, eff_rr))
             self.w_inv = nn.Parameter(torch.linspace(0.3, -0.3, eff_rr))
@@ -872,7 +885,7 @@ def load_net(path, device="cuda", offline=False):
         net = GlyphNetV3(
             width=width, unet_width=unet_width, pre_depth=pre_depth, unet_depth=unet_depth,
             post_depth=post_depth, basis_dim=basis_dim, use_film=use_film, custom_masks=custom_masks,
-            use_rerank=use_rerank, rerank_dim=rerank_dim,
+            use_rerank=use_rerank, rerank_dim=rerank_dim, init_basis=False,
         ).to(device)
     elif ver == 2:
         if "masks" in state and state["masks"].shape[0] == 743 and N_GLYPHS == 739:
@@ -995,6 +1008,8 @@ class NetRenderer:
         if self.fast_fallback and hasattr(self.net, "masks"):
             fg_t = torch.from_numpy(np.ascontiguousarray(shown_cells.fg)).to(device, torch.float32)[None] / 255.0
             bg_t = torch.from_numpy(np.ascontiguousarray(shown_cells.bg)).to(device, torch.float32)[None] / 255.0
+            self._prev_fg_t = fg_t
+            self._prev_bg_t = bg_t
             prev_shown = self._render_shown_device(prev_glyph, fg_t, bg_t)
         else:
             prev_shown = to_tensor(self._render_cells(shown_cells)[None], device)
@@ -1019,7 +1034,10 @@ class NetRenderer:
                 blocks_lab = srgb_to_oklab(to_blocks(images))
                 errors_oklab, cache = glyph_solve_errors_only(blocks_lab, self.net.masks.float())
                 relative = relative_errors(errors_oklab)
-                use_amp = device.type in ("cuda", "mps")
+                use_amp = device.type in ("cuda", "mps") and (
+                    device.type == "cuda"
+                    or (hasattr(torch.amp, "autocast_mode") and torch.amp.autocast_mode.is_autocast_available(device.type))
+                )
                 amp_ctx = torch.autocast(device_type=device.type, dtype=torch.float16) if use_amp else torch.no_grad()
                 with amp_ctx:
                     if self.version >= 3:
@@ -1039,16 +1057,16 @@ class NetRenderer:
                     k_top = min(32, relative.shape[-1])
                     cand_rel, cand_idx = relative.topk(k_top, dim=-1, largest=False)
                     if prev_glyph is not None:
+                        # Sync-free GPU replacement (avoids need_pg.any() GPU->CPU stall on MPS/ROCm/CUDA).
                         pg = prev_glyph.clamp(min=0)
                         has_pg = prev_glyph >= 0
                         in_top = (cand_idx == pg[..., None]).any(dim=-1)
                         need_pg = has_pg & ~in_top
-                        if need_pg.any():
-                            pg_rel = relative.gather(-1, pg[..., None])[..., 0]
-                            cand_idx = cand_idx.clone()
-                            cand_rel = cand_rel.clone()
-                            cand_idx[..., -1] = torch.where(need_pg, pg, cand_idx[..., -1])
-                            cand_rel[..., -1] = torch.where(need_pg, pg_rel, cand_rel[..., -1])
+                        pg_rel = relative.gather(-1, pg[..., None])[..., 0]
+                        cand_idx = cand_idx.clone()
+                        cand_rel = cand_rel.clone()
+                        cand_idx[..., -1] = torch.where(need_pg, pg, cand_idx[..., -1])
+                        cand_rel[..., -1] = torch.where(need_pg, pg_rel, cand_rel[..., -1])
                     cand_logits = self.net.score_candidates(
                         cell_h, cell_out, err_mod, keep, cand_idx, cand_rel,
                         prev_glyph=prev_glyph, keep_bias=self.keep_bias,
@@ -1061,6 +1079,29 @@ class NetRenderer:
                     glyph = with_keep(base, eff_keep, prev_glyph).argmax(-1)
                 fg_lab_c, bg_lab_c = glyph_colours_chosen(cache, glyph)
                 fg_c, bg_c = self.net.refine_colours(hidden.float(), fg_lab_c, bg_lab_c)
+                if prev_cells is not None:
+                    skip_t = hold > 0
+                    prev_fg_t = getattr(self, "_prev_fg_t", None)
+                    prev_bg_t = getattr(self, "_prev_bg_t", None)
+                    if prev_fg_t is None or prev_fg_t.shape != fg_c.shape or prev_fg_t.device != device:
+                        prev_fg_t = torch.from_numpy(np.ascontiguousarray(prev_cells.fg)).to(device, torch.float32)[None] / 255.0
+                        prev_bg_t = torch.from_numpy(np.ascontiguousarray(prev_cells.bg)).to(device, torch.float32)[None] / 255.0
+                    glyph = torch.where(skip_t, prev_glyph, glyph)
+                    fg_c = torch.where(skip_t[..., None], prev_fg_t, fg_c)
+                    bg_c = torch.where(skip_t[..., None], prev_bg_t, bg_c)
+                    self.age = torch.where(skip_t, age + 1.0, torch.zeros_like(age))
+                else:
+                    self.age = age
+                fg_u8_t = torch.round((fg_c * 255.0).clamp(0.0, 255.0)).to(torch.uint8)
+                bg_u8_t = torch.round((bg_c * 255.0).clamp(0.0, 255.0)).to(torch.uint8)
+                fg_q_t = fg_u8_t.float() / 255.0
+                bg_q_t = bg_u8_t.float() / 255.0
+                self._prev_fg_t = fg_q_t
+                self._prev_bg_t = bg_q_t
+                next_shown = self._render_shown_device(glyph, fg_q_t, bg_q_t)
+                cells = Cells(glyph[0].cpu().numpy(), fg_u8_t[0].cpu().numpy(), bg_u8_t[0].cpu().numpy())
+                self.prev = (images, next_shown, glyph, cells)
+                return cells
             else:
                 kwargs = {"state": self.state, "prev_glyph": prev_glyph, "age": age}
                 if self.version >= 3:

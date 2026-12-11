@@ -43,14 +43,25 @@ def tc_masks(device, masks=MASKS):
 
 
 def oklab_masks(device, masks=ALPHA_MASKS):
-    """Precomputed float32 (alpha_masks (G, 72), a, b, c, inv_det) on device for aniterm_oklab_solve."""
+    """Precomputed float32 (alpha_masks (G, 72), a, b, c, inv_det) on device for aniterm_oklab_solve.
+    Computed on CPU in NumPy before a single H2D transfer to avoid ~75 ms cold CUDA elementwise cubin loads."""
     arr = np.ascontiguousarray(masks.reshape(len(masks), -1), dtype=np.float32)
-    m = torch.from_numpy(arr).to(device)
-    a = (m * m).sum(1).contiguous()
-    b = (m * (1.0 - m)).sum(1).contiguous()
-    c = ((1.0 - m) ** 2).sum(1).contiguous()
-    det = a * c - b * b
-    inv_det = torch.where(det > 1e-6, 1.0 / det, torch.zeros_like(det)).contiguous()
+    om = 1.0 - arr
+    a_np = (arr * arr).sum(axis=1, dtype=np.float32)
+    b_np = (arr * om).sum(axis=1, dtype=np.float32)
+    c_np = (om * om).sum(axis=1, dtype=np.float32)
+    det_np = a_np * c_np - b_np * b_np
+    safe_det = np.where(det_np > 1e-6, det_np, 1.0).astype(np.float32)
+    inv_det_np = np.where(det_np > 1e-6, 1.0 / safe_det, 0.0).astype(np.float32)
+    g = len(arr)
+    flat_np = np.concatenate([arr.ravel(), a_np, b_np, c_np, inv_det_np])
+    flat_dev = torch.from_numpy(flat_np).to(device)
+    m_size = arr.size
+    m = flat_dev[:m_size].view(g, arr.shape[1])
+    a = flat_dev[m_size:m_size + g]
+    b = flat_dev[m_size + g:m_size + 2 * g]
+    c = flat_dev[m_size + 2 * g:m_size + 3 * g]
+    inv_det = flat_dev[m_size + 3 * g:m_size + 4 * g]
     return m, a, b, c, inv_det
 
 
@@ -67,7 +78,13 @@ def _pack_oklab_tc_masks(alpha_masks):
 def oklab_tc_masks(device, masks=ALPHA_MASKS):
     """Precomputed fp16 hi+lo masks (2, padded_glyphs, 80) on device for WMMA Tensor-Core Oklab solver."""
     arr = np.ascontiguousarray(masks.reshape(len(masks), -1), dtype=np.float32)
-    return _pack_oklab_tc_masks(torch.from_numpy(arr).to(device))
+    glyphs = arr.shape[0]
+    padded = padded_glyphs(glyphs)
+    out_np = np.zeros((2, padded, K_PAD), dtype=np.float16)
+    m_hi = arr.astype(np.float16)
+    out_np[0, :glyphs, :arr.shape[1]] = m_hi
+    out_np[1, :glyphs, :arr.shape[1]] = (arr - m_hi.astype(np.float32)).astype(np.float16)
+    return torch.from_numpy(out_np).to(device)
 
 
 def features_tc(cur, prev, shown, masks, n_in, half_features=False, rmse_mode=False, out_feats=None,

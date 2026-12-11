@@ -15,31 +15,24 @@ and domain subcommands:
     aniterm completions <bash|zsh|fish|powershell>
 """
 
-import argparse
-import difflib
 import os
-from pathlib import Path
-import random
 import sys
 
-from aniterm.config import PRESETS, get_resume_entry, load_config, load_history
-from aniterm.glyphs import GLYPH_TIER_NAMES
-from aniterm.ui import Style, format_error, format_wordmark, use_color
-from aniterm.weights import ASSETS, DEFAULT_PRESET, MODEL_PRESETS
+from aniterm._constants import (
+    ASSETS,
+    DEFAULT_PRESET,
+    GLYPH_TIER_NAMES,
+    MODEL_PRESETS,
+    PRESETS,
+    __version__ as _PKG_VERSION,
+)
 
 SUBCOMMANDS = ("play", "demo", "export", "history", "doctor", "setup", "weights", "bench", "completions")
 TOP_FLAGS = {"-h", "--help", "-V", "--version"}
 
 
 def get_version():
-    import importlib.metadata
-
-    for dist_name in ("aniterm-cli", "aniterm"):
-        try:
-            return importlib.metadata.version(dist_name)
-        except importlib.metadata.PackageNotFoundError:
-            continue
-    return "0.4.0"
+    return _PKG_VERSION
 
 
 def _apply_color_mode(color_mode):
@@ -105,7 +98,7 @@ _aniterm() {{
     local -a subcmds
     subcmds=(
         'play:Play local videos, folders, URLs, or streams in the terminal'
-        'demo:Run the interactive 8-second anime demo'
+        'demo:Stream the JJK S2 OP (SPECIALZ) demo via YouTube'
         'export:Export a clip to shareable MP4, GIF, asciinema .cast, or PNG'
         'history:List recently watched videos and resume timestamps'
         'doctor:Check GPU/CUDA/MPS/ROCm, ffmpeg, truecolor, and glyph tier'
@@ -148,9 +141,11 @@ Register-ArgumentCompleter -Native -CommandName aniterm -ScriptBlock {{
 
 
 def _print_root_help(version, color_mode="auto", interactive_welcome=False):
+    from aniterm.ui import Style, format_wordmark, safe_print, use_color
+
     st = Style(use_color(color_mode, sys.stdout))
     if interactive_welcome:
-        print(format_wordmark(version, color_mode=color_mode, stream=sys.stdout))
+        safe_print(format_wordmark(version, color_mode=color_mode, stream=sys.stdout))
         print()
     print(f"{st.bold('Usage:')}")
     print(f"  {st.cyan('aniterm')} <file|dir|url|-> [opts]  Play video, folder, YouTube URL, or stdin")
@@ -159,7 +154,7 @@ def _print_root_help(version, color_mode="auto", interactive_welcome=False):
     print(f"{st.bold('Commands:')}")
     cmds = [
         ("play", "Play files, folders, playlists, YouTube URLs, or stdin with live controls"),
-        ("demo", "Interactive 8-second anime demo (zero local files required)"),
+        ("demo", "Stream the JJK S2 OP ('SPECIALZ') demo via YouTube (cached after 1st run)"),
         ("export", "Export crisp shareable MP4, GIF, asciinema .cast, or PNG (--split)"),
         ("history", "Show watch-later history (resume with `aniterm -c`)"),
         ("doctor", "Check GPU (CUDA/MPS/ROCm), C libs, ffmpeg, yt-dlp & Unicode-16 font"),
@@ -172,7 +167,7 @@ def _print_root_help(version, color_mode="auto", interactive_welcome=False):
         print(f"  {st.cyan(f'{name:<13}')} {desc}")
     print()
     print(f"{st.bold('Quick examples:')}")
-    print(f"  {st.dim('$')} aniterm demo                              {st.dim('# try it in 8 seconds')}")
+    print(f"  {st.dim('$')} aniterm demo                              {st.dim('# play JJK S2 OP (SPECIALZ)')}")
     print(f"  {st.dim('$')} aniterm video.mp4                         {st.dim('# audio + perceptual ON')}")
     print(f"  {st.dim('$')} aniterm https://youtube.com/watch?v=...   {st.dim('# any URL via yt-dlp')}")
     print(f"  {st.dim('$')} aniterm export clip.mp4 -d 8 -o out.mp4   {st.dim('# shareable clip')}")
@@ -185,8 +180,12 @@ def _print_root_help(version, color_mode="auto", interactive_welcome=False):
 
 def _interactive_launcher(version, color_mode="auto"):
     """Friendly zero-arg TTY launcher when a user runs bare `aniterm` interactively."""
+    from pathlib import Path
+    from aniterm.config import get_resume_entry
+    from aniterm.ui import Style, format_wordmark, safe_print, use_color
+
     st = Style(use_color(color_mode, sys.stdout))
-    print(format_wordmark(version, color_mode=color_mode, stream=sys.stdout))
+    safe_print(format_wordmark(version, color_mode=color_mode, stream=sys.stdout))
     print()
     last = get_resume_entry()
     local_vids = sorted(
@@ -195,14 +194,18 @@ def _interactive_launcher(version, color_mode="auto"):
     )
     opts = []
     if last:
-        print(f"  {st.cyan('[c]')} Resume: {last.get('title', last['source'])} ({int(last.get('pos_s', 0))}s)")
+        safe_print(f"  {st.cyan('[c]')} Resume: {last.get('title', last['source'])} ({int(last.get('pos_s', 0))}s)")
         opts.append("c")
-    print(f"  {st.cyan('[d]')} Run interactive demo (zero files needed)")
+    safe_print(f"  {st.cyan('[d]')} Run interactive demo (zero files needed)")
+    opts.append("d")
     if local_vids:
-        print(f"  {st.cyan('[f]')} Play local video in cwd ({len(local_vids)} found: {local_vids[0].name})")
-    print(f"  {st.cyan('[?]')} Show full help & commands   {st.dim('[q] Quit')}")
+        safe_print(f"  {st.cyan('[f]')} Play local video in cwd ({len(local_vids)} found: {local_vids[0].name})")
+        opts.append("f")
+    safe_print(f"  {st.cyan('[?]')} Show full help & commands   {st.dim('[q] Quit')}")
+    opts.extend(["?", "q"])
+    prompt_opts = "/".join(opts)
     try:
-        choice = input(f"\n{st.bold('Choose [c/d/f/?/q]:')} ").strip().lower()
+        choice = input(f"\n{st.bold(f'Choose [{prompt_opts}]:')} ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         return 0
     if choice == "c" and last:
@@ -217,8 +220,13 @@ def _interactive_launcher(version, color_mode="auto"):
     return 0
 
 
-def _build_play_parser():
-    cfg = load_config()
+def _build_play_parser(cfg=None):
+    import argparse
+    from pathlib import Path
+
+    if cfg is None:
+        from aniterm.config import load_config
+        cfg = load_config()
     p = argparse.ArgumentParser(
         prog="aniterm play",
         description=(
@@ -263,8 +271,8 @@ def _build_play_parser():
     p.add_argument("--compile", action="store_true", help="torch.compile GraphRenderer backbone for max FPS")
     p.add_argument("--keep-bias", type=float, default=None, help="Additive temporal keep bonus (0-10)")
     p.add_argument("--lam", type=float, default=float(cfg.get("lam", 0.0)), help="FiLM rate-distortion lambda")
-    p.add_argument("--hud", action="store_true", default=bool(cfg.get("hud", False)), help="Start with live stats HUD visible")
-    p.add_argument("--mouse", action="store_true", default=bool(cfg.get("mouse", False)), help="Enable SGR mouse click-to-scrub & wheel seek")
+    p.add_argument("--hud", action=argparse.BooleanOptionalAction, default=bool(cfg.get("hud", False)), help="Start with live stats HUD visible (--no-hud to override config)")
+    p.add_argument("--mouse", action=argparse.BooleanOptionalAction, default=bool(cfg.get("mouse", False)), help="Enable SGR mouse click-to-scrub & wheel seek (--no-mouse to override config)")
     p.add_argument("--loop", action="store_true", help="Loop video / playlist continuously")
     p.add_argument("--shuffle", action="store_true", help="Shuffle playlist order")
     p.add_argument("--sub-file", type=str, default=None, help="External subtitle file or URL (.srt/.ass/.vtt)")
@@ -292,10 +300,17 @@ def _build_play_parser():
 
 
 def _cmd_play(rest):
-    parser = _build_play_parser()
+    import difflib
+    from pathlib import Path
+    import random
+    import threading
+    from aniterm.config import get_resume_entry, load_config
+    from aniterm.ui import format_error
+
+    cfg = load_config()
+    parser = _build_play_parser(cfg)
     args = parser.parse_args(rest)
     _apply_color_mode(args.color)
-    cfg = load_config()
 
     # Explicit CLI `--preset` overrides config.toml tolerance/keep_bias; explicit CLI flags override preset.
     explicit_preset = args.preset is not None
@@ -359,30 +374,83 @@ def _cmd_play(rest):
 
     headers = parse_header_list(args.header, referrer=args.referrer, user_agent=args.user_agent)
 
-    # Lazy-import heavy PyTorch/CUDA player module ONLY after inputs & CLI args validate.
+    # Overlap source resolution + ffprobe for item 0 with importing PyTorch/CUDA player (~120 ms+ saved).
     import shutil
     import subprocess
-    from aniterm import play as play_mod
     from aniterm.subtitles import probe_media_info
+
+    def _prepare_item(spec):
+        src = resolve_source(
+            spec,
+            headers=headers,
+            title=args.title,
+            audio_url=args.audio_file,
+            sub_url=args.sub_file,
+            direct=args.direct,
+            live=args.live,
+            max_height=args.max_height,
+            cookies_from_browser=args.cookies_from_browser,
+            fps_override=args.fps,
+            aspect_override=args.aspect,
+            quiet=args.quiet,
+        )
+        info = {}
+        if src.is_stdin or src.is_live:
+            fps = src.fps_override or 24.0
+            aspect = src.aspect_override or (16.0 / 9.0)
+        else:
+            info = probe_media_info(src.video_url, headers=src.headers, input_args=src.input_args)
+            fps, aspect = info["fps"], info["aspect"]
+        return src, info, fps, aspect
+
+    prefetched = {}
+
+    def _prefetch_first():
+        try:
+            prefetched["ok"] = _prepare_item(playlist[0])
+        except Exception as exc:
+            prefetched["err"] = exc
+
+    t_pre = threading.Thread(target=_prefetch_first, name="aniterm-probe", daemon=True)
+    t_pre.start()
+    from aniterm import play as play_mod
+    t_pre.join()
 
     idx = 0
     while 0 <= idx < len(playlist):
         spec = playlist[idx]
         try:
-            src = resolve_source(
-                spec,
-                headers=headers,
-                title=args.title,
-                audio_url=args.audio_file,
-                sub_url=args.sub_file,
-                direct=args.direct,
-                live=args.live,
-                max_height=args.max_height,
-                cookies_from_browser=args.cookies_from_browser,
-                fps_override=args.fps,
-                aspect_override=args.aspect,
-                quiet=args.quiet,
-            )
+            if idx == 0 and prefetched:
+                if "err" in prefetched:
+                    err = prefetched.pop("err")
+                    raise err
+                src, info, fps, aspect = prefetched.pop("ok")
+            else:
+                src, info, fps, aspect = _prepare_item(spec)
+        except FileNotFoundError as exc:
+            if getattr(exc, "filename", None) in ("ffprobe", "ffmpeg") or shutil.which("ffprobe") is None:
+                print(
+                    format_error(
+                        "ffprobe not found on PATH",
+                        "Install ffmpeg (`sudo apt install ffmpeg` or `brew install ffmpeg`) and re-run `aniterm doctor`.",
+                        color_mode=args.color,
+                    ),
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    format_error(
+                        str(exc) or f"File not found: {spec}",
+                        "Check that the video path exists and is readable.",
+                        color_mode=args.color,
+                    ),
+                    file=sys.stderr,
+                )
+            return 1
+        except (subprocess.CalledProcessError, ValueError) as err:
+            msg = (getattr(err, "stderr", "") or "").strip() or str(err)
+            print(format_error(f"Cannot read {spec}: {msg}", "Check that the source is a valid video.", color_mode=args.color), file=sys.stderr)
+            return 1
         except Exception as exc:
             if args.debug:
                 raise
@@ -397,29 +465,6 @@ def _cmd_play(rest):
                 start_s = float(ent["pos_s"]) if ent else 0.0
             else:
                 start_s = 0.0
-
-        info = {}
-        if src.is_stdin or src.is_live:
-            fps = src.fps_override or 24.0
-            aspect = src.aspect_override or (16.0 / 9.0)
-        else:
-            try:
-                info = probe_media_info(src.video_url, headers=src.headers, input_args=src.input_args)
-                fps, aspect = info["fps"], info["aspect"]
-            except FileNotFoundError:
-                print(
-                    format_error(
-                        "ffprobe not found on PATH",
-                        "Install ffmpeg (`sudo apt install ffmpeg` or `brew install ffmpeg`) and re-run `aniterm doctor`.",
-                        color_mode=args.color,
-                    ),
-                    file=sys.stderr,
-                )
-                return 1
-            except (subprocess.CalledProcessError, ValueError) as err:
-                msg = (getattr(err, "stderr", "") or "").strip() or str(err)
-                print(format_error(f"Cannot read {spec}: {msg}", "Check that the source is a valid video.", color_mode=args.color), file=sys.stderr)
-                return 1
 
         size = shutil.get_terminal_size((120, 36))
         rows, cols, top, left = play_mod.fit_grid(size.columns, size.lines, aspect)
@@ -470,15 +515,18 @@ def _cmd_play(rest):
 
 
 def _cmd_demo(rest):
-    p = argparse.ArgumentParser(prog="aniterm demo", description="Interactive 8-second anime demo (zero local files needed).")
+    import argparse
+
+    p = argparse.ArgumentParser(prog="aniterm demo", description='Stream the official JJK S2 OP ("SPECIALZ") via YouTube (cached after first run).')
     p.add_argument("--net", type=str, default=DEFAULT_PRESET, help=f"Model preset or path (default: {DEFAULT_PRESET})")
     p.add_argument("--glyphs", choices=GLYPH_TIER_NAMES, default="auto", help="Zero-tofu glyph tier (default: auto)")
-    p.add_argument("-d", "--duration", type=float, default=8.0, help="Demo duration in seconds (default: 8)")
-    p.add_argument("--fps", type=float, default=24.0, help="Demo frame rate (default: 24)")
+    p.add_argument("-d", "--duration", type=float, default=None, help="Limit demo duration in seconds (default: full OP)")
+    p.add_argument("--fps", type=float, default=24.0, help="Frame rate for --synthetic mode (default: 24)")
     p.add_argument("--tolerance", type=int, default=2, help="ANSI diff colour tolerance (default: 2)")
     p.add_argument("--perceptual", action=argparse.BooleanOptionalAction, default=True, help="Perceptual tolerance (default: ON)")
     p.add_argument("--keep-bias", type=float, default=0.0, help="Temporal steadiness bonus")
-    p.add_argument("--synthetic", action="store_true", help="Force pure-NumPy procedural scene (no ffmpeg needed)")
+    p.add_argument("--cookies-from-browser", type=str, default=None, help="Pass browser cookies to yt-dlp if YouTube rate-limits (e.g. chrome, firefox)")
+    p.add_argument("--synthetic", action="store_true", help="Force offline procedural scene (no ffmpeg/network needed)")
     p.add_argument("--offline", action="store_true", help="Fail instead of downloading missing release weights")
     p.add_argument("--color", choices=("auto", "always", "never"), default="auto")
     args = p.parse_args(rest)
@@ -490,22 +538,27 @@ def _cmd_demo(rest):
         net_spec=args.net, duration=args.duration, fps=args.fps, tolerance=args.tolerance,
         perceptual=args.perceptual, keep_bias=args.keep_bias, offline=args.offline,
         glyph_tier=args.glyphs, synthetic=args.synthetic,
+        cookies_from_browser=args.cookies_from_browser,
     )
 
 
 def _cmd_export(rest):
+    import argparse
+    from pathlib import Path
+    from aniterm.ui import format_error
+
     p = argparse.ArgumentParser(prog="aniterm export", description="Export crisp shareable MP4, GIF, asciinema .cast, or PNG clips.")
     p.add_argument("source", type=str, help="Local video file or URL")
-    p.add_argument("-o", "--output", type=Path, required=True, help="Output path (.mp4, .gif, .cast, .png, .ans, or .sh preview)")
+    p.add_argument("-o", "--output", type=Path, required=True, help="Output path (.mp4, .webm, .gif, .cast, .png, .ans, or .sh preview)")
     p.add_argument("-s", "--start", type=float, default=0.0, help="Start offset in seconds")
     p.add_argument("-d", "--duration", type=float, default=8.0, help="Clip duration in seconds (default: 8)")
     p.add_argument("--cols", type=int, default=160, help="Terminal grid columns (default: 160)")
     p.add_argument("--rows", type=int, default=None, help="Terminal grid rows (auto from aspect if omitted)")
     p.add_argument("--net", type=str, default=DEFAULT_PRESET, help=f"Model preset or path (default: {DEFAULT_PRESET})")
-    p.add_argument("--glyphs", choices=GLYPH_TIER_NAMES, default="full", help="Glyph tier (default: full)")
+    p.add_argument("--glyphs", choices=GLYPH_TIER_NAMES, default=None, help="Glyph tier (default: full for video/PNG, octants for .sh preview)")
     p.add_argument("--keep-bias", type=float, default=0.0, help="Temporal steadiness bonus")
     p.add_argument("--split", action="store_true", help="Side-by-side Source | aniterm comparison")
-    p.add_argument("--no-audio", action="store_true", help="Omit audio track from MP4 export")
+    p.add_argument("--no-audio", action="store_true", help="Omit audio track from MP4/WebM export")
     p.add_argument("--preview-stream", action="store_true", help="Generate zero-install self-playing bash/ANSI preview script")
     p.add_argument("--offline", action="store_true")
     p.add_argument("--color", choices=("auto", "always", "never"), default="auto")
@@ -516,17 +569,19 @@ def _cmd_export(rest):
 
     try:
         if args.preview_stream or args.output.suffix.lower() == ".sh":
+            preview_tier = "octants" if args.glyphs in (None, "auto") else args.glyphs
             res = build_zero_install_preview_script(
                 args.source, args.output, start=args.start, duration=args.duration,
-                cols=args.cols, rows=args.rows or 34, net_spec=args.net,
-                glyph_tier="octants" if args.glyphs == "auto" else args.glyphs, offline=args.offline,
+                cols=args.cols, rows=args.rows, net_spec=args.net,
+                glyph_tier=preview_tier, offline=args.offline,
             )
             print(f"Exported zero-install preview: {res['output']} ({res['frames']} frames, {res['size_bytes'] / 1024:.1f} KiB)")
         else:
+            clip_tier = "full" if args.glyphs is None else args.glyphs
             res = export_clip(
                 args.source, args.output, start=args.start, duration=args.duration,
                 cols=args.cols, rows=args.rows, net_spec=args.net,
-                glyph_tier=args.glyphs, keep_bias=args.keep_bias,
+                glyph_tier=clip_tier, keep_bias=args.keep_bias,
                 split=args.split, include_audio=not args.no_audio, offline=args.offline,
             )
             print(f"Exported {res['output']} ({res['frames']} frames @ {res['grid']}, {res['glyph_tier']})")
@@ -537,10 +592,13 @@ def _cmd_export(rest):
 
 
 def _cmd_history(rest):
+    import argparse
+    from aniterm.config import history_path, load_history
+    from aniterm.ui import safe_print
+
     p = argparse.ArgumentParser(prog="aniterm history", description="Show watch-later history.")
     p.add_argument("--clear", action="store_true", help="Clear saved watch history")
     args = p.parse_args(rest)
-    from aniterm.config import history_path
 
     if args.clear:
         history_path().unlink(missing_ok=True)
@@ -552,12 +610,14 @@ def _cmd_history(rest):
         return 0
     for i, e in enumerate(entries[:15], start=1):
         dur = f"/{int(e['duration_s'])}s" if e.get("duration_s") else ""
-        print(f"  {i:2d}. {e.get('title', e['source'])}  ({int(e.get('pos_s', 0))}s{dur})  —  {e['source']}")
+        safe_print(f"  {i:2d}. {e.get('title', e['source'])}  ({int(e.get('pos_s', 0))}s{dur})  -  {e['source']}")
     print("\nResume latest with: aniterm -c")
     return 0
 
 
 def _cmd_doctor(rest):
+    import argparse
+
     p = argparse.ArgumentParser(prog="aniterm doctor", description="Verify GPU, C/CUDA libs, ffmpeg, truecolor, and Unicode-16 font.")
     p.add_argument("--json", action="store_true", help="Emit machine-readable JSON diagnostics (CI / bug reports)")
     p.add_argument("--no-swatch", action="store_true", help="Skip visual truecolor & Unicode-16 swatch card")
@@ -571,8 +631,10 @@ def _cmd_doctor(rest):
 
 
 def _cmd_setup(rest):
+    import argparse
+
     p = argparse.ArgumentParser(prog="aniterm setup", description="Print or install a safe Windows Terminal Cascadia Mono profile fragment.")
-    p.add_argument("--apply", action="store_true", help="Atomically install WT JSON Fragment into %LOCALAPPDATA% (never touches settings.json)")
+    p.add_argument("--apply", action="store_true", help="Atomically install WT JSON Fragment into %%LOCALAPPDATA%% (never touches settings.json)")
     p.add_argument("--vq1024", action="store_true", help="Configure font fallback for optional AnitermVQ1024.ttf")
     p.add_argument("--distro", type=str, default=os.environ.get("WSL_DISTRO_NAME", "Ubuntu"), help="WSL distro name for WT commandline")
     p.add_argument("--font-size", type=int, default=6, help="Terminal font size in pt (default: 6 -> ~288x81)")
@@ -599,6 +661,8 @@ def _cmd_bench(rest):
 
 
 def _cmd_completions(rest):
+    import argparse
+
     p = argparse.ArgumentParser(prog="aniterm completions", description="Generate static shell completion script.")
     p.add_argument("shell", choices=("bash", "zsh", "fish", "powershell"), help="Target shell")
     args = p.parse_args(rest)
@@ -652,7 +716,9 @@ def main_mpv(argv=None):
         print(f"aniterm {get_version()}")
         return 0
     translated = translate_mpv_args(raw)
-    return main(["play", *translated])
+    if any(t in ("-h", "--help") for t in translated) or "--direct" in translated:
+        return main(["play", *translated])
+    return main(["play", "--direct", *translated])
 
 
 if __name__ == "__main__":
