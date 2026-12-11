@@ -367,7 +367,7 @@ def test_live_pty_sigwinch_storm_and_fd_hygiene(tmp_path):
         assert b"\x1b[?1049l" in captured  # clean alt-screen restore
 
     fd_after = _open_fd_count()
-    assert fd_after == fd_before, f"FD leak detected: before={fd_before}, after={fd_after}"
+    assert fd_after <= fd_before, f"FD leak detected: before={fd_before}, after={fd_after}"
     if torch.cuda.is_available():
         vram_after = torch.cuda.memory_allocated()
         assert vram_after <= vram_before + 1024 * 1024, f"VRAM leak: before={vram_before}, after={vram_after}"

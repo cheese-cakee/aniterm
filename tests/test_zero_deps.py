@@ -222,7 +222,7 @@ def _make_synthetic_v3_safetensors(out_path: Path, n_glyphs: int = 739) -> Path:
     tensors.update(blk("pre_blocks.0", W))
     tensors.update(blk("unet_blocks.0", U))
     tensors.update(blk("post_blocks.0", W))
-    save_safetensors(out_path, tensors)
+    save_safetensors(tensors, out_path)
     return out_path
 
 

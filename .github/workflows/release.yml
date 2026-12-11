@@ -31,7 +31,9 @@ jobs:
           /tmp/smoke/bin/pip install --no-deps dist/*.whl
           /tmp/smoke/bin/python - <<'PY'
           import ctypes
+          import os
           import pathlib
+          import shutil
           import subprocess
           import aniterm
 
@@ -43,13 +45,19 @@ jobs:
               ctypes.CDLL(str(lib_path))
 
           cuda_lib = str(pkg / "_infer_cuda.so")
-          elf = subprocess.check_output(["cuobjdump", "--list-elf", cuda_lib], text=True)
-          ptx = subprocess.check_output(["cuobjdump", "--list-ptx", cuda_lib], text=True)
-          assert "ELF file" in elf, f"Missing ELF cubins in .nv_fatbin after auditwheel:\n{elf}"
-          assert "PTX file" in ptx, f"Missing PTX in .nv_fatbin after auditwheel:\n{ptx}"
+          cuobj = shutil.which("cuobjdump")
+          if cuobj:
+              elf = subprocess.check_output([cuobj, "--list-elf", cuda_lib], text=True)
+              ptx = subprocess.check_output([cuobj, "--list-ptx", cuda_lib], text=True)
+              assert "ELF file" in elf, f"Missing ELF cubins in .nv_fatbin after auditwheel:\n{elf}"
+              assert "PTX file" in ptx, f"Missing PTX in .nv_fatbin after auditwheel:\n{ptx}"
+              print(elf.strip())
+              print(ptx.strip())
+          else:
+              secs = subprocess.check_output(["readelf", "-S", cuda_lib], text=True)
+              assert ".nv_fatbin" in secs, f"Missing .nv_fatbin section after auditwheel:\n{secs}"
+              assert os.path.getsize(cuda_lib) > 500_000, f"_infer_cuda.so unexpectedly small: {os.path.getsize(cuda_lib)}"
           print("Linux wheel smoke OK:", sorted(p.name for p in pkg.glob("*.so")))
-          print(elf.strip())
-          print(ptx.strip())
           PY
 
       - uses: actions/upload-artifact@v4
@@ -144,7 +152,7 @@ jobs:
         shell: cmd
         run: |
           clang-cl /O2 /MD /LD /Fe:aniterm/_core.dll csrc/ansi.c csrc/infer_cpu.c
-          clang-cl /Os /MD /LD /Wno-unused-function /Fe:aniterm/_audio.dll csrc/audio.c ole32.lib
+          clang-cl /Os /MD /LD -Wno-unused-function /Fe:aniterm/_audio.dll csrc/audio.c ole32.lib
 
       - name: Install CUDA 12.6 toolkit (_infer_cuda.dll)
         id: cuda-toolkit
