@@ -340,3 +340,129 @@ print("LEGACY_PT_SNIFF_OK")
 """
     res = _run_blocked(code)
     assert "LEGACY_PT_SNIFF_OK" in res.stdout
+
+
+def test_zero_deps_demo_hud_hide_non_16_9(tmp_path):
+    """Pressing `i` (hud toggle) in `aniterm demo` on a non-16:9 terminal (80x24) must not raise NameError."""
+    ckpt = cache_dir() / "aniterm_v32.safetensors"
+    if not ckpt.is_file():
+        ckpt = _make_synthetic_v3_safetensors(tmp_path / "synth_v32.safetensors")
+
+    code = f"""
+import os
+from pathlib import Path
+import shutil
+import aniterm.controls as controls
+import aniterm.demo as demo
+import aniterm.play as play
+
+ckpt = Path({str(ckpt)!r})
+chunks = []
+
+class FakeKeyReader:
+    def __init__(self):
+        self.calls = 0
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+    def poll(self, timeout=0.0):
+        self.calls += 1
+        if self.calls == 2:
+            return ["hud"]
+        if self.calls == 3:
+            return ["hud"]
+        if self.calls >= 4:
+            return ["quit"]
+        return []
+
+controls.KeyReader = FakeKeyReader
+play.write_all = lambda fd, data: chunks.append(bytes(data))
+shutil.get_terminal_size = lambda fallback=(160, 45): os.terminal_size((80, 24))
+
+rc = demo.run_demo(
+    net_spec=str(ckpt),
+    duration=1.0,
+    fps=24.0,
+    glyph_tier="blocks",
+    synthetic=True,
+)
+assert rc == 0, rc
+joined = b"".join(chunks)
+assert b"\\x1b[24;1H\\x1b[0m\\x1b[2K" in joined, "HUD clear escape sequence missing on non-16:9 terminal"
+_assert_clean()
+print("DEMO_HUD_TOGGLE_OK", rc)
+"""
+    res = _run_blocked(code, env_extra={"CUDA_VISIBLE_DEVICES": ""})
+    assert "DEMO_HUD_TOGGLE_OK" in res.stdout
+
+
+def test_zero_deps_export_split_png(tmp_path):
+    """`aniterm export ... -o split.png --split` writes a 2x-wide side-by-side PNG with coral divider."""
+    import shutil
+    import struct
+    import zlib
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed")
+
+    ckpt = cache_dir() / "aniterm_v32.safetensors"
+    if not ckpt.is_file():
+        ckpt = _make_synthetic_v3_safetensors(tmp_path / "synth_v32.safetensors")
+
+    clip = tmp_path / "clip.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=10:duration=0.3",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clip),
+        ],
+        check=True,
+    )
+    out_single = tmp_path / "single.png"
+    out_split = tmp_path / "split.png"
+
+    code = f"""
+from aniterm.export import export_clip
+
+export_clip(
+    {str(clip)!r}, {str(out_single)!r},
+    cols=24, rows=12,
+    net_spec={str(ckpt)!r}, glyph_tier="blocks",
+    split=False, quiet=True,
+)
+export_clip(
+    {str(clip)!r}, {str(out_split)!r},
+    cols=24, rows=12,
+    net_spec={str(ckpt)!r}, glyph_tier="blocks",
+    split=True, quiet=True,
+)
+_assert_clean()
+print("EXPORT_SPLIT_PNG_OK")
+"""
+    res = _run_blocked(code, env_extra={"CUDA_VISIBLE_DEVICES": ""})
+    assert "EXPORT_SPLIT_PNG_OK" in res.stdout
+
+    def _read_ihdr(path):
+        data = path.read_bytes()
+        assert data[:8] == b"\x89PNG\r\n\x1a\n"
+        assert data[12:16] == b"IHDR"
+        w, h = struct.unpack(">II", data[16:24])
+        pos = 8
+        idat = bytearray()
+        while pos < len(data):
+            length = struct.unpack(">I", data[pos : pos + 4])[0]
+            tag = data[pos + 4 : pos + 8]
+            if tag == b"IDAT":
+                idat.extend(data[pos + 8 : pos + 8 + length])
+            pos += 12 + length
+        raw = zlib.decompress(bytes(idat))
+        return w, h, raw
+
+    w1, h1, _ = _read_ihdr(out_single)
+    w2, h2, raw2 = _read_ihdr(out_split)
+    assert (w1, h1) == (144, 144)
+    assert (w2, h2) == (288, 144)
+    stride2 = 1 + w2 * 3
+    mid_row = (h2 // 2) * stride2 + 1
+    assert raw2[mid_row + (w1 - 1) * 3 : mid_row + (w1 + 1) * 3] == bytes((255, 95, 86)) * 2

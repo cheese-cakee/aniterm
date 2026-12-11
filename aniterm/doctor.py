@@ -393,8 +393,11 @@ def render_font_swatch(color_mode="auto", stream=None):
     return "\n".join(lines)
 
 
-def run_doctor(version="0.5.0", as_json=False, show_swatch=True, color_mode="auto", stream=None):
+def run_doctor(version=None, as_json=False, show_swatch=True, color_mode="auto", stream=None):
     """Execute doctor checks, print report, and return exit code (0 ok, 1 warn, 2 fail)."""
+    if version is None:
+        from aniterm._constants import __version__
+        version = __version__
     out = stream if stream is not None else sys.stdout
     checks, rc = collect_checks()
     if as_json:

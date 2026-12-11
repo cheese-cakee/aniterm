@@ -396,7 +396,7 @@ def run_demo(
                             if 0 <= hud_r < rows:
                                 writer.invalidate_rows({hud_r})
                             if left > 0 or hud_r < 0 or hud_r >= rows:
-                                os.write(fd, f"\x1b[{term_rows};1H\x1b[0m\x1b[2K".encode("ascii"))
+                                write_all(fd, f"\x1b[{term_rows};1H\x1b[0m\x1b[2K".encode("ascii"))
                     elif act == "ab_toggle":
                         ab_mode = not ab_mode
                     elif act in ("keep_plus", "keep_minus"):

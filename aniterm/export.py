@@ -56,15 +56,15 @@ def _extract_masks(renderer):
 def write_rgb_png(path, rgb, width=None, height=None):
     """Zero-dependency stdlib RGB24 PNG writer (works on memoryview/bytes/bytearray/_FrameBuf/ndarray)."""
     shape = getattr(rgb, "shape", None)
-    if shape is not None:
+    if width is not None and height is not None:
+        h, w = int(height), int(width)
+    elif shape is not None:
         shape = tuple(shape)
         if len(shape) != 3 or shape[2] != 3:
             raise ValueError(f"expected (H, W, 3) uint8 RGB image, got {shape}")
         h, w = int(shape[0]), int(shape[1])
     else:
-        if width is None or height is None:
-            raise ValueError("width and height are required when rgb has no .shape attribute")
-        h, w = int(height), int(width)
+        raise ValueError("width and height are required when rgb has no .shape attribute")
 
     mv = _as_flat_mv(rgb)
     stride = w * 3
@@ -106,6 +106,31 @@ def save_snapshot(cells, out_path, masks=None, custom_tables=None):
     rows, cols = cells.glyph.shape
     rgb = render_cells_rgb(cells, masks=masks)
     return write_rgb_png(p, rgb, width=cols * CELL_W, height=rows * CELL_H)
+
+
+def _alloc_split_buf(width, height):
+    """Allocate a reusable (height, width*2, 3) RGB24 buffer with a 2px coral divider."""
+    dst_stride = width * 6
+    left_bytes = (width - 1) * 3
+    buf = bytearray(height * dst_stride)
+    sep = bytes((255, 95, 86)) * 2
+    for y in range(height):
+        off = y * dst_stride + left_bytes
+        buf[off : off + 6] = sep
+    return memoryview(buf)
+
+
+def _fill_split_buf(combined_mv, src_mv, ren_mv, width, height):
+    """Fill pre-allocated side-by-side RGB24 buffer with Source (left) | aniterm (right)."""
+    src_stride = width * 3
+    dst_stride = width * 6
+    left_bytes = (width - 1) * 3
+    right_off = (width + 1) * 3
+    for y in range(height):
+        s0, d0 = y * src_stride, y * dst_stride
+        combined_mv[d0 : d0 + left_bytes] = src_mv[s0 : s0 + left_bytes]
+        combined_mv[d0 + right_off : d0 + dst_stride] = ren_mv[s0 + 3 : s0 + src_stride]
+    return combined_mv
 
 
 def _close_proc(proc):
@@ -213,7 +238,13 @@ def export_clip(
                 raise RuntimeError(f"Could not decode a frame from {source_spec}" + (f": {err_txt}" if err_txt else ""))
             frame = memoryview(raw).cast("B", (height, width, 3))
             cells = renderer(frame)
-            save_snapshot(cells, out, masks=masks_obj, custom_tables=custom_tables)
+            if ext == ".png" and split:
+                rendered = render_cells_rgb(cells, masks=masks_obj)
+                combined_mv = _alloc_split_buf(width, height)
+                _fill_split_buf(combined_mv, memoryview(raw), _as_flat_mv(rendered), width, height)
+                write_rgb_png(out, combined_mv, width=width * 2, height=height)
+            else:
+                save_snapshot(cells, out, masks=masks_obj, custom_tables=custom_tables)
             return {"output": str(out), "frames": 1, "grid": f"{cols}x{rows}", "glyph_tier": resolved_tier}
 
         if ext == ".cast":
@@ -296,18 +327,7 @@ def export_clip(
 
         enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         enc_err_drain = StderrDrain(enc.stderr)
-        src_stride = width * 3
-        dst_stride = width * 6
-        left_bytes = (width - 1) * 3
-        right_off = (width + 1) * 3
-        combined_mv = None
-        if split:
-            combined_buf = bytearray(height * dst_stride)
-            sep = bytes((255, 95, 86)) * 2
-            for y in range(height):
-                off = y * dst_stride + left_bytes
-                combined_buf[off : off + 6] = sep
-            combined_mv = memoryview(combined_buf)
+        combined_mv = _alloc_split_buf(width, height) if split else None
 
         broken_pipe = False
         try:
@@ -321,11 +341,7 @@ def export_clip(
                 ren_mv = _as_flat_mv(rendered)
                 try:
                     if split:
-                        src_mv = memoryview(raw)
-                        for y in range(height):
-                            s0, d0 = y * src_stride, y * dst_stride
-                            combined_mv[d0 : d0 + left_bytes] = src_mv[s0 : s0 + left_bytes]
-                            combined_mv[d0 + right_off : d0 + dst_stride] = ren_mv[s0 + 3 : s0 + src_stride]
+                        _fill_split_buf(combined_mv, memoryview(raw), ren_mv, width, height)
                         enc.stdin.write(combined_mv)
                     else:
                         enc.stdin.write(ren_mv)
