@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aniterm-cli"
-version = "0.5.1"
+version = "0.5.2"
 description = "Watch anime in your terminal at 222+ fps using pure UTF-8 text — zero-PyTorch native C/CUDA/Accelerate neural glyph engine, native UTF-8 subtitles, and C audio/ANSI."
 readme = "README.md"
 license = "MIT"

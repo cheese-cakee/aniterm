@@ -322,3 +322,67 @@ def test_verify_regressions_weights_bench_mpv_config_cjk_cache(tmp_path, monkeyp
     big.write_bytes(b"X" * 2048)
     prune_media_cache(cache_root=tmp_path, max_bytes=1024, exclude=big)
     assert big.is_file()
+
+
+def test_detect_wt_glyph_tier_reads_settings_json(tmp_path):
+    """Windows Terminal auto-detection inspects settings.json (JSONC) so non-U16 fonts never emit tofu diamonds."""
+    from aniterm.setup_wt import ANITERM_WT_GUID
+
+    settings = (
+        tmp_path
+        / "Packages"
+        / "Microsoft.WindowsTerminal_8wekyb3d8bbwe"
+        / "LocalState"
+        / "settings.json"
+    )
+    settings.parent.mkdir(parents=True)
+    settings.write_text(
+        """{
+            // Windows Terminal JSONC comment with https://example.com URL
+            "profiles": {
+                "defaults": {
+                    "font": {
+                        "face": "SF Mono, JetBrainsMono Nerd Font Mono",
+                        "builtinGlyphs": true,
+                    },
+                },
+                "list": [
+                    {"guid": "{11111111-1111-1111-1111-111111111111}", "name": "PowerShell"},
+                    {
+                        "guid": "{22222222-2222-2222-2222-222222222222}",
+                        "name": "CascadiaTab",
+                        "font": {"face": "Cascadia Mono", "size": 6},
+                    },
+                    {
+                        "guid": "{33333333-3333-3333-3333-333333333333}",
+                        "name": "NoBuiltin",
+                        "font": {"face": "Consolas", "builtinGlyphs": false},
+                    },
+                ],
+            },
+        }""",
+        encoding="utf-8",
+    )
+    base_env = {"WT_SESSION": "sess-1", "LOCALAPPDATA": str(tmp_path)}
+
+    # Default non-U16 font with builtinGlyphs=true -> sextants (zero tofu)
+    tier, reason = detect_glyph_tier({**base_env, "WT_PROFILE_ID": "{11111111-1111-1111-1111-111111111111}"})
+    assert tier == "sextants", (tier, reason)
+    assert "SF Mono" in reason
+
+    # Profile explicitly using Cascadia Mono -> full (739)
+    tier_c, _ = detect_glyph_tier({**base_env, "WT_PROFILE_ID": "{22222222-2222-2222-2222-222222222222}"})
+    assert tier_c == "full"
+
+    # Profile with builtinGlyphs=false and non-U16 font -> blocks (16)
+    tier_b, _ = detect_glyph_tier({**base_env, "WT_PROFILE_ID": "{33333333-3333-3333-3333-333333333333}"})
+    assert tier_b == "blocks"
+
+    # `aniterm` fragment profile GUID always resolves to full (739)
+    tier_a, _ = detect_glyph_tier({**base_env, "WT_PROFILE_ID": ANITERM_WT_GUID})
+    assert tier_a == "full"
+
+    # Empty defaults (stock WT = Cascadia Mono) -> full (739)
+    settings.write_text('{"profiles": {"defaults": {}, "list": []}}', encoding="utf-8")
+    tier_stock, _ = detect_glyph_tier(base_env)
+    assert tier_stock == "full"

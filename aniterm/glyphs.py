@@ -8,8 +8,10 @@ tools/extract_mosaic_masks.py rasterised from Cascadia Mono into mosaic_masks.np
 from array import array
 import ast
 import functools
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -262,6 +264,179 @@ def _has_full_u16_font():
     return False
 
 
+_U16_FONT_KEYWORDS = ("cascadia", "iosevka", "juliamono", "unifont")
+_JSONC_COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
+_JSONC_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+
+
+def _parse_jsonc(raw: str):
+    """Parse Windows Terminal JSONC (`//` comments and trailing commas) with stdlib json."""
+    try:
+        return json.loads(raw)
+    except ValueError:
+        pass
+    # Strip comments only outside quoted strings so URLs or paths stay intact.
+    out = []
+    i, n = 0, len(raw)
+    in_str = False
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(raw[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+        elif ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and raw[i + 1] == "/":
+            nl = raw.find("\n", i + 2)
+            i = n if nl < 0 else nl
+        elif ch == "/" and i + 1 < n and raw[i + 1] == "*":
+            end = raw.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+        else:
+            out.append(ch)
+            i += 1
+    cleaned = _JSONC_TRAILING_COMMA_RE.sub(r"\1", "".join(out))
+    return json.loads(cleaned)
+
+
+def _find_wt_settings_path(env) -> Path | None:
+    """Locate Windows Terminal settings.json quickly (<2 ms, no subprocesses) on Win32 or WSL2."""
+    candidates: list[Path] = []
+    local_app = env.get("LOCALAPPDATA")
+    if local_app:
+        try:
+            la = Path(local_app)
+            pkgs = la / "Packages"
+            if pkgs.is_dir():
+                for p in pkgs.glob("Microsoft.WindowsTerminal*/LocalState/settings.json"):
+                    candidates.append(p)
+            unpackaged = la / "Microsoft" / "Windows Terminal" / "settings.json"
+            if unpackaged.is_file():
+                candidates.append(unpackaged)
+        except OSError:
+            pass
+    elif env.get("WSL_INTEROP") or env.get("WSL_DISTRO_NAME"):
+        users_root = Path("/mnt/c/Users")
+        try:
+            user_dirs = list(users_root.iterdir()) if users_root.is_dir() else []
+        except OSError:
+            user_dirs = []
+        for user_dir in user_dirs:
+            try:
+                if not user_dir.is_dir() or user_dir.name in ("Public", "Default", "Default User", "All Users"):
+                    continue
+                la = user_dir / "AppData" / "Local"
+                pkgs = la / "Packages"
+                if pkgs.is_dir():
+                    for p in pkgs.glob("Microsoft.WindowsTerminal*/LocalState/settings.json"):
+                        candidates.append(p)
+                unpackaged = la / "Microsoft" / "Windows Terminal" / "settings.json"
+                if unpackaged.is_file():
+                    candidates.append(unpackaged)
+            except OSError:
+                continue
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    try:
+        return max(candidates, key=lambda p: p.stat().st_mtime)
+    except OSError:
+        return candidates[0]
+
+
+def _wt_font_from_settings(settings_path: Path, profile_guid: str | None = None) -> tuple[str, bool] | None:
+    """Read (font_face, builtin_glyphs) for the active Windows Terminal profile from settings.json."""
+    try:
+        data = _parse_jsonc(settings_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    profiles = data.get("profiles")
+    if not isinstance(profiles, dict):
+        return None
+
+    def _extract_font(obj) -> tuple[str | None, bool | None]:
+        if not isinstance(obj, dict):
+            return None, None
+        font = obj.get("font")
+        face = None
+        builtin = None
+        if isinstance(font, dict):
+            if isinstance(font.get("face"), str):
+                face = font["face"]
+            if isinstance(font.get("builtinGlyphs"), bool):
+                builtin = font["builtinGlyphs"]
+        if face is None and isinstance(obj.get("fontFace"), str):
+            face = obj["fontFace"]
+        return face, builtin
+
+    def_face, def_builtin = _extract_font(profiles.get("defaults"))
+    face = def_face or ""
+    builtin = True if def_builtin is None else def_builtin
+
+    target_guid = (profile_guid or "").strip().lower()
+    if target_guid and isinstance(profiles.get("list"), list):
+        for prof in profiles["list"]:
+            if not isinstance(prof, dict):
+                continue
+            pguid = str(prof.get("guid") or "").strip().lower()
+            if pguid == target_guid:
+                p_face, p_builtin = _extract_font(prof)
+                if p_face is not None:
+                    face = p_face
+                if p_builtin is not None:
+                    builtin = p_builtin
+                break
+    return face.strip(), builtin
+
+
+def _detect_wt_glyph_tier(env) -> tuple[str, str]:
+    """Choose the highest zero-tofu glyph tier for the active Windows Terminal font."""
+    profile_guid = (env.get("WT_PROFILE_ID") or "").strip().lower()
+    if profile_guid:
+        try:
+            from aniterm.setup_wt import ANITERM_WT_GUID
+            if profile_guid == ANITERM_WT_GUID.lower():
+                return "full", "Windows Terminal (aniterm profile / Cascadia Mono)"
+        except Exception:
+            pass
+
+    settings_path = _find_wt_settings_path(env)
+    if settings_path is None:
+        return "full", "Windows Terminal (Cascadia Mono)"
+
+    info = _wt_font_from_settings(settings_path, profile_guid=profile_guid or None)
+    if info is None:
+        return "full", "Windows Terminal (Cascadia Mono)"
+
+    face, builtin = info
+    if not face:
+        return "full", "Windows Terminal (default Cascadia Mono)"
+    face_l = face.lower()
+    if any(kw in face_l for kw in _U16_FONT_KEYWORDS):
+        return "full", f"Windows Terminal ({face})"
+    if builtin:
+        return (
+            "sextants",
+            f"Windows Terminal built-in sextants (76 glyphs; font {face!r} lacks Unicode 16.0 — "
+            "switch to Cascadia Mono or run `aniterm setup` for 739)",
+        )
+    return (
+        "blocks",
+        f"Windows Terminal BMP blocks (16 glyphs; font {face!r} with builtinGlyphs=false)",
+    )
+
+
 def detect_glyph_tier(env=None):
     """Auto-detect the highest zero-tofu glyph tier for the current terminal without TTY escape probes.
 
@@ -285,7 +460,7 @@ def detect_glyph_tier(env=None):
     if term_prog == "apple_terminal":
         return "blocks", "macOS Terminal.app (16 BMP blocks; install Cascadia Mono + Ghostty/iTerm2 for 739)"
     if e.get("WT_SESSION"):
-        return "full", "Windows Terminal (Cascadia Mono)"
+        return _detect_wt_glyph_tier(e)
     if e.get("GHOSTTY_RESOURCES_DIR") or term_prog == "ghostty" or "ghostty" in term:
         if has_u16:
             return "full", "Ghostty + Unicode 16 font"

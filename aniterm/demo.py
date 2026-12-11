@@ -319,6 +319,15 @@ def run_demo(
                 save_history=False, stats=None,
             )
             play(ns, rows, cols, top, left, clip_fps, aspect=clip_aspect, source=src, media_info=info)
+            from aniterm.glyphs import detect_glyph_tier
+
+            eff_tier = detect_glyph_tier()[0] if glyph_tier == "auto" else glyph_tier
+            if cols < 140 or eff_tier != "full":
+                print(
+                    f"Tip: played at {cols}x{rows} ({eff_tier}) — zoom out (Ctrl+-) or run `aniterm setup` "
+                    "(Cascadia Mono 6pt) for razor-sharp 288x81 739-glyph mode.",
+                    file=sys.stderr,
+                )
             print("Play any local file, folder, or YouTube URL: aniterm video.mp4  |  aniterm https://youtube.com/...", file=sys.stderr)
             return 0
 
@@ -455,6 +464,12 @@ def run_demo(
         f"{med_kb:.1f} KB/f | {len(sizes) / elapsed:.1f} shown fps",
         file=sys.stderr,
     )
+    if cols < 140 or resolved_tier != "full":
+        print(
+            f"Tip: played at {cols}x{rows} ({resolved_tier}) — zoom out (Ctrl+-) or run `aniterm setup` "
+            "(Cascadia Mono 6pt) for razor-sharp 288x81 739-glyph mode.",
+            file=sys.stderr,
+        )
     print(
         "Next: play any local file, folder, or YouTube URL -> `aniterm video.mp4`  or  `aniterm https://youtube.com/...`",
         file=sys.stderr,

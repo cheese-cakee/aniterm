@@ -441,8 +441,7 @@ class NativeRenderer:
         self._shape = None
         self._grid = None
         self._slot_ptrs = (0, 0)
-        self._shape = None
-        self._grid = None
+        self._slot_gen = 0
 
         path = resolve_net_path(ckpt_path, offline=offline)
         if not path.is_file():
@@ -596,17 +595,22 @@ class NativeRenderer:
         h, w, c = self._shape
         return h * w * c
 
+    def _stamp_slot_view(self, ptr: int):
+        v = _view_array(ctypes.c_uint8, self._shape, ptr, self)
+        v._slot_gen = self._slot_gen
+        return v
+
     @property
     def staging(self):
         """Return a fresh view over slot 0 without holding a self->view->_owner->self reference cycle."""
         if self._ctx is None or self._shape is None or not self._slot_ptrs[0]:
             return None
-        return _view_array(ctypes.c_uint8, self._shape, self._slot_ptrs[0], self)
+        return self._stamp_slot_view(self._slot_ptrs[0])
 
     def _make_slot_views(self):
         return (
-            _view_array(ctypes.c_uint8, self._shape, self._slot_ptrs[0], self),
-            _view_array(ctypes.c_uint8, self._shape, self._slot_ptrs[1], self),
+            self._stamp_slot_view(self._slot_ptrs[0]),
+            self._stamp_slot_view(self._slot_ptrs[1]),
         )
 
     def _ensure_size(self, shape):
@@ -618,6 +622,7 @@ class NativeRenderer:
         self._shape = None
         self._grid = None
         self._slot_ptrs = (0, 0)
+        self._slot_gen += 1
         rc = self._fn_resize(self._ctx, rows, cols)
         if rc != 0:
             raise RuntimeError(
@@ -662,7 +667,13 @@ class NativeRenderer:
     def _check_not_stale_view(self, buf) -> None:
         if getattr(buf, "_owner", None) is self:
             ptr = ctypes.addressof(buf) if isinstance(buf, ctypes.Array) else int(buf.ctypes.data)
-            if ptr not in self._slot_ptrs:
+            bshape = getattr(buf, "shape", None)
+            shape_mismatch = bshape is not None and tuple(int(d) for d in bshape) != self._shape
+            if (
+                ptr not in self._slot_ptrs
+                or shape_mismatch
+                or getattr(buf, "_slot_gen", None) != self._slot_gen
+            ):
                 raise RuntimeError(
                     "Stale staging buffer from a previous NativeRenderer grid size; "
                     "call staging_buffer()/alloc_staging_pair() again"
