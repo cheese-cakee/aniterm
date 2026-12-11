@@ -34,10 +34,12 @@ TOP_FLAGS = {"-h", "--help", "-V", "--version"}
 def get_version():
     import importlib.metadata
 
-    try:
-        return importlib.metadata.version("aniterm")
-    except importlib.metadata.PackageNotFoundError:
-        return "0.4.0"
+    for dist_name in ("aniterm-cli", "aniterm"):
+        try:
+            return importlib.metadata.version(dist_name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    return "0.4.0"
 
 
 def _apply_color_mode(color_mode):

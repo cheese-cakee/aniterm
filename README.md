@@ -34,10 +34,10 @@ No Sixel, no Kitty graphics. **222+ fps** on a laptop GPU.
 
 Needs Python 3.12+, `ffmpeg`/`ffprobe`, and any 24-bit truecolor terminal. Weights auto-download on first run (SHA-256 verified `.safetensors`).
 
-**Install from PyPI (recommended once published):**
+**Install from PyPI (recommended — installs the `aniterm` CLI + prebuilt C/CUDA binaries):**
 ```bash
-uv tool install aniterm --torch-backend=auto   # auto-picks CUDA / MPS / CPU PyTorch
-# or: pipx install aniterm
+uv tool install aniterm-cli --torch-backend=auto   # auto-picks CUDA / MPS / CPU PyTorch
+# or: pipx install aniterm-cli
 ```
 
 **Or build from source:**

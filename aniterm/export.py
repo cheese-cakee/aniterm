@@ -286,7 +286,7 @@ try:
 finally:
     sys.stdout.write("\\x1b[?2026l\\x1b[0m\\x1b[?25h\\x1b[?1049l")
     sys.stdout.flush()
-print("aniterm — pure UTF-8 terminal anime (222+ fps on GPU). Install: uv tool install aniterm --torch-backend=auto")
+print("aniterm — pure UTF-8 terminal anime (222+ fps on GPU). Install: uv tool install aniterm-cli --torch-backend=auto")
 PY
 """
     out.write_text(script, encoding="utf-8")
