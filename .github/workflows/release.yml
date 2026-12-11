@@ -24,12 +24,33 @@ jobs:
           auditwheel repair --exclude libcuda.so.1 --plat manylinux_2_28_x86_64 -w dist dist_raw/*.whl
           ls -lh dist/
 
-      - name: Smoke-test Linux wheel native libraries
+      - name: Smoke-test Linux wheel native libraries & CUDA fatbin
         run: |
-          export PATH=/opt/python/cp312-cp312/bin:$PATH
+          export PATH=/opt/python/cp312-cp312/bin:/usr/local/cuda/bin:$PATH
           python -m venv /tmp/smoke
           /tmp/smoke/bin/pip install --no-deps dist/*.whl
-          /tmp/smoke/bin/python -c "import ctypes, pathlib, aniterm; pkg = pathlib.Path(aniterm.__file__).parent; [ctypes.CDLL(str(pkg / f)) for f in ('_ansi.so', '_player.so', '_audio.so')]; print('Linux wheel smoke OK:', sorted(p.name for p in pkg.glob('*.so')))"
+          /tmp/smoke/bin/python - <<'PY'
+          import ctypes
+          import pathlib
+          import subprocess
+          import aniterm
+
+          pkg = pathlib.Path(aniterm.__file__).parent
+          libs = ("_core.so", "_audio.so", "_infer_cuda.so")
+          for name in libs:
+              lib_path = pkg / name
+              assert lib_path.is_file(), f"Missing native library: {lib_path}"
+              ctypes.CDLL(str(lib_path))
+
+          cuda_lib = str(pkg / "_infer_cuda.so")
+          elf = subprocess.check_output(["cuobjdump", "--list-elf", cuda_lib], text=True)
+          ptx = subprocess.check_output(["cuobjdump", "--list-ptx", cuda_lib], text=True)
+          assert "ELF file" in elf, f"Missing ELF cubins in .nv_fatbin after auditwheel:\n{elf}"
+          assert "PTX file" in ptx, f"Missing PTX in .nv_fatbin after auditwheel:\n{ptx}"
+          print("Linux wheel smoke OK:", sorted(p.name for p in pkg.glob("*.so")))
+          print(elf.strip())
+          print(ptx.strip())
+          PY
 
       - uses: actions/upload-artifact@v4
         with:
@@ -45,12 +66,12 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build macOS ARM64 wheel (ansi, player, CoreAudio audio)
+      - name: Build macOS ARM64 wheel (_core Accelerate + _audio CoreAudio)
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
           _PYTHON_HOST_PLATFORM: "macosx-11.0-arm64"
         run: |
-          CFLAGS="-O3 -Wall -Wextra -fPIC -mmacosx-version-min=11.0" make cpu
+          make cpu
           python -m pip install --upgrade pip build wheel
           python -m build --wheel --outdir dist
           ls -lh dist/
@@ -60,11 +81,120 @@ jobs:
         run: |
           python -m venv /tmp/smoke
           /tmp/smoke/bin/pip install --no-deps dist/*.whl
-          /tmp/smoke/bin/python -c "import ctypes, pathlib, subprocess, aniterm; pkg = pathlib.Path(aniterm.__file__).parent; libs = ('_ansi.dylib', '_player.dylib', '_audio.dylib'); [ctypes.CDLL(str(pkg / f)) for f in libs]; archs = {f: subprocess.check_output(['lipo', '-archs', str(pkg / f)], text=True).strip() for f in libs}; assert all(a == 'arm64' for a in archs.values()), archs; print('macOS ARM64 wheel smoke OK:', archs)"
+          /tmp/smoke/bin/python - <<'PY'
+          import ctypes
+          import pathlib
+          import subprocess
+          import aniterm
+
+          pkg = pathlib.Path(aniterm.__file__).parent
+          libs = ("_core.dylib", "_audio.dylib")
+          archs = {}
+          for name in libs:
+              lib_path = pkg / name
+              assert lib_path.is_file(), f"Missing native library: {lib_path}"
+              ctypes.CDLL(str(lib_path))
+
+              arch = subprocess.check_output(["lipo", "-archs", str(lib_path)], text=True).strip()
+              assert arch == "arm64", f"Expected arm64 for {name}, got {arch!r}"
+              archs[name] = arch
+
+              otool_l = subprocess.check_output(["otool", "-l", str(lib_path)], text=True)
+              assert "minos 11.0" in otool_l, f"Expected minos 11.0 in {name}:\n{otool_l}"
+
+              nm_u = subprocess.check_output(["nm", "-u", str(lib_path)], text=True)
+              assert "$NEWLAPACK" not in nm_u, f"Forbidden $NEWLAPACK symbol in {name}:\n{nm_u}"
+
+              otool_L = subprocess.check_output(["otool", "-L", str(lib_path)], text=True)
+              for line in otool_L.splitlines()[1:]:
+                  dep = line.strip().split(" ", 1)[0]
+                  if not dep or dep.endswith(name):
+                      continue
+                  assert (
+                      dep.startswith("/System/Library/Frameworks/")
+                      or dep.startswith("/usr/lib/libSystem")
+                  ), f"Unexpected non-system dylib dependency in {name}: {dep}"
+
+              subprocess.check_call(["codesign", "--verify", "--strict", str(lib_path)])
+
+          print("macOS ARM64 wheel smoke OK:", archs)
+          PY
 
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-macos-arm64
+          path: dist/*.whl
+
+  build-windows-x64-wheel:
+    # Pinned to windows-2022 to avoid VS 2026 STL1002 incompatibility with CUDA nvcc.
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure MSVC x64 toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build native Windows CPU & WASAPI DLLs (_core.dll, _audio.dll)
+        shell: cmd
+        run: |
+          clang-cl /O2 /MD /LD /Fe:aniterm/_core.dll csrc/ansi.c csrc/infer_cpu.c
+          clang-cl /Os /MD /LD /Wno-unused-function /Fe:aniterm/_audio.dll csrc/audio.c ole32.lib
+
+      - name: Install CUDA 12.6 toolkit (_infer_cuda.dll)
+        id: cuda-toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: "12.6.0"
+          method: "network"
+          sub-packages: '["nvcc", "cudart"]'
+
+      - name: Build Windows CUDA fatbin DLL (_infer_cuda.dll)
+        shell: cmd
+        run: |
+          nvcc -O3 --cudart static --cudadevrt none -Xfatbin -compress-all -allow-unsupported-compiler ^
+            -gencode arch=compute_61,code=sm_61 ^
+            -gencode arch=compute_75,code=sm_75 ^
+            -gencode arch=compute_80,code=sm_80 ^
+            -gencode arch=compute_86,code=sm_86 ^
+            -gencode arch=compute_89,code=sm_89 ^
+            -gencode arch=compute_89,code=compute_89 ^
+            -Xcompiler "/MD,/O2,-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" ^
+            --shared -o aniterm/_infer_cuda.dll csrc/infer_cuda.cu
+
+      - name: Clean linker sidecars & build Windows x64 wheel
+        shell: cmd
+        run: |
+          del /q aniterm\*.lib aniterm\*.exp *.obj 2>nul || exit /b 0
+          python -m pip install --upgrade pip build wheel
+          python -m build --wheel --outdir dist
+          dir dist
+
+      - name: Smoke-test Windows x64 wheel native DLLs
+        shell: pwsh
+        run: |
+          python -m venv $env:TEMP\smoke
+          & "$env:TEMP\smoke\Scripts\pip.exe" install --no-deps (Get-Item dist\*.whl).FullName
+          & "$env:TEMP\smoke\Scripts\python.exe" -c @"
+          import ctypes, pathlib, aniterm
+          pkg = pathlib.Path(aniterm.__file__).parent
+          for name in ("_core.dll", "_audio.dll", "_infer_cuda.dll"):
+              lib_path = pkg / name
+              assert lib_path.is_file(), f"Missing DLL: {lib_path}"
+              if name != "_infer_cuda.dll":
+                  ctypes.CDLL(str(lib_path))
+          dlls = sorted(p.name for p in pkg.glob("*.dll"))
+          print("Windows x64 wheel smoke OK:", dlls)
+          "@
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-windows-x64
           path: dist/*.whl
 
   build-sdist:
@@ -88,12 +218,13 @@ jobs:
           path: dist/*.tar.gz
 
   publish-pypi:
-    needs: [build-linux-cuda-wheel, build-macos-arm64-wheel, build-sdist]
+    needs: [build-linux-cuda-wheel, build-macos-arm64-wheel, build-windows-x64-wheel, build-sdist]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     environment: pypi
     permissions:
       id-token: write
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -104,3 +235,9 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
+
+      - name: Upload wheels & sdist to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

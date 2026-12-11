@@ -9,7 +9,6 @@ Supports:
 """
 
 import collections
-import copy
 import ctypes
 import functools
 import inspect
@@ -25,18 +24,13 @@ import sys
 import threading
 import time
 
-import numpy as np
-import torch
-
 from aniterm._constants import DEFAULT_PRESET
 from aniterm.ansi import DiffWriter, PyDiffWriter, c_encoder_available, tables_for_net
 from aniterm.audio import AudioPlayer, can_play_audio_auto
-from aniterm.cells import Cells, render, to_uint8
+from aniterm.cells import Cells
 from aniterm.config import save_watch_position
 from aniterm.controls import KeyReader, _fmt_time, format_help_modal_bytes, format_hud_bytes
-from aniterm.fast import GraphRenderer, cuda_kernels_compatible
-from aniterm.glyphs import ALPHA_MASKS, CELL_H, CELL_W, HALF_BLOCK, apply_glyph_tier
-from aniterm.net import COLOUR_RANGE, NetRenderer, load_net, with_keep
+from aniterm.glyphs import ALPHA_MASKS_F32_BYTES, CELL_H, CELL_W, HALF_BLOCK
 from aniterm.sources import MediaSource, build_ffmpeg_header_args, ffmpeg_input_spec, is_url
 from aniterm.subtitles import (
     SubtitleIndex,
@@ -57,16 +51,67 @@ DEFAULT_NET = DEFAULT_PRESET
 STDERR_MAX_BYTES = 8192
 
 
-def _find_player_lib():
-    here = Path(__file__).parent
-    for ext in (".so", ".dylib", ".dll"):
-        p = here / f"_player{ext}"
-        if p.is_file():
-            return p
-    return here / "_player.so"
+_CTYPES_DATA = ctypes.Array.__base__
 
 
-PLAYER_LIBRARY = _find_player_lib()
+def _buf_ptr(buf):
+    """Return the raw C data pointer (int) for _GridBuf, ctypes array, np.ndarray, torch.Tensor, or bytes."""
+    if buf is None:
+        return 0
+    if isinstance(buf, int):
+        return buf
+    if hasattr(buf, "data_ptr"):
+        return int(buf.data_ptr())
+    ptr = getattr(buf, "ptr", None)
+    if isinstance(ptr, int):
+        return ptr
+    ct = getattr(buf, "ctypes", None)
+    if ct is not None and hasattr(ct, "data"):
+        return int(ct.data)
+    if isinstance(buf, (ctypes.Array, _CTYPES_DATA)):
+        return ctypes.addressof(buf)
+    if isinstance(buf, bytes):
+        return int(ctypes.cast(buf, ctypes.c_void_p).value or 0)
+    inner = getattr(buf, "_buf", None)
+    if inner is not None:
+        return _buf_ptr(inner)
+    mv = memoryview(buf)
+    if not mv.c_contiguous:
+        raise ValueError("buffer must be C-contiguous")
+    if mv.nbytes == 0:
+        return 0
+    if not mv.readonly:
+        return ctypes.addressof((ctypes.c_uint8 * mv.nbytes).from_buffer(mv))
+    obj = mv.obj
+    if obj is not None and obj is not buf:
+        return _buf_ptr(obj)
+    raise TypeError(f"cannot extract raw pointer from read-only buffer of type {type(buf).__name__}")
+
+
+def _buf_view(buf):
+    """Return a flat 1D uint8 memoryview over a ctypes array, _GridBuf, np.ndarray, or torch.Tensor."""
+    if type(buf).__module__.startswith("torch") and hasattr(buf, "numpy"):
+        return memoryview(buf.numpy()).cast("B")
+    try:
+        return memoryview(buf).cast("B")
+    except TypeError:
+        pass
+    inner = getattr(buf, "_buf", None)
+    if inner is not None:
+        return memoryview(inner).cast("B")
+    if hasattr(buf, "numpy"):
+        return memoryview(buf.numpy()).cast("B")
+    nbytes = getattr(buf, "nbytes", None)
+    if nbytes is not None:
+        return memoryview((ctypes.c_uint8 * int(nbytes)).from_address(_buf_ptr(buf))).cast("B")
+    raise TypeError(f"cannot create memoryview from {type(buf).__name__}")
+
+
+def _copy_buf(buf):
+    """Copy a _GridBuf, np.ndarray, or ctypes array without importing NumPy."""
+    if hasattr(buf, "copy"):
+        return buf.copy()
+    return type(buf).from_buffer_copy(buf)
 
 
 def _enable_win32_vt():
@@ -98,8 +143,12 @@ class ReaderStats(ctypes.Structure):
 
 @functools.cache
 def c_player():
-    """The C playback reader from csrc/player.c; compiled as aniterm/_player.{so,dylib}."""
-    lib = ctypes.CDLL(str(PLAYER_LIBRARY), use_errno=True)
+    """The C playback reader from csrc/player.c; loaded via aniterm._native.load_player_lib()."""
+    from aniterm._native import load_player_lib
+
+    lib = load_player_lib()
+    if lib is None:
+        raise OSError("aniterm _player shared library not found")
     lib.aniterm_reader_create.argtypes = [ctypes.c_int, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p]
     lib.aniterm_reader_create.restype = ctypes.c_void_p
     lib.aniterm_reader_create_ex.argtypes = [
@@ -125,11 +174,35 @@ def c_player():
     return lib
 
 
+@functools.cache
+def _c_half_block_fn():
+    """Load `aniterm_half_block_left` from `aniterm._native.load_core_lib()` (with `_player` fallback)."""
+    for source in ("core", "player"):
+        try:
+            if source == "core":
+                from aniterm._native import load_core_lib
+
+                lib = load_core_lib()
+            else:
+                lib = c_player()
+        except (ImportError, OSError):
+            lib = None
+        if lib is not None and hasattr(lib, "aniterm_half_block_left"):
+            fn = lib.aniterm_half_block_left
+            fn.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int64,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            fn.restype = None
+            return fn
+    return None
+
+
 def c_player_available():
     try:
         c_player()
         return True
-    except OSError:
+    except (ImportError, OSError):
         return False
 
 
@@ -185,11 +258,16 @@ class _PyDecoderReader:
                     self._cond.wait(0.05)
                 if self._stop:
                     return
+                # When drop_old=True overwrites the unread ready slot, detach ready_slot under lock
+                # BEFORE reading into _bufs[slot] so next() never observes a half-overwritten frame.
+                if slot == self._ready_slot:
+                    self._ready_slot = -1
+                    self._stats.frames_dropped += 1
             dst = self._bufs[slot]
             if isinstance(dst, int) or dst is None:
                 target_mv = scratch_mv
             else:
-                target_mv = memoryview(dst.numpy().reshape(-1))
+                target_mv = _buf_view(dst)
             try:
                 got = self._read_exact_into(target_mv)
             except OSError as exc:
@@ -263,8 +341,10 @@ class DecoderReader:
         self._py = None
         if c_player_available():
             self.lib = c_player()
-            ptr_a = ctypes.c_void_p(staging_a) if staging_a else None
-            ptr_b = ctypes.c_void_p(staging_b) if staging_b else None
+            ptr_a_int = _buf_ptr(staging_a)
+            ptr_b_int = _buf_ptr(staging_b)
+            ptr_a = ctypes.c_void_p(ptr_a_int) if ptr_a_int else None
+            ptr_b = ctypes.c_void_p(ptr_b_int) if ptr_b_int else None
             self._ptr = self.lib.aniterm_reader_create_ex(
                 int(fd), int(frame_bytes), ptr_a, ptr_b, int(bool(drop_old))
             )
@@ -379,237 +459,304 @@ class StderrDrain(threading.Thread):
             return b"".join(self._chunks).decode(errors="replace").strip()
 
 
-class CpuRenderer:
-    """Fast vectorized CPU renderer matching NetRenderer behind the staging buffer interface."""
+_LEGACY_TORCH_EXPORTS = (
+    "CpuRenderer",
+    "TorchRendererAdapter",
+    "GraphRenderer",
+    "NetRenderer",
+    "load_net",
+    "COLOUR_RANGE",
+)
 
-    def __init__(self, net, lam=0.0, keep_bias=0.0, fast_fallback=False):
-        torch.set_num_threads(min(8, os.cpu_count() or 4))
-        self.net = copy.deepcopy(net).eval()
-        self.version = int(getattr(self.net, "version", 1))
-        self.keep_bias = float(keep_bias)
-        if self.version >= 2:
-            self.net_renderer = NetRenderer(self.net, lam=lam, keep_bias=keep_bias, fast_fallback=fast_fallback)
-            self.renderer = self.net_renderer
+
+def _build_legacy_torch_classes():
+    import copy
+    import numpy as np
+    import torch
+    from aniterm.cells import to_uint8
+    from aniterm.net import COLOUR_RANGE, NetRenderer, with_keep
+
+    class CpuRenderer:
+        """Fast vectorized CPU renderer matching NetRenderer behind the staging buffer interface."""
+
+        def __init__(self, net, lam=0.0, keep_bias=0.0, fast_fallback=False):
+            torch.set_num_threads(min(8, os.cpu_count() or 4))
+            self.net = copy.deepcopy(net).eval()
+            self.version = int(getattr(self.net, "version", 1))
+            self.keep_bias = float(keep_bias)
+            if self.version >= 2:
+                self.net_renderer = NetRenderer(self.net, lam=lam, keep_bias=keep_bias, fast_fallback=fast_fallback)
+                self.renderer = self.net_renderer
+                self.staging = None
+                self.prev = None
+                return
+            self.net = self.net.to(memory_format=torch.channels_last)
+            self.renderer = self.net
+            self.prior_scale = float(self.net.prior_scale.item())
+
+            from aniterm.soft_render import glyph_masks
+
+            masks = glyph_masks(torch.device("cpu"), alpha=False)[:self.net.n_glyphs]
+            self.masks = masks
+            self.masks_T = masks.t().contiguous()
+            self.n_glyphs = masks.shape[0]
+            self.cell_area = masks.shape[1]
+
+            self.a = (masks * masks).sum(1)
+            self.b = (masks * (1.0 - masks)).sum(1)
+            self.c = ((1.0 - masks) ** 2).sum(1)
+            self.det = self.a * self.c - self.b * self.b
+            self.is_binary = bool((self.b == 0).all().item())
+            self.inv_a = torch.where(self.a > 0, 1.0 / self.a.clamp(min=1.0), torch.zeros_like(self.a))
+            self.inv_c = torch.where(self.c > 0, 1.0 / self.c.clamp(min=1.0), torch.zeros_like(self.c))
+            self.masks_bool = masks > 0.5 if self.is_binary else None
+
             self.staging = None
             self.prev = None
-            return
-        self.net = self.net.to(memory_format=torch.channels_last)
-        self.renderer = self.net
-        self.prior_scale = float(self.net.prior_scale.item())
 
-        from aniterm.soft_render import glyph_masks
+        def staging_buffer(self, shape):
+            shape = tuple(shape)
+            if self.staging is None or tuple(self.staging.shape) != shape:
+                self.staging = torch.empty(shape, dtype=torch.uint8)
+            return self.staging
 
-        masks = glyph_masks(torch.device("cpu"), alpha=False)[:self.net.n_glyphs]
-        self.masks = masks
-        self.masks_T = masks.t().contiguous()
-        self.n_glyphs = masks.shape[0]
-        self.cell_area = masks.shape[1]
+        def reset(self):
+            self.prev = None
+            if self.version >= 2:
+                self.net_renderer.reset()
 
-        self.a = (masks * masks).sum(1)
-        self.b = (masks * (1.0 - masks)).sum(1)
-        self.c = ((1.0 - masks) ** 2).sum(1)
-        self.det = self.a * self.c - self.b * self.b
-        self.is_binary = bool((self.b == 0).all().item())
-        self.inv_a = torch.where(self.a > 0, 1.0 / self.a.clamp(min=1.0), torch.zeros_like(self.a))
-        self.inv_c = torch.where(self.c > 0, 1.0 / self.c.clamp(min=1.0), torch.zeros_like(self.c))
-        self.masks_bool = masks > 0.5 if self.is_binary else None
+        def set_keep_bias(self, keep_bias):
+            self.keep_bias = float(keep_bias)
+            if self.version >= 2:
+                self.net_renderer.set_keep_bias(self.keep_bias)
 
-        self.staging = None
-        self.prev = None
+        def _cells_to_shown_flat(self, cells):
+            rows, cols = cells.glyph.shape
+            n_cells = rows * cols
+            g_flat = torch.from_numpy(np.ascontiguousarray(cells.glyph, dtype=np.int64)).reshape(n_cells)
+            fg_f = torch.from_numpy(np.ascontiguousarray(cells.fg)).to(torch.float32).div_(255.0).reshape(rows, cols, 1, 3)
+            bg_f = torch.from_numpy(np.ascontiguousarray(cells.bg)).to(torch.float32).div_(255.0).reshape(rows, cols, 1, 3)
+            if self.masks_bool is not None:
+                m_sel = self.masks_bool[g_flat].reshape(rows, cols, self.cell_area, 1)
+                shown = torch.where(m_sel, fg_f, bg_f)
+            else:
+                m_sel = self.masks[g_flat].reshape(rows, cols, self.cell_area, 1)
+                shown = m_sel * fg_f + (1.0 - m_sel) * bg_f
+            return shown.reshape(1, rows, cols, 3 * self.cell_area).mul_(2.0).sub_(1.0)
 
-    def staging_buffer(self, shape):
-        shape = tuple(shape)
-        if self.staging is None or tuple(self.staging.shape) != shape:
-            self.staging = torch.empty(shape, dtype=torch.uint8)
-        return self.staging
+        def sync_shown(self, shown_cells):
+            if self.version >= 2:
+                self.net_renderer.sync_shown(shown_cells)
+                self.prev = self.net_renderer.prev
+                return
+            if self.prev is None or shown_cells is None:
+                return
+            prev_b_flat, _, _, prev_cells = self.prev
+            if prev_cells is None or shown_cells.glyph.shape != prev_cells.glyph.shape:
+                return
+            with torch.inference_mode():
+                s_flat = self._cells_to_shown_flat(shown_cells)
+                g_t = torch.from_numpy(np.ascontiguousarray(shown_cells.glyph, dtype=np.int64))[None]
+            self.prev = (prev_b_flat, s_flat, g_t, shown_cells)
 
-    def reset(self):
-        self.prev = None
-        if self.version >= 2:
+        def __call__(self, image):
+            buf = self.staging_buffer(image.shape)
+            np.copyto(buf.numpy(), image)
+            return self.render_staged()
+
+        def render_staged(self):
+            if self.version >= 2:
+                with torch.inference_mode():
+                    out = self.net_renderer(self.staging.numpy())
+                self.prev = self.net_renderer.prev
+                return out
+            with torch.inference_mode():
+                h, w, _ = self.staging.shape
+                rows, cols = h // CELL_H, w // CELL_W
+                n_cells = rows * cols
+
+                img_f = self.staging.to(torch.float32).mul_(1.0 / 255.0)
+                blocks = img_f.reshape(rows, CELL_H, cols, CELL_W, 3).permute(0, 2, 1, 3, 4)
+                b_flat = blocks.reshape(1, rows, cols, 3 * self.cell_area).mul(2.0).sub_(1.0)
+                px = blocks.permute(0, 1, 4, 2, 3).reshape(n_cells * 3, self.cell_area).contiguous()
+
+                sum_in = (px @ self.masks_T).reshape(n_cells, 3, self.n_glyphs)
+                px_sum = px.sum(1).reshape(n_cells, 3, 1)
+                sum_out = px_sum - sum_in
+                energy = (px * px).sum(1).reshape(n_cells, 3).sum(1, keepdim=True)
+
+                if self.is_binary:
+                    explained = (sum_in * sum_in).sum(1) * self.inv_a[None, :] + (sum_out * sum_out).sum(1) * self.inv_c[None, :]
+                else:
+                    valid = self.det > 1e-6
+                    det_safe = self.det.clamp(min=1e-6)[None, None, :]
+                    fg_all = (self.c[None, None, :] * sum_in - self.b[None, None, :] * sum_out) / det_safe
+                    bg_all = (self.a[None, None, :] * sum_out - self.b[None, None, :] * sum_in) / det_safe
+                    cell_mean = px_sum / float(self.cell_area)
+                    fg_all = torch.where(valid[None, None, :], fg_all, cell_mean)
+                    bg_all = torch.where(valid[None, None, :], bg_all, cell_mean)
+                    explained = (fg_all * sum_in + bg_all * sum_out).sum(1)
+
+                errors = (energy - explained).clamp(min=0.0) / float(self.cell_area)
+                rel = ((errors - errors.amin(-1, keepdim=True)) / (errors.std(-1, keepdim=True) + 1e-4)).reshape(
+                    1, rows, cols, self.n_glyphs
+                )
+
+                if self.prev is None or tuple(self.prev[0].shape[1:3]) != (rows, cols):
+                    prev_b_flat, prev_s_flat, prev_glyph, prev_cells = b_flat, b_flat, None, None
+                else:
+                    prev_b_flat, prev_s_flat, prev_glyph, prev_cells = self.prev
+
+                feats = (
+                    torch.cat((b_flat, prev_b_flat, prev_s_flat, rel.clamp(max=10.0) / 5.0), -1)
+                    .permute(0, 3, 1, 2)
+                    .contiguous(memory_format=torch.channels_last)
+                )
+                hidden = self.net.blocks(self.net.stem(feats))
+                base = self.net.glyph_head(hidden).permute(0, 2, 3, 1) - self.prior_scale * rel
+                keep = torch.nn.functional.softplus(self.net.keep_head(hidden))[:, 0] + self.keep_bias
+                hold = self.net.hold_head(hidden)[:, 0]
+                shift = (torch.tanh(self.net.colour_head(hidden)) * COLOUR_RANGE).permute(0, 2, 3, 1)[0]
+
+                glyph = with_keep(base, keep, prev_glyph).argmax(-1)
+                g_flat = glyph.reshape(n_cells)
+                idx = torch.arange(n_cells)
+
+                if self.is_binary:
+                    nin_sel = self.a[g_flat]
+                    nout_sel = self.c[g_flat]
+                    fg_sel = sum_in[idx, :, g_flat] / nin_sel.clamp(min=1.0)[:, None]
+                    bg_sel = sum_out[idx, :, g_flat] / nout_sel.clamp(min=1.0)[:, None]
+                    fg_sel = torch.where(nin_sel[:, None] == 0, bg_sel, fg_sel).reshape(rows, cols, 3)
+                    bg_sel = torch.where(nout_sel[:, None] == 0, fg_sel.reshape(n_cells, 3), bg_sel).reshape(rows, cols, 3)
+                else:
+                    fg_sel = fg_all[idx, :, g_flat].reshape(rows, cols, 3)
+                    bg_sel = bg_all[idx, :, g_flat].reshape(rows, cols, 3)
+
+                fg_sel = (fg_sel + shift[..., :3]).clamp(0.0, 1.0)
+                bg_sel = (bg_sel + shift[..., 3:]).clamp(0.0, 1.0)
+                cells = Cells(glyph[0].numpy(), to_uint8((fg_sel * 255.0).numpy()), to_uint8((bg_sel * 255.0).numpy()))
+
+                if prev_cells is not None:
+                    skip = (hold[0] > 0).numpy()
+                    cells = Cells(
+                        np.where(skip, prev_cells.glyph, cells.glyph),
+                        np.where(skip[..., None], prev_cells.fg, cells.fg),
+                        np.where(skip[..., None], prev_cells.bg, cells.bg),
+                    )
+                    glyph = torch.from_numpy(cells.glyph)[None]
+
+                s_flat = self._cells_to_shown_flat(cells)
+                self.prev = (b_flat, s_flat, glyph, cells)
+                return cells
+
+    class TorchRendererAdapter:
+        """Thin staging-buffer adapter around NetRenderer for PyTorch CUDA / ROCm / Apple Silicon MPS."""
+
+        def __init__(self, net, lam=0.0, keep_bias=0.0, fast_fallback=True):
+            self.net = net
+            self.net_renderer = NetRenderer(net, lam=lam, keep_bias=keep_bias, fast_fallback=fast_fallback)
+            self.staging = None
+
+        def staging_buffer(self, shape):
+            shape = tuple(shape)
+            if self.staging is None or tuple(self.staging.shape) != shape:
+                self.staging = torch.empty(shape, dtype=torch.uint8)
+            return self.staging
+
+        def reset(self):
             self.net_renderer.reset()
 
-    def set_keep_bias(self, keep_bias):
-        self.keep_bias = float(keep_bias)
-        if self.version >= 2:
-            self.net_renderer.set_keep_bias(self.keep_bias)
+        def set_keep_bias(self, keep_bias):
+            self.net_renderer.set_keep_bias(keep_bias)
 
-    def _cells_to_shown_flat(self, cells):
-        rows, cols = cells.glyph.shape
-        n_cells = rows * cols
-        g_flat = torch.from_numpy(np.ascontiguousarray(cells.glyph, dtype=np.int64)).reshape(n_cells)
-        fg_f = torch.from_numpy(np.ascontiguousarray(cells.fg)).to(torch.float32).div_(255.0).reshape(rows, cols, 1, 3)
-        bg_f = torch.from_numpy(np.ascontiguousarray(cells.bg)).to(torch.float32).div_(255.0).reshape(rows, cols, 1, 3)
-        if self.masks_bool is not None:
-            m_sel = self.masks_bool[g_flat].reshape(rows, cols, self.cell_area, 1)
-            shown = torch.where(m_sel, fg_f, bg_f)
-        else:
-            m_sel = self.masks[g_flat].reshape(rows, cols, self.cell_area, 1)
-            shown = m_sel * fg_f + (1.0 - m_sel) * bg_f
-        return shown.reshape(1, rows, cols, 3 * self.cell_area).mul_(2.0).sub_(1.0)
+        def set_lambda(self, lam):
+            self.net_renderer.set_lambda(lam)
 
-    def sync_shown(self, shown_cells):
-        if self.version >= 2:
+        def sync_shown(self, shown_cells):
             self.net_renderer.sync_shown(shown_cells)
-            self.prev = self.net_renderer.prev
-            return
-        if self.prev is None or shown_cells is None:
-            return
-        prev_b_flat, _, _, prev_cells = self.prev
-        if prev_cells is None or shown_cells.glyph.shape != prev_cells.glyph.shape:
-            return
-        with torch.inference_mode():
-            s_flat = self._cells_to_shown_flat(shown_cells)
-            g_t = torch.from_numpy(np.ascontiguousarray(shown_cells.glyph, dtype=np.int64))[None]
-        self.prev = (prev_b_flat, s_flat, g_t, shown_cells)
 
-    def __call__(self, image):
-        buf = self.staging_buffer(image.shape)
-        np.copyto(buf.numpy(), image)
-        return self.render_staged()
+        def render_staged(self):
+            return self.net_renderer(self.staging.numpy())
 
-    def render_staged(self):
-        if self.version >= 2:
-            with torch.inference_mode():
-                out = self.net_renderer(self.staging.numpy())
-            self.prev = self.net_renderer.prev
-            return out
-        with torch.inference_mode():
-            h, w, _ = self.staging.shape
-            rows, cols = h // CELL_H, w // CELL_W
-            n_cells = rows * cols
+        def __call__(self, image):
+            buf = self.staging_buffer(image.shape)
+            np.copyto(buf.numpy(), image)
+            return self.render_staged()
 
-            img_f = self.staging.to(torch.float32).mul_(1.0 / 255.0)
-            blocks = img_f.reshape(rows, CELL_H, cols, CELL_W, 3).permute(0, 2, 1, 3, 4)
-            b_flat = blocks.reshape(1, rows, cols, 3 * self.cell_area).mul(2.0).sub_(1.0)
-            px = blocks.permute(0, 1, 4, 2, 3).reshape(n_cells * 3, self.cell_area).contiguous()
+    return CpuRenderer, TorchRendererAdapter
 
-            sum_in = (px @ self.masks_T).reshape(n_cells, 3, self.n_glyphs)
-            px_sum = px.sum(1).reshape(n_cells, 3, 1)
-            sum_out = px_sum - sum_in
-            energy = (px * px).sum(1).reshape(n_cells, 3).sum(1, keepdim=True)
 
-            if self.is_binary:
-                explained = (sum_in * sum_in).sum(1) * self.inv_a[None, :] + (sum_out * sum_out).sum(1) * self.inv_c[None, :]
-            else:
-                valid = self.det > 1e-6
-                det_safe = self.det.clamp(min=1e-6)[None, None, :]
-                fg_all = (self.c[None, None, :] * sum_in - self.b[None, None, :] * sum_out) / det_safe
-                bg_all = (self.a[None, None, :] * sum_out - self.b[None, None, :] * sum_in) / det_safe
-                cell_mean = px_sum / float(self.cell_area)
-                fg_all = torch.where(valid[None, None, :], fg_all, cell_mean)
-                bg_all = torch.where(valid[None, None, :], bg_all, cell_mean)
-                explained = (fg_all * sum_in + bg_all * sum_out).sum(1)
+def __getattr__(name):
+    """PEP 562 lazy exports for legacy PyTorch renderers and helpers (zero torch import at runtime)."""
+    if name in ("CpuRenderer", "TorchRendererAdapter"):
+        cpu_cls, adapter_cls = _build_legacy_torch_classes()
+        globals()["CpuRenderer"] = cpu_cls
+        globals()["TorchRendererAdapter"] = adapter_cls
+        return globals()[name]
+    if name == "GraphRenderer":
+        from aniterm.fast import GraphRenderer
 
-            errors = (energy - explained).clamp(min=0.0) / float(self.cell_area)
-            rel = ((errors - errors.amin(-1, keepdim=True)) / (errors.std(-1, keepdim=True) + 1e-4)).reshape(
-                1, rows, cols, self.n_glyphs
-            )
+        globals()["GraphRenderer"] = GraphRenderer
+        return GraphRenderer
+    if name in ("NetRenderer", "load_net", "COLOUR_RANGE"):
+        from aniterm import net as net_mod
 
-            if self.prev is None or tuple(self.prev[0].shape[1:3]) != (rows, cols):
-                prev_b_flat, prev_s_flat, prev_glyph, prev_cells = b_flat, b_flat, None, None
-            else:
-                prev_b_flat, prev_s_flat, prev_glyph, prev_cells = self.prev
-
-            feats = (
-                torch.cat((b_flat, prev_b_flat, prev_s_flat, rel.clamp(max=10.0) / 5.0), -1)
-                .permute(0, 3, 1, 2)
-                .contiguous(memory_format=torch.channels_last)
-            )
-            hidden = self.net.blocks(self.net.stem(feats))
-            base = self.net.glyph_head(hidden).permute(0, 2, 3, 1) - self.prior_scale * rel
-            keep = torch.nn.functional.softplus(self.net.keep_head(hidden))[:, 0] + self.keep_bias
-            hold = self.net.hold_head(hidden)[:, 0]
-            shift = (torch.tanh(self.net.colour_head(hidden)) * COLOUR_RANGE).permute(0, 2, 3, 1)[0]
-
-            glyph = with_keep(base, keep, prev_glyph).argmax(-1)
-            g_flat = glyph.reshape(n_cells)
-            idx = torch.arange(n_cells)
-
-            if self.is_binary:
-                nin_sel = self.a[g_flat]
-                nout_sel = self.c[g_flat]
-                fg_sel = sum_in[idx, :, g_flat] / nin_sel.clamp(min=1.0)[:, None]
-                bg_sel = sum_out[idx, :, g_flat] / nout_sel.clamp(min=1.0)[:, None]
-                fg_sel = torch.where(nin_sel[:, None] == 0, bg_sel, fg_sel).reshape(rows, cols, 3)
-                bg_sel = torch.where(nout_sel[:, None] == 0, fg_sel.reshape(n_cells, 3), bg_sel).reshape(rows, cols, 3)
-            else:
-                fg_sel = fg_all[idx, :, g_flat].reshape(rows, cols, 3)
-                bg_sel = bg_all[idx, :, g_flat].reshape(rows, cols, 3)
-
-            fg_sel = (fg_sel + shift[..., :3]).clamp(0.0, 1.0)
-            bg_sel = (bg_sel + shift[..., 3:]).clamp(0.0, 1.0)
-            cells = Cells(glyph[0].numpy(), to_uint8((fg_sel * 255.0).numpy()), to_uint8((bg_sel * 255.0).numpy()))
-
-            if prev_cells is not None:
-                skip = (hold[0] > 0).numpy()
-                cells = Cells(
-                    np.where(skip, prev_cells.glyph, cells.glyph),
-                    np.where(skip[..., None], prev_cells.fg, cells.fg),
-                    np.where(skip[..., None], prev_cells.bg, cells.bg),
-                )
-                glyph = torch.from_numpy(cells.glyph)[None]
-
-            s_flat = self._cells_to_shown_flat(cells)
-            self.prev = (b_flat, s_flat, glyph, cells)
-            return cells
+        val = getattr(net_mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def cuda_kernels_built():
-    """Return True when both compiled CUDA shared libraries (_glyph_kernels.so & _features_tc.so) exist."""
-    from aniterm import fast as fast_mod
-    from aniterm import features_tc as tc_mod
-
-    return fast_mod.KERNEL_LIBRARY.is_file() and tc_mod.KERNEL_LIBRARY.is_file()
-
-
-class TorchRendererAdapter:
-    """Thin staging-buffer adapter around NetRenderer for PyTorch CUDA / ROCm / Apple Silicon MPS."""
-
-    def __init__(self, net, lam=0.0, keep_bias=0.0, fast_fallback=True):
-        self.net = net
-        self.net_renderer = NetRenderer(net, lam=lam, keep_bias=keep_bias, fast_fallback=fast_fallback)
-        self.staging = None
-
-    def staging_buffer(self, shape):
-        shape = tuple(shape)
-        if self.staging is None or tuple(self.staging.shape) != shape:
-            self.staging = torch.empty(shape, dtype=torch.uint8)
-        return self.staging
-
-    def reset(self):
-        self.net_renderer.reset()
-
-    def set_keep_bias(self, keep_bias):
-        self.net_renderer.set_keep_bias(keep_bias)
-
-    def set_lambda(self, lam):
-        self.net_renderer.set_lambda(lam)
-
-    def sync_shown(self, shown_cells):
-        self.net_renderer.sync_shown(shown_cells)
-
-    def render_staged(self):
-        return self.net_renderer(self.staging.numpy())
-
-    def __call__(self, image):
-        buf = self.staging_buffer(image.shape)
-        np.copyto(buf.numpy(), image)
-        return self.render_staged()
+    """Fast zero-torch check for compiled CUDA native inference or legacy CUDA extension libraries."""
+    pkg = Path(__file__).parent
+    for ext in (".so", ".dll", ".dylib"):
+        if (pkg / f"_infer_cuda{ext}").is_file():
+            return True
+    return (pkg / "_glyph_kernels.so").is_file() and (pkg / "_features_tc.so").is_file()
 
 
 def select_device():
-    """Select optimal PyTorch runtime device: CUDA/ROCm -> Apple Silicon MPS -> CPU."""
-    if torch.cuda.is_available():
-        return "cuda"
-    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        return "mps"
+    """Select optimal native runtime device (`cuda` or `cpu`) without importing PyTorch."""
+    try:
+        from aniterm.infer import probe_cuda
+
+        info = probe_cuda()
+        if isinstance(info, dict) and info.get("available"):
+            return "cuda"
+    except Exception:
+        pass
     return "cpu"
 
 
-def make_renderer(net_path, compile=False, lam=0.0, keep_bias=0.0, offline=False, glyph_tier=None):
-    """Build the fastest compatible renderer: CUDA GraphRenderer -> PyTorch CUDA/ROCm/MPS -> CPU fallback."""
-    dev = select_device()
-    net = load_net(net_path, device=dev, offline=offline)
+def _make_torch_renderer(net_path, *, compile=False, lam=0.0, keep_bias=0.0, offline=False, glyph_tier=None):
+    """Legacy PyTorch renderer fallback for `.pt`/`.pth` checkpoints (`aniterm-cli[train]`)."""
+    try:
+        import torch
+    except ImportError as exc:
+        raise RuntimeError(
+            "Legacy PyTorch checkpoints (.pt/.pth) require PyTorch (`pip install aniterm-cli[train]`). "
+            "Use native .safetensors presets (`v3.2` or `vq1024`) for zero-PyTorch inference."
+        ) from exc
+
+    from aniterm.fast import cuda_kernels_compatible
+    from aniterm.glyphs import apply_glyph_tier
+
+    mod = sys.modules[__name__]
+    _load_net = getattr(mod, "load_net")
+    _GraphRenderer = getattr(mod, "GraphRenderer")
+    _TorchRendererAdapter = getattr(mod, "TorchRendererAdapter")
+    _CpuRenderer = getattr(mod, "CpuRenderer")
+
+    if torch.cuda.is_available():
+        dev = "cuda"
+    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        dev = "mps"
+    else:
+        dev = "cpu"
+
+    net = _load_net(net_path, device=dev, offline=offline)
     resolved_tier, tier_reason = "full", "default"
     if glyph_tier is not None:
         net, resolved_tier, tier_reason = apply_glyph_tier(net, glyph_tier)
@@ -621,12 +768,12 @@ def make_renderer(net_path, compile=False, lam=0.0, keep_bias=0.0, offline=False
             ok, reason = cuda_kernels_compatible(n_glyphs=n_g, version=ver)
             if ok:
                 try:
-                    r = GraphRenderer(net, half=True, compile=compile, lam=lam, keep_bias=keep_bias, copy_net=False)
+                    r = _GraphRenderer(net, half=True, compile=compile, lam=lam, keep_bias=keep_bias, copy_net=False)
                     r.glyph_tier, r.glyph_reason = resolved_tier, tier_reason
                     return r
                 except Exception as exc:
                     print(f"[aniterm] CUDA GraphRenderer init failed ({exc}); using PyTorch GPU fallback.", file=sys.stderr)
-                    net = load_net(net_path, device=dev, offline=offline)
+                    net = _load_net(net_path, device=dev, offline=offline)
                     if glyph_tier is not None:
                         net, resolved_tier, tier_reason = apply_glyph_tier(net, glyph_tier)
             else:
@@ -636,19 +783,46 @@ def make_renderer(net_path, compile=False, lam=0.0, keep_bias=0.0, offline=False
                 "[aniterm] CUDA kernels not built; using optimized PyTorch GPU fallback (run `make cuda` for 200+ fps).",
                 file=sys.stderr,
             )
-        r = TorchRendererAdapter(net, lam=lam, keep_bias=keep_bias, fast_fallback=True)
+        r = _TorchRendererAdapter(net, lam=lam, keep_bias=keep_bias, fast_fallback=True)
         r.glyph_tier, r.glyph_reason = resolved_tier, tier_reason
         return r
 
     if dev == "mps":
-        r = TorchRendererAdapter(net, lam=lam, keep_bias=keep_bias, fast_fallback=True)
+        r = _TorchRendererAdapter(net, lam=lam, keep_bias=keep_bias, fast_fallback=True)
         r.glyph_tier, r.glyph_reason = resolved_tier, tier_reason
         return r
 
     print("[aniterm] no GPU accelerator: rendering on CPU (smaller terminal window improves FPS).", file=sys.stderr)
-    r = CpuRenderer(net, lam=lam, keep_bias=keep_bias, fast_fallback=True)
+    r = _CpuRenderer(net, lam=lam, keep_bias=keep_bias, fast_fallback=True)
     r.glyph_tier, r.glyph_reason = resolved_tier, tier_reason
     return r
+
+
+def make_renderer(net_spec, *, compile=False, lam=0.0, keep_bias=0.0, offline=False, glyph_tier="auto"):
+    """Build the native C/CUDA renderer (zero PyTorch/NumPy), falling back to PyTorch only for `.pt`/`.pth`."""
+    if str(net_spec).lower().endswith((".pt", ".pth")):
+        return _make_torch_renderer(
+            net_spec,
+            compile=compile,
+            lam=lam,
+            keep_bias=keep_bias,
+            offline=offline,
+            glyph_tier=glyph_tier,
+        )
+
+    if compile:
+        print("[aniterm] native C/CUDA engine is already AOT-compiled; ignoring --compile", file=sys.stderr)
+
+    from aniterm.infer import NativeRenderer
+
+    tier = "auto" if glyph_tier is None else glyph_tier
+    kw = {"glyph_tier": tier, "lam": lam, "keep_bias": keep_bias}
+    try:
+        if "offline" in inspect.signature(NativeRenderer.__init__).parameters:
+            kw["offline"] = offline
+    except (TypeError, ValueError):
+        pass
+    return NativeRenderer(net_spec, **kw)
 
 
 def probe(path, headers=None, input_args=None):
@@ -710,8 +884,21 @@ def audio(path, start, duration, *, headers=None):
     )
 
 
+def _quantile(sorted_vals, pct):
+    n = len(sorted_vals)
+    pos = (pct / 100.0) * (n - 1)
+    lo = int(pos)
+    hi = min(lo + 1, n - 1)
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
 def stats(name, samples):
-    q = np.percentile(samples, [25, 50, 75, 99]) if samples else [0] * 4
+    if samples:
+        s = sorted(float(v) for v in samples)
+        q = (_quantile(s, 25), _quantile(s, 50), _quantile(s, 75), _quantile(s, 99))
+    else:
+        q = (0.0, 0.0, 0.0, 0.0)
     return {name: {"median": round(q[1], 3), "iqr": [round(q[0], 3), round(q[2], 3)], "p99": round(q[3], 3)}}
 
 
@@ -729,11 +916,16 @@ def make_diff_writer(fd, rows, cols, top, left, tolerance, perceptual=False, cus
 
 def _half_block_left_half_py(frame_rgb, cells, custom_tables=None, hb_idx=None):
     """Pure-NumPy oracle for live `A` split-screen half-block left half."""
+    import numpy as np
+
     rows, cols = cells.glyph.shape
     mid = cols // 2
     if mid < 1:
         return cells
-    left_rgb = frame_rgb[:, : mid * CELL_W, :]
+    frame_arr = np.asarray(frame_rgb, dtype=np.uint8)
+    if frame_arr.ndim == 1:
+        frame_arr = frame_arr.reshape(rows * CELL_H, cols * CELL_W, 3)
+    left_rgb = frame_arr[:, : mid * CELL_W, :]
     blk = left_rgb.reshape(rows, 2, CELL_H // 2, mid, CELL_W, 3).sum(axis=(2, 4), dtype=np.uint32)
     fg_hb = ((blk[:, 0, :, :] + 18) // 36).astype(np.uint8)
     bg_hb = ((blk[:, 1, :, :] + 18) // 36).astype(np.uint8)
@@ -744,13 +936,22 @@ def _half_block_left_half_py(frame_rgb, cells, custom_tables=None, hb_idx=None):
                 hb_idx = custom_tables.chars.index("▀")
             except ValueError:
                 hb_idx = 0
-    g = cells.glyph.copy()
-    fg = cells.fg.copy()
-    bg = cells.bg.copy()
+    g = np.array(cells.glyph, dtype=np.int64, copy=True)
+    fg = np.array(cells.fg, dtype=np.uint8, copy=True)
+    bg = np.array(cells.bg, dtype=np.uint8, copy=True)
     g[:, :mid] = hb_idx
     fg[:, :mid] = fg_hb
     bg[:, :mid] = bg_hb
     return Cells(g, fg, bg)
+
+
+def _copy_cells_buf(buf, dtype_name):
+    """Copy a cell array (_GridBuf, np.ndarray, or ctypes array) to a contiguous mutable buffer."""
+    np_mod = sys.modules.get("numpy")
+    if np_mod is not None and isinstance(buf, np_mod.ndarray):
+        dt = np_mod.int64 if dtype_name == "int64" else np_mod.uint8
+        return np_mod.array(buf, dtype=dt, copy=True, order="C")
+    return _copy_buf(buf)
 
 
 def _half_block_left_half(frame_rgb, cells, custom_tables=None, hb_idx=None):
@@ -765,18 +966,21 @@ def _half_block_left_half(frame_rgb, cells, custom_tables=None, hb_idx=None):
                 hb_idx = custom_tables.chars.index("▀")
             except ValueError:
                 hb_idx = 0
-    if c_player_available():
-        lib = c_player()
-        if hasattr(lib, "aniterm_half_block_left"):
-            f_c = np.ascontiguousarray(frame_rgb, dtype=np.uint8)
-            g = np.array(cells.glyph, dtype=np.int64, copy=True, order="C")
-            fg = np.array(cells.fg, dtype=np.uint8, copy=True, order="C")
-            bg = np.array(cells.bg, dtype=np.uint8, copy=True, order="C")
-            lib.aniterm_half_block_left(
-                f_c.ctypes.data, int(rows), int(cols), int(hb_idx),
-                g.ctypes.data, fg.ctypes.data, bg.ctypes.data,
-            )
-            return Cells(g, fg, bg)
+    fn = _c_half_block_fn()
+    if fn is not None:
+        f_keep = frame_rgb
+        np_mod = sys.modules.get("numpy")
+        if np_mod is not None and isinstance(f_keep, np_mod.ndarray):
+            if not f_keep.flags.c_contiguous or str(f_keep.dtype) != "uint8":
+                f_keep = np_mod.ascontiguousarray(f_keep, dtype=np_mod.uint8)
+        g = _copy_cells_buf(cells.glyph, "int64")
+        fg = _copy_cells_buf(cells.fg, "uint8")
+        bg = _copy_cells_buf(cells.bg, "uint8")
+        fn(
+            _buf_ptr(f_keep), int(rows), int(cols), int(hb_idx),
+            _buf_ptr(g), _buf_ptr(fg), _buf_ptr(bg),
+        )
+        return Cells(g, fg, bg)
     return _half_block_left_half_py(frame_rgb, cells, custom_tables=custom_tables, hb_idx=hb_idx)
 
 
@@ -884,8 +1088,9 @@ class LatestFrameWriter(threading.Thread):
         """Build atomic ANSI erase sequences for letterbox/pillarbox margins touched by expired/changed overlays."""
         w_top = int(getattr(self.writer, "top", 0) or 0)
         w_left = int(getattr(self.writer, "left", 0) or 0)
-        w_rows = int(getattr(self.writer, "rows", 0) or 0)
-        w_cols = int(getattr(self.writer, "cols", 0) or 0)
+        w_shape = getattr(self.writer, "shape", None)
+        w_rows = int(getattr(self.writer, "rows", 0) or (w_shape[0] if w_shape else 0))
+        w_cols = int(getattr(self.writer, "cols", 0) or (w_shape[1] if w_shape else 0))
         if w_rows <= 0 or w_cols <= 0:
             return b""
         parts = []
@@ -979,7 +1184,7 @@ class LatestFrameWriter(threading.Thread):
                 self.write_ms.append((time.perf_counter() - start) * 1e3)
                 self.written_count += 1
                 prev = getattr(self.writer, "prev", None)
-                shown = Cells(prev[0].copy(), prev[1].copy(), prev[2].copy()) if prev is not None else None
+                shown = Cells(_copy_buf(prev[0]), _copy_buf(prev[1]), _copy_buf(prev[2])) if prev is not None else None
                 with self.ready:
                     if self._epoch == epoch:
                         self.latest_shown = shown
@@ -993,18 +1198,47 @@ class LatestFrameWriter(threading.Thread):
 
 
 def _alloc_staging_pair(renderer, shape):
-    pin = torch.cuda.is_available() and (
+    if hasattr(renderer, "alloc_staging_pair"):
+        return renderer.alloc_staging_pair(shape)
+    _torch = sys.modules.get("torch")
+    if _torch is not None and (
         hasattr(renderer, "graph")
-        or (hasattr(renderer, "net") and next(renderer.net.parameters()).device.type == "cuda")
-    )
-    if pin:
-        return (
-            torch.empty(shape, dtype=torch.uint8).pin_memory(),
-            torch.empty(shape, dtype=torch.uint8).pin_memory(),
+        or hasattr(renderer, "net")
+        or isinstance(getattr(renderer, "staging", None), _torch.Tensor)
+    ):
+        pin = _torch.cuda.is_available() and (
+            hasattr(renderer, "graph")
+            or (hasattr(renderer, "net") and next(renderer.net.parameters()).device.type == "cuda")
         )
-    return (
-        torch.empty(shape, dtype=torch.uint8),
-        torch.empty(shape, dtype=torch.uint8),
+        if pin:
+            return (
+                _torch.empty(shape, dtype=_torch.uint8).pin_memory(),
+                _torch.empty(shape, dtype=_torch.uint8).pin_memory(),
+            )
+        return (
+            _torch.empty(shape, dtype=_torch.uint8),
+            _torch.empty(shape, dtype=_torch.uint8),
+        )
+    h, w, c = shape
+    n = int(h) * int(w) * int(c)
+    return ((ctypes.c_uint8 * n)(), (ctypes.c_uint8 * n)())
+
+
+def _render_staged_accepts_arg(renderer):
+    fn = getattr(renderer, "render_staged", None)
+    if fn is None:
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.VAR_POSITIONAL,
+        )
+        for p in sig.parameters.values()
     )
 
 
@@ -1154,29 +1388,42 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
     if glyph_tier is not None:
         renderer_kw["glyph_tier"] = glyph_tier
     renderer = make_renderer(args.net, **renderer_kw)
-    custom_tables = tables_for_net(getattr(renderer, "net", None))
+    render_staged_takes_arg = _render_staged_accepts_arg(renderer)
+    custom_tables = tables_for_net(getattr(renderer, "net", renderer))
     hb_idx = HALF_BLOCK
     if custom_tables is not None:
         try:
             hb_idx = custom_tables.chars.index("▀")
         except ValueError:
             hb_idx = 0
-    masks_np_cache = [None]
+    masks_bytes_cache = [None]
 
-    def _get_masks_np():
-        if masks_np_cache[0] is None:
-            masks_np_cache[0] = (
-                renderer.net.masks.detach().float().cpu().numpy().reshape(-1, CELL_H, CELL_W)
-                if hasattr(renderer, "net") and hasattr(renderer.net, "masks")
-                else ALPHA_MASKS
-            )
-        return masks_np_cache[0]
+    def _get_masks_bytes():
+        if masks_bytes_cache[0] is None:
+            src = getattr(renderer, "net", renderer)
+            m = getattr(src, "masks", None)
+            if m is None:
+                masks_bytes_cache[0] = ALPHA_MASKS_F32_BYTES
+            elif hasattr(m, "detach"):
+                masks_bytes_cache[0] = m.detach().float().cpu().numpy().reshape(-1, CELL_H, CELL_W)
+            else:
+                masks_bytes_cache[0] = m
+        return masks_bytes_cache[0]
+
+    warmed_once = [False]
 
     def _warmup_renderer(h_px, w_px):
-        nonlocal renderer
+        nonlocal renderer, render_staged_takes_arg
+        if not warmed_once[0] and str(getattr(renderer, "backend", "")).startswith("cuda"):
+            if not quiet:
+                print("[aniterm] warming GPU kernels...", file=sys.stderr, flush=True)
+        warmed_once[0] = True
         try:
-            renderer.staging_buffer((h_px, w_px, 3))
-            renderer.render_staged()
+            buf = renderer.staging_buffer((h_px, w_px, 3))
+            if render_staged_takes_arg:
+                renderer.render_staged(buf)
+            else:
+                renderer.render_staged()
             renderer.reset()
         except RuntimeError as exc:
             if hasattr(renderer, "graph") and hasattr(renderer, "net"):
@@ -1189,17 +1436,25 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                 renderer.graphs = None
                 renderer.graph = None
                 renderer.buf = None
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                renderer = TorchRendererAdapter(net_ref, lam=lam, keep_bias=keep_bias)
+                _torch = sys.modules.get("torch")
+                if _torch is not None and _torch.cuda.is_available():
+                    _torch.cuda.empty_cache()
+                _TorchRendererAdapter = getattr(sys.modules[__name__], "TorchRendererAdapter")
+                renderer = _TorchRendererAdapter(net_ref, lam=lam, keep_bias=keep_bias)
                 renderer.glyph_tier = prev_tier
+                render_staged_takes_arg = _render_staged_accepts_arg(renderer)
                 renderer.staging_buffer((h_px, w_px, 3))
                 renderer.render_staged()
                 renderer.reset()
             else:
                 raise
 
-    _warmup_renderer(height, width)
+    try:
+        _warmup_renderer(height, width)
+    except BaseException:
+        if hasattr(renderer, "close"):
+            renderer.close()
+        raise
 
     fd = sys.stdout.fileno()
     term_size = shutil.get_terminal_size((cols, rows))
@@ -1323,8 +1578,8 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
         reader = DecoderReader(
             video.stdout.fileno(),
             frame_bytes,
-            staging_pair[0].data_ptr(),
-            staging_pair[1].data_ptr(),
+            staging_pair[0],
+            staging_pair[1],
             drop_old=drop_old_flag,
         )
 
@@ -1581,7 +1836,7 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                     saved_path = None
                     for cand in candidates:
                         try:
-                            save_snapshot(last_cells, cand, masks=_get_masks_np(), custom_tables=custom_tables)
+                            save_snapshot(last_cells, cand, masks=_get_masks_bytes(), custom_tables=custom_tables)
                             saved_path = cand
                             break
                         except Exception:
@@ -1719,6 +1974,7 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                     audio_player.set_paused(False)
                 too_small = False
                 if (new_rows, new_cols) != (rows, cols) and source.seekable:
+                    last_cells = None
                     cur_elapsed = active_play_s + ((time.perf_counter() - play_chunk_start) if play_chunk_start is not None else 0.0)
                     total_written_sizes.extend(output.sizes)
                     total_write_ms.extend(output.write_ms)
@@ -1886,39 +2142,44 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
             elif paused:
                 step_once = False
 
+            if (winch_pending and time.perf_counter() >= winch_deadline) or tstp_pending:
+                continue
+
             cur_done_seq = output._done_seq
             if not sync_shown and output.latest_shown is not None and cur_done_seq != last_synced_seq and hasattr(renderer, "sync_shown"):
                 renderer.sync_shown(output.latest_shown)
                 last_synced_seq = cur_done_seq
 
-            frame_tensor = staging_pair[slot]
+            frame_buf = staging_pair[slot]
             if (winch_pending and time.perf_counter() >= winch_deadline) or tstp_pending:
                 continue
 
             t0 = time.perf_counter()
-            if hasattr(renderer, "graph"):
+            if render_staged_takes_arg:
                 # Zero-copy pinned H2D directly from staging_pair[slot] (eliminates 5 MB/frame CPU memcpy!).
-                cells = renderer.render_staged(frame_tensor)
+                cells = renderer.render_staged(frame_buf)
             else:
-                renderer.staging = frame_tensor
+                renderer.staging = frame_buf
                 cells = renderer.render_staged()
             render_ms.append((time.perf_counter() - t0) * 1e3)
             rendered += 1
 
             if ab_mode:
-                cells = _half_block_left_half(frame_tensor.numpy(), cells, custom_tables=custom_tables, hb_idx=hb_idx)
+                cells = _half_block_left_half(frame_buf, cells, custom_tables=custom_tables, hb_idx=hb_idx)
             last_cells = cells
 
             if sync_shown:
                 shown = output.submit_sync(cells)
                 if shown is not None and hasattr(renderer, "sync_shown"):
-                    renderer.sync_shown(shown)
+                    if not ((winch_pending and time.perf_counter() >= winch_deadline) or tstp_pending):
+                        renderer.sync_shown(shown)
             else:
                 output.submit(cells)
     except KeyboardInterrupt:
         user_quit = True
     finally:
         # Terminal restoration & child reaping MUST always complete even on BrokenPipeError.
+        glyph_tier_out = getattr(renderer, "glyph_tier", "full")
         try:
             _cancel_sub_demux()
             if video is not None and video.poll() is None:
@@ -1929,6 +2190,13 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                 total_reader_dropped += reader.stats().frames_dropped
                 reader.close()
             output.close()
+            last_cells = None
+            if hasattr(renderer, "close"):
+                renderer.close()
+            if hasattr(renderer, "graphs"):
+                renderer.graphs = None
+                renderer.graph = None
+                renderer.buf = None
         finally:
             key_reader.__exit__(None, None, None)
             try:
@@ -1960,17 +2228,13 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
     total_write_ms.extend(output.write_ms)
     total_written_count += output.written_count
     total_superseded += output.superseded
-    glyph_tier_out = getattr(renderer, "glyph_tier", "full")
-    # Explicitly release GPU buffers/graph pools between playlist items so VRAM stays flat across all renderers.
-    if hasattr(renderer, "graphs"):
-        renderer.graphs = None
-        renderer.graph = None
-        renderer.buf = None
     del renderer
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    elif hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache") and torch.backends.mps.is_available():
-        torch.mps.empty_cache()
+    _torch = sys.modules.get("torch")
+    if _torch is not None:
+        if _torch.cuda.is_available():
+            _torch.cuda.empty_cache()
+        elif hasattr(_torch, "mps") and hasattr(_torch.mps, "empty_cache") and _torch.backends.mps.is_available():
+            _torch.mps.empty_cache()
 
     if save_history and source.seekable and rendered > 0 and not source.headers:
         save_watch_position(source.video_url, media_pos_s, duration_s=duration_s, title=source.title)

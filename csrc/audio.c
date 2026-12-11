@@ -5,8 +5,13 @@
  * and seqlock sub-period CLOCK_MONOTONIC A/V clock interpolation.
  */
 
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
+#endif
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #endif
 
 #define MINIAUDIO_IMPLEMENTATION
@@ -29,18 +34,25 @@
 #include "third_party/miniaudio.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <math.h>
-#include <poll.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(_WIN32)
+#define ANITERM_EXPORT __declspec(dllexport)
+#elif defined(__GNUC__) || defined(__clang__)
 #define ANITERM_EXPORT __attribute__((visibility("default")))
 #else
 #define ANITERM_EXPORT
@@ -79,17 +91,34 @@ typedef struct aniterm_audio {
     _Atomic int eof;
     _Atomic int pipe_fd;
 
+#ifdef _WIN32
+    HANDLE wake_event;
+    HANDLE reader;
+    int reader_started;
+#else
     int wake_pipe[2];
     pthread_t reader;
     int reader_started;
+#endif
 } aniterm_audio;
 
 static int64_t audio_monotonic_ns(void) {
+#ifdef _WIN32
+    LARGE_INTEGER freq, ctr;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&ctr);
+    if (freq.QuadPart <= 0) return 0;
+    int64_t sec = ctr.QuadPart / freq.QuadPart;
+    int64_t rem = ctr.QuadPart % freq.QuadPart;
+    return sec * 1000000000LL + (rem * 1000000000LL) / freq.QuadPart;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+#endif
 }
 
+#ifndef _WIN32
 static void audio_set_nonblock(int fd) {
     if (fd < 0) return;
     int flags = fcntl(fd, F_GETFL, 0);
@@ -116,6 +145,7 @@ static void audio_wake_drain(int read_fd) {
         break;
     }
 }
+#endif
 
 static void audio_data_callback(ma_device *pDevice, void *pOutput, const void *pInput, ma_uint32 frameCount) {
     (void)pInput;
@@ -202,6 +232,79 @@ static void audio_data_callback(ma_device *pDevice, void *pOutput, const void *p
     }
 }
 
+#ifdef _WIN32
+static DWORD WINAPI audio_reader_thread(LPVOID arg) {
+    aniterm_audio *a = (aniterm_audio *)arg;
+    float chunk[4096 * AUDIO_CHANNELS];
+    size_t carry = 0;
+    uint8_t carry_bytes[8];
+    const size_t frame_sz = AUDIO_CHANNELS * sizeof(float);
+
+    while (!atomic_load_explicit(&a->stop, memory_order_acquire)) {
+        int fd = atomic_load_explicit(&a->pipe_fd, memory_order_acquire);
+        if (fd < 0) {
+            WaitForSingleObject(a->wake_event, 50);
+            continue;
+        }
+        intptr_t osfh = _get_osfhandle(fd);
+        if (osfh == -1) {
+            atomic_store_explicit(&a->eof, 1, memory_order_release);
+            break;
+        }
+        HANDLE hPipe = (HANDLE)osfh;
+
+        uint64_t w = atomic_load_explicit(&a->write_pos, memory_order_relaxed);
+        uint64_t r = atomic_load_explicit(&a->read_pos, memory_order_acquire);
+        uint64_t space = RING_FRAMES - (w - r);
+        /* Wait until ring has >= 25% headroom (~680 ms) or wake_event signals stop. */
+        if (space < (RING_FRAMES / 4) && space < 4096) {
+            WaitForSingleObject(a->wake_event, 40);
+            continue;
+        }
+        uint64_t want_frames = space < 4096 ? space : 4096;
+        size_t want_bytes = (size_t)want_frames * frame_sz;
+        if (want_bytes > sizeof(chunk)) want_bytes = sizeof(chunk);
+        if (carry >= want_bytes) carry = 0;
+        uint8_t *dst = (uint8_t *)chunk;
+        if (carry > 0) {
+            memcpy(dst, carry_bytes, carry);
+        }
+        DWORD to_read = (DWORD)(want_bytes - carry);
+        DWORD n_read = 0;
+        BOOL ok = ReadFile(hPipe, dst + carry, to_read, &n_read, NULL);
+        if (!ok) {
+            DWORD err = GetLastError();
+            if (err == ERROR_OPERATION_ABORTED && atomic_load_explicit(&a->stop, memory_order_acquire)) {
+                break;
+            }
+            atomic_store_explicit(&a->eof, 1, memory_order_release);
+            break;
+        }
+        if (n_read == 0) {
+            atomic_store_explicit(&a->eof, 1, memory_order_release);
+            break;
+        }
+        size_t total = carry + (size_t)n_read;
+        size_t got_frames = total / frame_sz;
+        carry = total % frame_sz;
+        if (carry > 0) {
+            memcpy(carry_bytes, dst + got_frames * frame_sz, carry);
+        }
+        if (got_frames > 0) {
+            size_t pos = (size_t)(w & RING_MASK);
+            size_t first = got_frames;
+            if (pos + first > RING_FRAMES) first = RING_FRAMES - pos;
+            size_t second = got_frames - first;
+            memcpy(a->ring + pos * AUDIO_CHANNELS, chunk, first * frame_sz);
+            if (second > 0) {
+                memcpy(a->ring, chunk + first * AUDIO_CHANNELS, second * frame_sz);
+            }
+            atomic_store_explicit(&a->write_pos, w + got_frames, memory_order_release);
+        }
+    }
+    return 0;
+}
+#else
 static void *audio_reader_thread(void *arg) {
     aniterm_audio *a = (aniterm_audio *)arg;
     float chunk[4096 * AUDIO_CHANNELS];
@@ -287,17 +390,28 @@ static void *audio_reader_thread(void *arg) {
     }
     return NULL;
 }
+#endif
 
 ANITERM_EXPORT aniterm_audio *aniterm_audio_create(int pipe_fd, int period_ms, int volume_pct, int muted) {
     aniterm_audio *a = (aniterm_audio *)calloc(1, sizeof(aniterm_audio));
     if (!a) return NULL;
+#ifndef _WIN32
     a->wake_pipe[0] = -1;
     a->wake_pipe[1] = -1;
+#endif
     a->ring = (float *)calloc((size_t)RING_FRAMES * AUDIO_CHANNELS, sizeof(float));
     if (!a->ring) {
         free(a);
         return NULL;
     }
+#ifdef _WIN32
+    a->wake_event = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (!a->wake_event) {
+        free(a->ring);
+        free(a);
+        return NULL;
+    }
+#else
     if (pipe(a->wake_pipe) != 0) {
         free(a->ring);
         free(a);
@@ -306,6 +420,7 @@ ANITERM_EXPORT aniterm_audio *aniterm_audio_create(int pipe_fd, int period_ms, i
     audio_set_nonblock(a->wake_pipe[0]);
     audio_set_nonblock(a->wake_pipe[1]);
     audio_set_nonblock(pipe_fd);
+#endif
 
     atomic_init(&a->write_pos, 0);
     atomic_init(&a->read_pos, 0);
@@ -337,8 +452,12 @@ ANITERM_EXPORT aniterm_audio *aniterm_audio_create(int pipe_fd, int period_ms, i
     }
 
     if (ma_device_init(NULL, &cfg, &a->device) != MA_SUCCESS) {
+#ifdef _WIN32
+        CloseHandle(a->wake_event);
+#else
         close(a->wake_pipe[0]);
         close(a->wake_pipe[1]);
+#endif
         free(a->ring);
         free(a);
         return NULL;
@@ -349,6 +468,16 @@ ANITERM_EXPORT aniterm_audio *aniterm_audio_create(int pipe_fd, int period_ms, i
     }
 
     /* Spawn reader BEFORE starting device so the ring begins filling immediately. */
+#ifdef _WIN32
+    a->reader = CreateThread(NULL, 0, audio_reader_thread, a, 0, NULL);
+    if (!a->reader) {
+        ma_device_uninit(&a->device);
+        CloseHandle(a->wake_event);
+        free(a->ring);
+        free(a);
+        return NULL;
+    }
+#else
     if (pthread_create(&a->reader, NULL, audio_reader_thread, a) != 0) {
         ma_device_uninit(&a->device);
         close(a->wake_pipe[0]);
@@ -357,15 +486,28 @@ ANITERM_EXPORT aniterm_audio *aniterm_audio_create(int pipe_fd, int period_ms, i
         free(a);
         return NULL;
     }
+#endif
     a->reader_started = 1;
 
     if (ma_device_start(&a->device) != MA_SUCCESS) {
         atomic_store_explicit(&a->stop, 1, memory_order_release);
+#ifdef _WIN32
+        SetEvent(a->wake_event);
+        while (WaitForSingleObject(a->reader, 10) == WAIT_TIMEOUT) {
+            CancelSynchronousIo(a->reader);
+        }
+        CloseHandle(a->reader);
+        a->reader = NULL;
+        a->reader_started = 0;
+        ma_device_uninit(&a->device);
+        CloseHandle(a->wake_event);
+#else
         audio_wake_signal(a->wake_pipe[1]);
         pthread_join(a->reader, NULL);
         ma_device_uninit(&a->device);
         close(a->wake_pipe[0]);
         close(a->wake_pipe[1]);
+#endif
         free(a->ring);
         free(a);
         return NULL;
@@ -428,17 +570,38 @@ ANITERM_EXPORT double aniterm_audio_played_seconds(aniterm_audio *a) {
 ANITERM_EXPORT void aniterm_audio_close(aniterm_audio *a) {
     if (!a) return;
     atomic_store_explicit(&a->stop, 1, memory_order_release);
+#ifdef _WIN32
+    if (a->wake_event) SetEvent(a->wake_event);
+#else
     audio_wake_signal(a->wake_pipe[1]);
+#endif
     if (a->device_init) {
         ma_device_uninit(&a->device);
         a->device_init = 0;
     }
     if (a->reader_started) {
+#ifdef _WIN32
+        if (a->reader) {
+            while (WaitForSingleObject(a->reader, 10) == WAIT_TIMEOUT) {
+                CancelSynchronousIo(a->reader);
+            }
+            CloseHandle(a->reader);
+            a->reader = NULL;
+        }
+#else
         pthread_join(a->reader, NULL);
+#endif
         a->reader_started = 0;
     }
+#ifdef _WIN32
+    if (a->wake_event) {
+        CloseHandle(a->wake_event);
+        a->wake_event = NULL;
+    }
+#else
     if (a->wake_pipe[0] >= 0) close(a->wake_pipe[0]);
     if (a->wake_pipe[1] >= 0) close(a->wake_pipe[1]);
+#endif
     free(a->ring);
     free(a);
 }

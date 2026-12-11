@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aniterm-cli"
-version = "0.4.1"
-description = "Watch anime in your terminal at 222+ fps using pure UTF-8 text — neural glyph selection (PyTorch + RL), CUDA Tensor-Core kernels, native UTF-8 subtitles, and a C audio/ANSI engine."
+version = "0.5.0"
+description = "Watch anime in your terminal at 222+ fps using pure UTF-8 text — zero-PyTorch native C/CUDA/Accelerate neural glyph engine, native UTF-8 subtitles, and C audio/ANSI."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
-keywords = ["terminal", "anime", "pytorch", "cuda", "mps", "ansi", "neural-rendering", "reinforcement-learning"]
+keywords = ["terminal", "anime", "cuda", "accelerate", "ansi", "neural-rendering", "reinforcement-learning", "cli"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
@@ -23,35 +23,29 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "numpy",
-    "torch",
-    "safetensors",
-    "pysubs2",
-    "wcwidth",
     "yt-dlp",
+    "wcwidth",
+    "pysubs2",
 ]
 
 [project.optional-dependencies]
-stream = [
-    "yt-dlp",
-]
-export = []
-full = [
-    "yt-dlp",
+train = [
+    "torch",
+    "numpy",
+    "opencv-python-headless",
+    "lpips",
 ]
 eval = [
+    "aniterm-cli[train]",
     "pillow",
     "opencv-python-headless",
     "lpips",
     "pyte",
+    "fonttools",
 ]
 dev = [
+    "aniterm-cli[eval]",
     "pytest",
-    "fonttools",
-    "pillow",
-    "opencv-python-headless",
-    "lpips",
-    "pyte",
 ]
 
 [project.urls]
@@ -62,6 +56,7 @@ Releases = "https://github.com/cheese-cakee/aniterm/releases"
 
 [project.scripts]
 aniterm = "aniterm.cli:main"
+aniterm-cli = "aniterm.cli:main"
 aniterm-mpv = "aniterm.cli:main_mpv"
 aniterm-weights = "aniterm.weights:main"
 
@@ -71,15 +66,20 @@ packages = ["aniterm"]
 [tool.setuptools.package-data]
 aniterm = [
     "mosaic_masks.npz",
-    "_ansi.so",
-    "_ansi.dylib",
-    "_ansi.dll",
-    "_player.so",
-    "_player.dylib",
+    "_core.so",
+    "_core.dylib",
+    "_core.dll",
     "_audio.so",
     "_audio.dylib",
-    "_glyph_kernels.so",
-    "_features_tc.so",
+    "_audio.dll",
+    "_infer_cuda.so",
+    "_infer_cuda.dll",
+]
+
+[tool.setuptools.exclude-package-data]
+aniterm = [
+    "ab.py",
+    "harness.py",
 ]
 
 [tool.pytest.ini_options]

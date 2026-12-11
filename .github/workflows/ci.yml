@@ -6,6 +6,39 @@ on:
   pull_request:
 
 jobs:
+  zero-deps-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system deps & build native CPU libraries
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc ffmpeg
+          make cpu
+
+      - name: Verify zero-torch / zero-numpy runtime CLI & test_zero_deps.py
+        run: |
+          python -m venv /tmp/zero-deps
+          /tmp/zero-deps/bin/pip install --upgrade pip
+          /tmp/zero-deps/bin/pip install --no-deps . yt-dlp wcwidth pysubs2
+          /tmp/zero-deps/bin/python - <<'PY'
+          import importlib.util
+          for mod in ("torch", "numpy", "safetensors", "PIL"):
+              assert importlib.util.find_spec(mod) is None, f"{mod} must not be installed in zero-deps venv"
+          print("Zero-deps venv verified (no torch/numpy/safetensors/PIL)")
+          PY
+          /tmp/zero-deps/bin/aniterm --version
+          /tmp/zero-deps/bin/aniterm --help > /dev/null
+          COLORTERM=truecolor TERM=xterm-256color ANITERM_GLYPHS=full /tmp/zero-deps/bin/aniterm doctor --no-swatch
+          /tmp/zero-deps/bin/aniterm setup --help > /dev/null
+          /tmp/zero-deps/bin/aniterm bench --help > /dev/null
+          /tmp/zero-deps/bin/pip install pytest
+          /tmp/zero-deps/bin/pytest -q tests/test_zero_deps.py
+
   linux-cpu-and-packaging:
     runs-on: ubuntu-latest
     steps:
@@ -23,20 +56,21 @@ jobs:
           python -m pip install --upgrade pip
           pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
           pip install --no-deps -e .
-          pip install pytest fonttools pillow opencv-python-headless lpips pyte safetensors pysubs2 wcwidth
+          pip install pytest fonttools pillow opencv-python-headless lpips pyte safetensors pysubs2 wcwidth yt-dlp
 
-      - name: Build C extensions (ansi, player, audio) & run test suite
+      - name: Build native C libraries (_core, _audio) & run test suite
         run: |
           make cpu
           pytest -q
 
-      - name: Verify wheel includes mosaic_masks.npz and C libraries
+      - name: Verify wheel includes mosaic_masks.npz and native C libraries (and excludes ab/harness)
         run: |
           pip install --no-deps --no-build-isolation --target /tmp/wheel-pkg .
           test -f /tmp/wheel-pkg/aniterm/mosaic_masks.npz
-          test -f /tmp/wheel-pkg/aniterm/_ansi.so
-          test -f /tmp/wheel-pkg/aniterm/_player.so
+          test -f /tmp/wheel-pkg/aniterm/_core.so
           test -f /tmp/wheel-pkg/aniterm/_audio.so
+          test ! -f /tmp/wheel-pkg/aniterm/ab.py
+          test ! -f /tmp/wheel-pkg/aniterm/harness.py
           PYTHONPATH=/tmp/wheel-pkg python -c "import aniterm, aniterm.glyphs as g; assert len(g.CHARS) == 739; print('wheel ok:', aniterm.__version__, len(g.CHARS))"
 
   macos-arm64-build:
@@ -48,17 +82,21 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build macOS ARM64 C extensions (ansi, player, CoreAudio miniaudio)
+      - name: Build macOS ARM64 native libraries (_core Accelerate, _audio CoreAudio)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           make cpu
-          test -f aniterm/_ansi.dylib
-          test -f aniterm/_player.dylib
+          test -f aniterm/_core.dylib
           test -f aniterm/_audio.dylib
 
-      - name: Smoke-test C libraries & zero-torch CLI on macOS
+      - name: Smoke-test native C libraries & zero-torch/zero-numpy CLI on macOS
         run: |
           python -m pip install --upgrade pip
           pip install --no-deps -e .
-          pip install numpy safetensors pysubs2 wcwidth
-          python -c "from aniterm.ansi import c_encoder_available; from aniterm.audio import c_audio_available; assert c_encoder_available() and c_audio_available(); print('macos C libs ok')"
+          pip install yt-dlp wcwidth pysubs2
+          python -c "import ctypes, pathlib, aniterm; pkg = pathlib.Path(aniterm.__file__).parent; [ctypes.CDLL(str(pkg / f)) for f in ('_core.dylib', '_audio.dylib')]; print('macos native libs ok')"
+          aniterm --version
           aniterm --help > /dev/null
+          COLORTERM=truecolor TERM=xterm-256color ANITERM_GLYPHS=full aniterm doctor --no-swatch --json > /tmp/mac_doc.json || true
+          python -c "import json; d = json.load(open('/tmp/mac_doc.json')); by = {c['check']: c['status'] for c in d['checks']}; assert by['c_libs'] == 'ok' and by['cuda'] == 'ok' and by['python'] == 'ok', d; print('macos doctor core checks ok')"

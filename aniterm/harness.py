@@ -5,11 +5,13 @@ Usage: python -m aniterm.harness clips.json --out runs/NAME [--only CLIP ...] [-
 
 import argparse
 import json
+import subprocess
 from pathlib import Path
 
 import cv2
 import numpy as np
 
+from aniterm.ab import read_frames
 from aniterm.ansi import tables_for_net, to_ansi_diff_bytes
 from aniterm.baselines import (
     EmaExactRenderer,
@@ -39,7 +41,55 @@ from aniterm.metrics import (
     warped_temporal_error,
 )
 from aniterm.net import NetRenderer, load_net
-from aniterm.video import VideoWriter, read_frames
+from aniterm.sources import ffmpeg_input_spec
+
+
+class VideoWriter:
+    """Lossless-ish H.264 writer; 4:4:4 chroma keeps single-pixel glyph edges intact."""
+
+    def __init__(self, path, width, height, fps):
+        cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+               "-s", f"{width}x{height}", "-r", str(fps), "-i", "-",
+               "-c:v", "libx264", "-crf", "10", "-pix_fmt", "yuv444p",
+               "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+               ffmpeg_input_spec(path)]
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        self._closed = False
+
+    def write(self, frame):
+        self.proc.stdin.write(np.ascontiguousarray(frame).tobytes())
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+        except OSError:
+            pass
+        if self.proc.wait():
+            raise RuntimeError("ffmpeg failed writing video")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if not self._closed:
+            self._closed = True
+            try:
+                if self.proc.stdin:
+                    self.proc.stdin.close()
+            except OSError:
+                pass
+            if exc_type is not None:
+                if self.proc.poll() is None:
+                    self.proc.kill()
+                self.proc.wait()
+            else:
+                if self.proc.wait():
+                    raise RuntimeError("ffmpeg failed writing video")
+        return False
 
 ROWS, COLS = 45, 160
 WIDTH, HEIGHT = COLS * CELL_W, ROWS * CELL_H

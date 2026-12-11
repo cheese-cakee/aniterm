@@ -1,6 +1,6 @@
 """Zero-dependency shared constants for ultra-fast CLI startup (<25 ms for --version/--help)."""
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 GLYPH_TIER_NAMES = ("auto", "full", "octants", "sextants", "blocks")
 

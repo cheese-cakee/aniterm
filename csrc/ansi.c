@@ -419,7 +419,7 @@ static inline void scan_cell_scalar(size_t i, int c, const int64_t *glyph, const
     }
 }
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 /* Whole-function AVX2 Pass 1 scanner: proves 4 cells unchanged per iteration using the exact L-inf
  * sufficient condition max(|dr|,|dg|,|db|) <= tol (valid for both L-inf and redmean since 2303 < 2304). */
 __attribute__((target("avx2")))
@@ -610,7 +610,7 @@ ANITERM_EXPORT size_t aniterm_ansi_diff(const int64_t *glyph, const uint8_t *fg,
     for (int r = 0; r < rows; r++) {
         size_t row_off = (size_t)r * (size_t)cols;
         int m;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
         if (g_has_avx2) {
             m = scan_row_avx2(row_off, cols, total, glyph, fg, bg, prev_glyph, prev_fg, prev_bg,
                               tolerance, perceptual, rthresh, can_canon, glyph_comp, glyph_shows,
@@ -1302,4 +1302,188 @@ ANITERM_EXPORT int aniterm_parse_ansi(const char *text, size_t len, int rows, in
         pos += (size_t)clen;
     }
     return 0;
+}
+
+/* Zero-allocation C port of aniterm.demo.generate_demo_frame (uint8 RGB24, 0 temp buffers):
+ * twilight sky gradient + moving glowing sun + 3 rotating cyan katana blades with dark outline
+ * + 2 cel-shaded mountain silhouettes. */
+ANITERM_EXPORT void aniterm_generate_demo_frame(int frame_idx, int height, int width, float fps, uint8_t *out_rgb) {
+    if (!out_rgb || height <= 0 || width <= 0) return;
+    const double fps_d = (fps > 0.0f) ? (double)fps : 24.0;
+    const double t = (double)frame_idx / fps_d;
+    const double aspect = (double)width / (height > 1 ? (double)height : 1.0);
+    const double pi = 3.14159265358979323846;
+
+    const float sun_x = (float)(0.25 * sin(t * 0.6));
+    const float sun_y = (float)(0.08 + 0.06 * cos(t * 0.5));
+    const double ang = t * 1.15;
+    const float ca = (float)cos(ang);
+    const float sa = (float)sin(ang);
+    float ca2[3], sa2[3];
+    for (int k = 0; k < 3; k++) {
+        double a = (double)k * (pi / 3.0);
+        ca2[k] = (float)cos(a);
+        sa2[k] = (float)sin(a);
+    }
+
+    const float t_m1a = (float)(t * 0.45);
+    const float t_m1b = (float)(t * 0.3);
+    const float t_m2a = (float)(t * 0.9);
+    const float t_m2b = (float)(t * 0.5);
+
+    const double inv_hm1 = (height > 1) ? (2.0 / (double)(height - 1)) : 0.0;
+    const double inv_wm1 = (width > 1) ? ((2.0 * aspect) / (double)(width - 1)) : 0.0;
+
+    for (int yi = 0; yi < height; yi++) {
+        const float y = (height > 1) ? (float)(-1.0 + (double)yi * inv_hm1) : -1.0f;
+        float sky_t = (y + 1.0f) * 0.5f;
+        if (sky_t < 0.0f) sky_t = 0.0f;
+        else if (sky_t > 1.0f) sky_t = 1.0f;
+
+        float sr, sg, sb;
+        if (sky_t < 0.58f) {
+            float u = sky_t / 0.58f;
+            sr = 14.0f + (185.0f - 14.0f) * u;
+            sg = 20.0f + (56.0f - 20.0f) * u;
+            sb = 48.0f + (102.0f - 48.0f) * u;
+        } else {
+            float u = (sky_t - 0.58f) / 0.42f;
+            sr = 185.0f + (255.0f - 185.0f) * u;
+            sg = 56.0f + (168.0f - 56.0f) * u;
+            sb = 102.0f + (76.0f - 102.0f) * u;
+        }
+
+        const float dy = y - sun_y;
+        const float dy2 = dy * dy;
+        const float neg_dy_sa = -dy * sa;
+        const float dy_ca = dy * ca;
+        uint8_t *row_out = out_rgb + (size_t)yi * (size_t)width * 3u;
+
+        for (int xi = 0; xi < width; xi++) {
+            const float x = (width > 1) ? (float)(-aspect + (double)xi * inv_wm1) : (float)(-aspect);
+            const float dx = x - sun_x;
+            const float r2 = dx * dx + dy2;
+            const float halo = expf(-r2 * 4.5f);
+
+            float pr = sr + halo * 120.0f;
+            float pg = sg + halo * 75.0f;
+            float pb = sb + halo * 40.0f;
+            if (pr > 255.0f) pr = 255.0f; else if (pr < 0.0f) pr = 0.0f;
+            if (pg > 255.0f) pg = 255.0f; else if (pg < 0.0f) pg = 0.0f;
+            if (pb > 255.0f) pb = 255.0f; else if (pb < 0.0f) pb = 0.0f;
+
+            if (r2 < 0.075f) {
+                pr = 255.0f; pg = 244.0f; pb = 214.0f;
+            } else if (r2 < 0.095f) {
+                pr = 255.0f; pg = 210.0f; pb = 130.0f;
+            }
+
+            const float rx = dx * ca + neg_dy_sa;
+            const float ry = dx * sa + dy_ca;
+            for (int k = 0; k < 3; k++) {
+                float d = fabsf(rx * ca2[k] + ry * sa2[k]);
+                float along = rx * (-sa2[k]) + ry * ca2[k];
+                if (d < 0.032f && along > 0.14f && along < 1.35f) {
+                    pr = 56.0f; pg = 215.0f; pb = 255.0f;
+                } else if (d >= 0.032f && d < 0.048f && along > 0.13f && along < 1.36f) {
+                    pr = 12.0f; pg = 18.0f; pb = 34.0f;
+                }
+            }
+
+            const float m1 = 0.42f + 0.18f * sinf(x * 2.1f + t_m1a) + 0.07f * cosf(x * 5.2f - t_m1b);
+            if (y > m1) {
+                pr = 24.0f; pg = 22.0f; pb = 44.0f;
+            }
+            if (y > m1 - 0.025f && y <= m1 + 0.015f) {
+                pr = 255.0f; pg = 122.0f; pb = 69.0f;
+            }
+
+            const float m2 = 0.64f + 0.12f * cosf(x * 3.0f - t_m2a) + 0.05f * sinf(x * 7.5f + t_m2b);
+            if (y > m2) {
+                pr = 10.0f; pg = 12.0f; pb = 24.0f;
+            }
+            if (y > m2 - 0.022f && y <= m2 + 0.012f) {
+                pr = 10.0f; pg = 10.0f; pb = 18.0f;
+            }
+
+            if (pr < 0.0f) pr = 0.0f; else if (pr > 255.0f) pr = 255.0f;
+            if (pg < 0.0f) pg = 0.0f; else if (pg > 255.0f) pg = 255.0f;
+            if (pb < 0.0f) pb = 0.0f; else if (pb > 255.0f) pb = 255.0f;
+            row_out[xi * 3 + 0] = (uint8_t)pr;
+            row_out[xi * 3 + 1] = (uint8_t)pg;
+            row_out[xi * 3 + 2] = (uint8_t)pb;
+        }
+    }
+}
+
+/* Fast integer C kernel for A/B split-screen left-half half-block ('▀', 6x6 upper/lower average).
+ * Mutates caller-owned copies of glyph (int64), fg (uint8[R*C*3]), bg (uint8[R*C*3]) for cols [0, cols/2). */
+ANITERM_EXPORT void aniterm_half_block_left(const uint8_t *frame_rgb, int rows, int cols, int64_t hb_idx,
+                                            int64_t *glyph, uint8_t *fg, uint8_t *bg) {
+    if (!frame_rgb || !glyph || !fg || !bg || rows <= 0 || cols < 2) return;
+    const int mid = cols / 2;
+    const int stride_px = cols * 6;
+    const int stride_b = stride_px * 3;
+    for (int r = 0; r < rows; r++) {
+        const uint8_t *row_top = frame_rgb + (size_t)r * 12 * (size_t)stride_b;
+        const uint8_t *row_bot = row_top + (size_t)6 * (size_t)stride_b;
+        int64_t *g_row = glyph + (size_t)r * (size_t)cols;
+        uint8_t *f_row = fg + (size_t)r * (size_t)cols * 3;
+        uint8_t *b_row = bg + (size_t)r * (size_t)cols * 3;
+        for (int c = 0; c < mid; c++) {
+            uint32_t tr = 0, tg = 0, tb = 0;
+            uint32_t br = 0, bg_s = 0, bb = 0;
+            const uint8_t *pt = row_top + (size_t)c * 18;
+            const uint8_t *pb = row_bot + (size_t)c * 18;
+            for (int y = 0; y < 6; y++) {
+                const uint8_t *lt = pt + (size_t)y * (size_t)stride_b;
+                const uint8_t *lb = pb + (size_t)y * (size_t)stride_b;
+                for (int x = 0; x < 18; x += 3) {
+                    tr += lt[x];     tg += lt[x + 1]; tb += lt[x + 2];
+                    br += lb[x];     bg_s += lb[x + 1]; bb += lb[x + 2];
+                }
+            }
+            g_row[c] = hb_idx;
+            f_row[c * 3 + 0] = (uint8_t)((tr + 18u) / 36u);
+            f_row[c * 3 + 1] = (uint8_t)((tg + 18u) / 36u);
+            f_row[c * 3 + 2] = (uint8_t)((tb + 18u) / 36u);
+            b_row[c * 3 + 0] = (uint8_t)((br + 18u) / 36u);
+            b_row[c * 3 + 1] = (uint8_t)((bg_s + 18u) / 36u);
+            b_row[c * 3 + 2] = (uint8_t)((bb + 18u) / 36u);
+        }
+    }
+}
+
+/* Sets prev_glyph[r*cols .. (r+1)*cols - 1] = -1 for each valid row index r in row_indices[0..n_rows). */
+ANITERM_EXPORT void aniterm_invalidate_rows(int64_t *prev_glyph, int rows, int cols,
+                                            const int32_t *row_indices, int n_rows) {
+    if (!prev_glyph || !row_indices || rows <= 0 || cols <= 0 || n_rows <= 0) return;
+    for (int i = 0; i < n_rows; i++) {
+        int32_t r = row_indices[i];
+        if (r < 0 || r >= rows) continue;
+        int64_t *row = prev_glyph + (size_t)r * (size_t)cols;
+        for (int c = 0; c < cols; c++) {
+            row[c] = -1;
+        }
+    }
+}
+
+/* Computes exact MAE and max absolute byte difference between two RGB buffers (for zero-NumPy parity checks). */
+ANITERM_EXPORT void aniterm_rgb_diff_stats(const uint8_t *a, const uint8_t *b, size_t n_bytes,
+                                           double *out_mae, int *out_max) {
+    if (!a || !b || n_bytes == 0) {
+        if (out_mae) *out_mae = 0.0;
+        if (out_max) *out_max = 0;
+        return;
+    }
+    uint64_t sum = 0;
+    int max_d = 0;
+    for (size_t i = 0; i < n_bytes; i++) {
+        int d = (int)a[i] - (int)b[i];
+        if (d < 0) d = -d;
+        sum += (uint64_t)d;
+        if (d > max_d) max_d = d;
+    }
+    if (out_mae) *out_mae = (double)sum / (double)n_bytes;
+    if (out_max) *out_max = max_d;
 }

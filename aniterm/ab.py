@@ -14,6 +14,7 @@ import random
 import select
 import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -33,7 +34,22 @@ from aniterm.ansi import DiffWriter
 from aniterm.cells import Cells
 from aniterm.glyphs import CELL_H, CELL_W
 from aniterm.play import ENTER, LEAVE, LatestFrameWriter, audio, probe
-from aniterm.video import read_frames
+from aniterm.sources import ffmpeg_input_spec
+
+
+def read_frames(path, start, duration, width, height):
+    """Yield (height, width, 3) uint8 frames from path[start : start + duration] seconds."""
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-ss", str(start), "-t", str(duration), "-i", ffmpeg_input_spec(path),
+           "-vf", f"scale={width}:{height}:flags=area+accurate_rnd+full_chroma_int",
+           "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    frame_bytes = width * height * 3
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
+        while chunk := proc.stdout.read(frame_bytes):
+            if len(chunk) < frame_bytes:
+                break
+            yield np.frombuffer(chunk, np.uint8).reshape(height, width, 3)
+    if proc.returncode:
+        raise RuntimeError(f"ffmpeg failed reading {path}")
 
 COLS, ROWS = 288, 81  # the full-window grid at the aniterm profile's 6 pt font, 16:9
 CELL_DTYPE = np.dtype([("glyph", np.uint16), ("fg", np.uint8, 3), ("bg", np.uint8, 3)])

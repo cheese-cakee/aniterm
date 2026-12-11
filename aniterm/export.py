@@ -2,44 +2,88 @@
 
 Renders crisp `.mp4` (H.264 + AAC), `.gif` (palettegen), `.cast` (asciinema v2), `.png` / `.ans`
 snapshots, or side-by-side `--split` comparisons directly from `aniterm`'s C float32 alpha-mask
-rasterizer with zero Pillow dependency and deadlock-free drained pipes.
+rasterizer with zero Pillow, PyTorch, or NumPy runtime dependency and deadlock-free drained pipes.
 """
 
+import ctypes
 import json
 import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import zlib
 
-import numpy as np
-
 from aniterm.ansi import render_cells_rgb_fast, tables_for_net, to_ansi_diff_bytes
-from aniterm.glyphs import ALPHA_MASKS, CELL_H, CELL_W
+from aniterm.glyphs import ALPHA_MASKS_F32_BYTES, CELL_H, CELL_W
 from aniterm.sources import build_ffmpeg_header_args, ffmpeg_input_spec, is_url, resolve_source
 from aniterm.subtitles import probe_media_info
 
 
-def write_rgb_png(path, rgb):
-    """Zero-dependency stdlib RGB24 PNG writer (replaces Pillow ~18 MB runtime dependency)."""
-    arr = np.ascontiguousarray(rgb, dtype=np.uint8)
-    if arr.ndim != 3 or arr.shape[2] != 3:
-        raise ValueError(f"expected (H, W, 3) uint8 RGB image, got {arr.shape}")
-    h, w, _ = arr.shape
-    raw = bytearray(h * (1 + w * 3))
+def _as_flat_mv(buf):
+    """Return a flat 1D unsigned-byte memoryview over bytes/bytearray/memoryview/ctypes/_FrameBuf/ndarray."""
+    np_mod = sys.modules.get("numpy")
+    if np_mod is not None and isinstance(buf, np_mod.ndarray):
+        if not buf.flags.c_contiguous or str(buf.dtype) != "uint8":
+            buf = np_mod.ascontiguousarray(buf, dtype=np_mod.uint8)
+    try:
+        return memoryview(buf).cast("B")
+    except TypeError:
+        pass
+    inner = getattr(buf, "_buf", None)
+    if inner is not None:
+        return memoryview(inner).cast("B")
+    if hasattr(buf, "tobytes"):
+        return memoryview(buf.tobytes())
+    ct = getattr(buf, "ctypes", None)
+    nbytes = getattr(buf, "nbytes", None)
+    if ct is not None and hasattr(ct, "data") and nbytes is not None:
+        return memoryview((ctypes.c_uint8 * int(nbytes)).from_address(int(ct.data))).cast("B")
+    raise TypeError(f"unsupported RGB buffer type: {type(buf).__name__}")
+
+
+def _extract_masks(renderer):
+    """Extract float32 glyph alpha masks from NativeRenderer or legacy PyTorch nn.Module without importing torch/numpy."""
+    src = getattr(renderer, "net", renderer)
+    m = getattr(src, "masks", None)
+    if m is None:
+        return ALPHA_MASKS_F32_BYTES
+    if hasattr(m, "detach"):
+        return m.detach().float().cpu().numpy().reshape(-1, CELL_H, CELL_W)
+    return m
+
+
+def write_rgb_png(path, rgb, width=None, height=None):
+    """Zero-dependency stdlib RGB24 PNG writer (works on memoryview/bytes/bytearray/_FrameBuf/ndarray)."""
+    shape = getattr(rgb, "shape", None)
+    if shape is not None:
+        shape = tuple(shape)
+        if len(shape) != 3 or shape[2] != 3:
+            raise ValueError(f"expected (H, W, 3) uint8 RGB image, got {shape}")
+        h, w = int(shape[0]), int(shape[1])
+    else:
+        if width is None or height is None:
+            raise ValueError("width and height are required when rgb has no .shape attribute")
+        h, w = int(height), int(width)
+
+    mv = _as_flat_mv(rgb)
     stride = w * 3
-    row_view = arr.reshape(h, stride)
+    if len(mv) != h * stride:
+        raise ValueError(f"expected {h * stride} RGB bytes for ({h}, {w}, 3), got {len(mv)}")
+
+    raw = bytearray(h * (1 + stride))
     for y in range(h):
         off = y * (1 + stride)
+        src_off = y * stride
         raw[off] = 0  # PNG filter type 0 (None)
-        raw[off + 1 : off + 1 + stride] = row_view[y].tobytes()
+        raw[off + 1 : off + 1 + stride] = mv[src_off : src_off + stride]
 
     def _chunk(tag, data):
         crc = zlib.crc32(tag + data) & 0xFFFFFFFF
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
 
     ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
-    idat = zlib.compress(bytes(raw), level=6)
+    idat = zlib.compress(raw, level=6)
     png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
     Path(path).write_bytes(png)
     return Path(path)
@@ -47,7 +91,7 @@ def write_rgb_png(path, rgb):
 
 def render_cells_rgb(cells, masks=None, out=None):
     """Render Cells into a crisp uint8 (H, W, 3) RGB image using exact C float32 glyph alpha masks."""
-    m = ALPHA_MASKS if masks is None else masks
+    m = ALPHA_MASKS_F32_BYTES if masks is None else masks
     return render_cells_rgb_fast(cells, masks=m, out=out)
 
 
@@ -59,8 +103,9 @@ def save_snapshot(cells, out_path, masks=None, custom_tables=None):
         data, _ = to_ansi_diff_bytes(cells, prev=None, tolerance=0, custom_tables=custom_tables)
         p.write_bytes(b"\x1b[2J\x1b[H" + data + b"\x1b[0m\n")
         return p
+    rows, cols = cells.glyph.shape
     rgb = render_cells_rgb(cells, masks=masks)
-    return write_rgb_png(p, rgb)
+    return write_rgb_png(p, rgb, width=cols * CELL_W, height=rows * CELL_H)
 
 
 def _close_proc(proc):
@@ -130,48 +175,45 @@ def export_clip(
     renderer = make_renderer(
         net_spec, lam=lam, keep_bias=keep_bias, offline=offline, glyph_tier=glyph_tier
     )
-    resolved_tier = getattr(renderer, "glyph_tier", glyph_tier)
-    net = getattr(renderer, "net", None)
-    custom_tables = tables_for_net(net)
-    masks_np = (
-        np.ascontiguousarray(net.masks.detach().float().cpu().numpy().reshape(-1, CELL_H, CELL_W), dtype=np.float32)
-        if (net is not None and hasattr(net, "masks"))
-        else np.ascontiguousarray(ALPHA_MASKS, dtype=np.float32)
-    )
-
-    out.parent.mkdir(parents=True, exist_ok=True)
-
-    # Decode frames via ffmpeg (fast area scaling + audio/data disabled + drained stderr to prevent 64 KB deadlocks)
-    vf = f"fps={fps:.6g},scale={width}:{height}:flags=area"
-    dec_cmd = ["ffmpeg", "-v", "error", "-nostdin", "-threads", "0"]
-    if src.input_args:
-        dec_cmd += list(src.input_args)
-    elif src.headers:
-        dec_cmd += build_ffmpeg_header_args(src.headers, is_network=is_url(src.video_url), url=src.video_url)
-    if start > 0:
-        dec_cmd += ["-ss", f"{float(start):.3f}"]
-    if duration is not None and ext not in (".png", ".ans", ".ansi", ".txt"):
-        dec_cmd += ["-t", f"{float(duration):.3f}"]
-    dec_cmd += [
-        "-i", ffmpeg_input_spec(src.video_url),
-        "-an", "-sn", "-dn", "-map", "0:v:0",
-        "-vf", vf, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
-    ]
-
-    frame_bytes = width * height * 3
-    dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    dec_err_drain = StderrDrain(dec.stderr)
-
-    n_frames = 0
+    dec = None
+    dec_err_drain = None
     try:
+        resolved_tier = getattr(renderer, "glyph_tier", glyph_tier)
+        custom_tables = tables_for_net(getattr(renderer, "net", renderer))
+        masks_obj = _extract_masks(renderer)
+
+        out.parent.mkdir(parents=True, exist_ok=True)
+
+        # Decode frames via ffmpeg (fast area scaling + audio/data disabled + drained stderr to prevent 64 KB deadlocks)
+        vf = f"fps={fps:.6g},scale={width}:{height}:flags=area"
+        dec_cmd = ["ffmpeg", "-v", "error", "-nostdin", "-threads", "0"]
+        if src.input_args:
+            dec_cmd += list(src.input_args)
+        elif src.headers:
+            dec_cmd += build_ffmpeg_header_args(src.headers, is_network=is_url(src.video_url), url=src.video_url)
+        if start > 0:
+            dec_cmd += ["-ss", f"{float(start):.3f}"]
+        if duration is not None and ext not in (".png", ".ans", ".ansi", ".txt"):
+            dec_cmd += ["-t", f"{float(duration):.3f}"]
+        dec_cmd += [
+            "-i", ffmpeg_input_spec(src.video_url),
+            "-an", "-sn", "-dn", "-map", "0:v:0",
+            "-vf", vf, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ]
+
+        frame_bytes = width * height * 3
+        dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        dec_err_drain = StderrDrain(dec.stderr)
+
+        n_frames = 0
         if ext in (".png", ".ans", ".ansi", ".txt"):
             raw = dec.stdout.read(frame_bytes)
             if len(raw) < frame_bytes:
                 err_txt = dec_err_drain.text(timeout=1.0).strip()
                 raise RuntimeError(f"Could not decode a frame from {source_spec}" + (f": {err_txt}" if err_txt else ""))
-            frame = np.frombuffer(raw, np.uint8).reshape(height, width, 3)
+            frame = memoryview(raw).cast("B", (height, width, 3))
             cells = renderer(frame)
-            save_snapshot(cells, out, masks=masks_np, custom_tables=custom_tables)
+            save_snapshot(cells, out, masks=masks_obj, custom_tables=custom_tables)
             return {"output": str(out), "frames": 1, "grid": f"{cols}x{rows}", "glyph_tier": resolved_tier}
 
         if ext == ".cast":
@@ -189,7 +231,7 @@ def export_clip(
                     raw = dec.stdout.read(frame_bytes)
                     if len(raw) < frame_bytes:
                         break
-                    frame = np.frombuffer(raw, np.uint8).reshape(height, width, 3)
+                    frame = memoryview(raw).cast("B", (height, width, 3))
                     cells = renderer(frame)
                     chunk, prev_cells = to_ansi_diff_bytes(
                         cells, prev=prev_cells, tolerance=tolerance, perceptual=perceptual,
@@ -254,10 +296,18 @@ def export_clip(
 
         enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         enc_err_drain = StderrDrain(enc.stderr)
-        rendered_buf = np.empty((height, width, 3), dtype=np.uint8)
-        combined_buf = np.empty((height, width * 2, 3), dtype=np.uint8) if split else None
-        if combined_buf is not None:
-            combined_buf[:, width - 1 : width + 1] = (255, 95, 86)
+        src_stride = width * 3
+        dst_stride = width * 6
+        left_bytes = (width - 1) * 3
+        right_off = (width + 1) * 3
+        combined_mv = None
+        if split:
+            combined_buf = bytearray(height * dst_stride)
+            sep = bytes((255, 95, 86)) * 2
+            for y in range(height):
+                off = y * dst_stride + left_bytes
+                combined_buf[off : off + 6] = sep
+            combined_mv = memoryview(combined_buf)
 
         broken_pipe = False
         try:
@@ -265,16 +315,20 @@ def export_clip(
                 raw = dec.stdout.read(frame_bytes)
                 if len(raw) < frame_bytes:
                     break
-                frame = np.frombuffer(raw, np.uint8).reshape(height, width, 3)
+                frame = memoryview(raw).cast("B", (height, width, 3))
                 cells = renderer(frame)
-                render_cells_rgb(cells, masks=masks_np, out=rendered_buf)
+                rendered = render_cells_rgb(cells, masks=masks_obj)
+                ren_mv = _as_flat_mv(rendered)
                 try:
                     if split:
-                        combined_buf[:, : width - 1] = frame[:, : width - 1]
-                        combined_buf[:, width + 1 :] = rendered_buf[:, 1:]
-                        enc.stdin.write(memoryview(combined_buf))
+                        src_mv = memoryview(raw)
+                        for y in range(height):
+                            s0, d0 = y * src_stride, y * dst_stride
+                            combined_mv[d0 : d0 + left_bytes] = src_mv[s0 : s0 + left_bytes]
+                            combined_mv[d0 + right_off : d0 + dst_stride] = ren_mv[s0 + 3 : s0 + src_stride]
+                        enc.stdin.write(combined_mv)
                     else:
-                        enc.stdin.write(memoryview(rendered_buf))
+                        enc.stdin.write(ren_mv)
                 except BrokenPipeError:
                     broken_pipe = True
                     break
@@ -309,7 +363,10 @@ def export_clip(
         raise
     finally:
         _close_proc(dec)
-        dec_err_drain.text(timeout=0.5)
+        if dec_err_drain is not None:
+            dec_err_drain.text(timeout=0.5)
+        if hasattr(renderer, "close"):
+            renderer.close()
 
 
 def build_zero_install_preview_script(
@@ -338,33 +395,36 @@ def build_zero_install_preview_script(
         rows = max(12, int(rows))
     width, height = cols * CELL_W, rows * CELL_H
     renderer = make_renderer(net_spec, offline=offline, glyph_tier=glyph_tier)
-    resolved_tier = getattr(renderer, "glyph_tier", glyph_tier)
-    custom_tables = tables_for_net(getattr(renderer, "net", None))
-
-    vf = f"fps={fps:.6g},scale={width}:{height}:flags=area"
-    cmd = ["ffmpeg", "-v", "error", "-nostdin"]
-    if src.input_args:
-        cmd += list(src.input_args)
-    elif src.headers:
-        cmd += build_ffmpeg_header_args(src.headers, is_network=is_url(src.video_url), url=src.video_url)
-    cmd += [
-        "-ss", f"{float(start):.3f}", "-t", f"{float(duration):.3f}",
-        "-i", ffmpeg_input_spec(src.video_url),
-        "-an", "-sn", "-dn", "-map", "0:v:0",
-        "-vf", vf, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
-    ]
-    frame_bytes = width * height * 3
-    dec = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    dec_err_drain = StderrDrain(dec.stderr)
+    dec = None
+    dec_err_drain = None
     frames_b64 = []
-
-    prev = None
+    err_txt = ""
     try:
+        resolved_tier = getattr(renderer, "glyph_tier", glyph_tier)
+        custom_tables = tables_for_net(getattr(renderer, "net", renderer))
+
+        vf = f"fps={fps:.6g},scale={width}:{height}:flags=area"
+        cmd = ["ffmpeg", "-v", "error", "-nostdin"]
+        if src.input_args:
+            cmd += list(src.input_args)
+        elif src.headers:
+            cmd += build_ffmpeg_header_args(src.headers, is_network=is_url(src.video_url), url=src.video_url)
+        cmd += [
+            "-ss", f"{float(start):.3f}", "-t", f"{float(duration):.3f}",
+            "-i", ffmpeg_input_spec(src.video_url),
+            "-an", "-sn", "-dn", "-map", "0:v:0",
+            "-vf", vf, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ]
+        frame_bytes = width * height * 3
+        dec = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        dec_err_drain = StderrDrain(dec.stderr)
+
+        prev = None
         while True:
             raw = dec.stdout.read(frame_bytes)
             if len(raw) < frame_bytes:
                 break
-            frame = np.frombuffer(raw, np.uint8).reshape(height, width, 3)
+            frame = memoryview(raw).cast("B", (height, width, 3))
             cells = renderer(frame)
             chunk, prev = to_ansi_diff_bytes(
                 cells, prev=prev, tolerance=3, perceptual=True, custom_tables=custom_tables
@@ -372,7 +432,10 @@ def build_zero_install_preview_script(
             frames_b64.append(base64.b64encode(zlib.compress(chunk, 9)).decode("ascii"))
     finally:
         _close_proc(dec)
-        err_txt = dec_err_drain.text(timeout=0.5).strip()
+        if dec_err_drain is not None:
+            err_txt = dec_err_drain.text(timeout=0.5).strip()
+        if hasattr(renderer, "close"):
+            renderer.close()
 
     if not frames_b64:
         raise RuntimeError(f"Decoded 0 frames from {source_spec} (check --start / source)" + (f": {err_txt}" if err_txt else ""))
@@ -401,7 +464,7 @@ try:
 finally:
     sys.stdout.write("\\x1b[?2026l\\x1b[0m\\x1b[?25h\\x1b[?1049l")
     sys.stdout.flush()
-print("aniterm - pure UTF-8 terminal anime (222+ fps on GPU). Install: uv tool install aniterm-cli --torch-backend=auto")
+print("aniterm - pure UTF-8 terminal anime (222+ fps on GPU). Try: uvx aniterm-cli demo")
 PY
 """
     out.write_text(script, encoding="utf-8")

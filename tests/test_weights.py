@@ -1,8 +1,14 @@
 """Tests for aniterm.weights: safetensors roundtrip, SHA-256 verification, atomic cache, redirects, and UA header."""
 
+import ctypes
 import hashlib
 import http.server
+import json
+import shutil
+import struct
+import subprocess
 import threading
+from pathlib import Path
 
 import pytest
 import torch
@@ -15,6 +21,8 @@ from aniterm.weights import (
     cache_summary,
     clean_cache,
     fetch_asset,
+    inspect_safetensors_header,
+    load_safetensors_raw,
     load_state_file,
     resolve_net_path,
     save_safetensors,
@@ -129,3 +137,238 @@ def test_fetch_asset_redirect_ua_sha256_and_corrupt_cache_recovery(monkeypatch, 
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+_C_ST_HARNESS = r"""
+#include <stdint.h>
+#include <string.h>
+#include "safetensors_v3.h"
+
+int test_st_open(const char *path, int *out_n_tensors) {
+    aniterm_st_file_t sf;
+    int rc = aniterm_st_open(path, &sf);
+    if (out_n_tensors) *out_n_tensors = (rc == 0) ? sf.n_tensors : -1;
+    if (rc == 0) aniterm_st_close(&sf);
+    return rc;
+}
+
+int test_st_tensor_meta(const char *path, const char *name,
+                        int *out_dtype, int *out_ndim,
+                        uint64_t *out_begin, uint64_t *out_end) {
+    aniterm_st_file_t sf;
+    int rc = aniterm_st_open(path, &sf);
+    if (rc != 0) return rc;
+    const aniterm_st_tensor_t *t = aniterm_st_find(&sf, name);
+    if (!t) { aniterm_st_close(&sf); return -100; }
+    if (out_dtype) *out_dtype = t->dtype;
+    if (out_ndim)  *out_ndim  = t->ndim;
+    if (out_begin) *out_begin = t->off_begin;
+    if (out_end)   *out_end   = t->off_end;
+    aniterm_st_close(&sf);
+    return 0;
+}
+
+int test_st_read_scalar_f32(const char *path, const char *name, float *out_val) {
+    aniterm_st_file_t sf;
+    int rc = aniterm_st_open(path, &sf);
+    if (rc != 0) return rc;
+    const aniterm_st_tensor_t *t = aniterm_st_find(&sf, name);
+    rc = aniterm_st_read_f32(&sf, t, out_val, 1);
+    aniterm_st_close(&sf);
+    return rc;
+}
+"""
+
+
+@pytest.fixture(scope="module")
+def c_safetensors_lib(tmp_path_factory):
+    """Compile a tiny C11 shim directly against csrc/safetensors_v3.h (skipped if no C compiler)."""
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if not cc:
+        return None
+    root = Path(__file__).resolve().parent.parent
+    csrc_dir = root / "csrc"
+    if not (csrc_dir / "safetensors_v3.h").is_file():
+        return None
+    build_dir = tmp_path_factory.mktemp("st_v3_harness")
+    src = build_dir / "st_harness.c"
+    so = build_dir / "libst_harness.so"
+    src.write_text(_C_ST_HARNESS, encoding="utf-8")
+    subprocess.run(
+        [cc, "-std=c11", "-O2", "-shared", "-fPIC", f"-I{csrc_dir}", str(src), "-o", str(so), "-lm"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    lib = ctypes.CDLL(str(so))
+    lib.test_st_open.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
+    lib.test_st_open.restype = ctypes.c_int
+    lib.test_st_tensor_meta.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.test_st_tensor_meta.restype = ctypes.c_int
+    lib.test_st_read_scalar_f32.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_float)]
+    lib.test_st_read_scalar_f32.restype = ctypes.c_int
+    return lib
+
+
+def _write_raw_safetensors(path: Path, header_bytes: bytes, payload: bytes) -> Path:
+    path.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes + payload)
+    return path
+
+
+def test_safetensors_i64_and_0d_scalar_roundtrip(tmp_path, c_safetensors_lib):
+    """V8 spec vector: I64 tensors and 0-D shape=[] scalars roundtrip cleanly in Python and C."""
+    sd = {
+        "scalar_i64": torch.tensor(0x0102030405060708, dtype=torch.int64),
+        "scalar_f32": torch.tensor(3.25, dtype=torch.float32),
+        "vec_i64": torch.tensor([-7, 0, 1234567890123], dtype=torch.int64),
+    }
+    p = save_safetensors(sd, tmp_path / "scalars.safetensors", metadata={"kind": "v8-scalars"})
+
+    header, meta, _base, _fsz = inspect_safetensors_header(p)
+    assert meta["kind"] == "v8-scalars"
+    assert header["scalar_i64"]["dtype"] == "I64" and header["scalar_i64"]["shape"] == []
+    assert header["scalar_f32"]["dtype"] == "F32" and header["scalar_f32"]["shape"] == []
+    assert header["vec_i64"]["dtype"] == "I64" and header["vec_i64"]["shape"] == [3]
+
+    raw, _ = load_safetensors_raw(p)
+    assert raw["scalar_i64"][0] == "I64" and raw["scalar_i64"][1] == ()
+    assert struct.unpack("<q", raw["scalar_i64"][2])[0] == 0x0102030405060708
+    assert raw["scalar_f32"][0] == "F32" and raw["scalar_f32"][1] == ()
+    assert struct.unpack("<f", raw["scalar_f32"][2])[0] == pytest.approx(3.25)
+
+    loaded = load_state_file(p, device="cpu")
+    for k, expected in sd.items():
+        assert loaded[k].dtype == expected.dtype
+        assert tuple(loaded[k].shape) == tuple(expected.shape)
+        assert torch.equal(loaded[k], expected)
+
+    if c_safetensors_lib is not None:
+        dt = ctypes.c_int()
+        ndim = ctypes.c_int()
+        b0 = ctypes.c_uint64()
+        b1 = ctypes.c_uint64()
+        rc = c_safetensors_lib.test_st_tensor_meta(
+            str(p).encode(), b"scalar_i64",
+            ctypes.byref(dt), ctypes.byref(ndim), ctypes.byref(b0), ctypes.byref(b1),
+        )
+        assert rc == 0 and dt.value == 4 and ndim.value == 0 and (b1.value - b0.value) == 8
+
+        fval = ctypes.c_float()
+        rc_f = c_safetensors_lib.test_st_read_scalar_f32(str(p).encode(), b"scalar_f32", ctypes.byref(fval))
+        assert rc_f == 0 and fval.value == pytest.approx(3.25)
+
+
+def test_safetensors_out_of_order_keys_and_escaped_metadata(tmp_path, c_safetensors_lib):
+    """V8 spec vectors: out-of-order JSON tensor keys and RFC-8259 escaped __metadata__ ('bs': '\\\\}') accepted."""
+    # Deliberately list tensor offsets out of order: z_second [8, 16] before a_first [0, 8], plus 0-len tensor.
+    # Wire JSON contains valid RFC-8259 escapes: "bs":"\\\\}", "bs1":"\\}", "q":"\"}" (traps naive brace counters).
+    raw_hdr = (
+        r'{"__metadata__":{"bs":"\\\\}","bs1":"\\}","q":"\"}"},'
+        r'"z_second":{"dtype":"I64","shape":[],"data_offsets":[8,16]},'
+        r'"empty_f32":{"dtype":"F32","shape":[0],"data_offsets":[8,8]},'
+        r'"a_first":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}'
+    ).encode("utf-8")
+    payload = struct.pack("<2fq", 1.5, -2.25, -9876543210123)
+    p = _write_raw_safetensors(tmp_path / "ooo_meta.safetensors", raw_hdr, payload)
+
+    header, meta, _base, _fsz = inspect_safetensors_header(p)
+    assert meta["bs"] == "\\\\}"
+    assert meta["bs1"] == "\\}"
+    assert meta["q"] == '"}'
+    assert set(header.keys()) == {"z_second", "empty_f32", "a_first"}
+
+    loaded = load_state_file(p, device="cpu")
+    assert torch.equal(loaded["z_second"], torch.tensor(-9876543210123, dtype=torch.int64))
+    assert torch.allclose(loaded["a_first"], torch.tensor([1.5, -2.25], dtype=torch.float32))
+    assert loaded["empty_f32"].shape == (0,)
+
+    if c_safetensors_lib is not None:
+        nt = ctypes.c_int()
+        rc = c_safetensors_lib.test_st_open(str(p).encode(), ctypes.byref(nt))
+        assert rc == 0 and nt.value == 3
+
+    # Also test escaped metadata containing literal '\\\\}' (two backslashes + closing brace) via json.dumps.
+    hdr2 = json.dumps(
+        {
+            "__metadata__": {"bs": "\\\\}", "nested_brace": "a\\}b\\\\}c"},
+            "b_hi": {"dtype": "F32", "shape": [1], "data_offsets": [4, 8]},
+            "a_lo": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    p2 = _write_raw_safetensors(tmp_path / "ooo_meta2.safetensors", hdr2, struct.pack("<2f", 7.0, 9.0))
+    _h2, m2, _, _ = inspect_safetensors_header(p2)
+    assert m2["bs"] == "\\\\}"
+    if c_safetensors_lib is not None:
+        nt2 = ctypes.c_int()
+        assert c_safetensors_lib.test_st_open(str(p2).encode(), ctypes.byref(nt2)) == 0 and nt2.value == 2
+
+
+def test_safetensors_security_rejections(tmp_path, c_safetensors_lib):
+    """V8 security vectors: file_size < 8, duplicate JSON keys, internal offset gap, and ZIP PK\\x03\\x04 rejected."""
+    cases = []
+
+    # 1. file_size < 8 (0, 3, 7 bytes)
+    for sz in (0, 3, 7):
+        p = tmp_path / f"short_{sz}.safetensors"
+        p.write_bytes(b"\x01" * sz)
+        cases.append((f"short_{sz}", p))
+
+    # 2. Duplicate top-level tensor JSON key
+    dup_hdr = (
+        b'{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},'
+        b'"a":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}}'
+    )
+    cases.append(("dup_tensor_key", _write_raw_safetensors(tmp_path / "dup_key.safetensors", dup_hdr, b"\x00" * 8)))
+
+    # 3. Duplicate __metadata__ key
+    dup_meta_hdr = (
+        b'{"__metadata__":{"a":"1"},"__metadata__":{"b":"2"},'
+        b'"t":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}'
+    )
+    cases.append(("dup_metadata", _write_raw_safetensors(tmp_path / "dup_meta.safetensors", dup_meta_hdr, b"\x00" * 4)))
+
+    # 4. Internal offset gap: [0, 4] then [8, 12] (missing [4, 8])
+    gap_hdr = (
+        b'{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},'
+        b'"b":{"dtype":"F32","shape":[1],"data_offsets":[8,12]}}'
+    )
+    cases.append(("offset_gap", _write_raw_safetensors(tmp_path / "gap.safetensors", gap_hdr, b"\x00" * 12)))
+
+    # 5. Non-zero starting offset [4, 8]
+    nz_hdr = b'{"a":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}}'
+    cases.append(("nonzero_start", _write_raw_safetensors(tmp_path / "nz.safetensors", nz_hdr, b"\x00" * 8)))
+
+    # 6. Overlapping spans [0, 8] and [4, 12]
+    ov_hdr = (
+        b'{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},'
+        b'"b":{"dtype":"F32","shape":[2],"data_offsets":[4,12]}}'
+    )
+    cases.append(("overlap", _write_raw_safetensors(tmp_path / "overlap.safetensors", ov_hdr, b"\x00" * 12)))
+
+    # 7. ZIP / legacy .pt magic (PK\x03\x04)
+    p_zip = tmp_path / "legacy_zip.safetensors"
+    p_zip.write_bytes(b"PK\x03\x04" + b"\x14\x00\x00\x00" + b"\x00" * 64)
+    cases.append(("zip_magic", p_zip))
+
+    # 8. Oversized header_len > file_size - 8
+    p_big = tmp_path / "big_hlen.safetensors"
+    p_big.write_bytes(struct.pack("<Q", 4096) + b"{}")
+    cases.append(("big_hlen", p_big))
+
+    for label, path in cases:
+        with pytest.raises(ValueError):
+            inspect_safetensors_header(path)
+        with pytest.raises(ValueError):
+            load_safetensors_raw(path)
+        if c_safetensors_lib is not None:
+            nt = ctypes.c_int()
+            rc = c_safetensors_lib.test_st_open(str(path).encode(), ctypes.byref(nt))
+            assert rc == -4, f"C aniterm_st_open failed to reject {label}: rc={rc}"

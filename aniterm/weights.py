@@ -16,8 +16,12 @@ CLI:
 """
 
 import argparse
+import ctypes
 import hashlib
+import json
 import os
+import stat
+import struct
 import sys
 import tempfile
 import time
@@ -154,12 +158,13 @@ def fetch_asset(
     import urllib.request
 
     lock_fd = None
-    lock_key = hashlib.sha256(str(dst.resolve()).encode("utf-8")).hexdigest()[:16]
-    lock_path = Path(tempfile.gettempdir()) / f"aniterm-{lock_key}.lock"
+    lock_path = dst_dir / f".{filename}.lock"
     try:
         try:
             import fcntl
-            lock_fd = open(lock_path, "a+b")
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            raw_fd = os.open(lock_path, flags, 0o600)
+            lock_fd = os.fdopen(raw_fd, "r+b")
             fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
             # Another process may have completed the download while we waited for the lock.
             if dst.is_file() and (expected_sha is None or sha256_file(dst) == expected_sha):
@@ -239,6 +244,10 @@ def fetch_asset(
     finally:
         if lock_fd is not None:
             try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
                 lock_fd.close()
             except OSError:
                 pass
@@ -302,21 +311,285 @@ def clean_cache(cache_root=None):
     return removed, freed
 
 
-def save_safetensors(state_dict, path, metadata=None):
-    """Save a PyTorch state_dict atomically as .safetensors (cloning contiguous tensors to avoid shared-memory errors)."""
-    from safetensors.torch import save_file
+_SAFETENSORS_MAX_HEADER = 1 << 20
 
-    clean = {k: v.detach().cpu().clone().contiguous() for k, v in state_dict.items()}
+_SAFETENSORS_DTYPE_BYTES = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E5M2": 1,
+    "F8_E4M3": 1,
+    "I16": 2,
+    "U16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "I32": 4,
+    "U32": 4,
+    "F32": 4,
+    "I64": 8,
+    "U64": 8,
+    "F64": 8,
+}
+
+_TORCH_DTYPE_TO_ST = {
+    "torch.bool": "BOOL",
+    "torch.uint8": "U8",
+    "torch.int8": "I8",
+    "torch.float8_e5m2": "F8_E5M2",
+    "torch.float8_e4m3fn": "F8_E4M3",
+    "torch.int16": "I16",
+    "torch.uint16": "U16",
+    "torch.float16": "F16",
+    "torch.bfloat16": "BF16",
+    "torch.int32": "I32",
+    "torch.uint32": "U32",
+    "torch.float32": "F32",
+    "torch.int64": "I64",
+    "torch.uint64": "U64",
+    "torch.float64": "F64",
+}
+
+_NUMPY_KIND_SIZE_TO_ST = {
+    ("b", 1): "BOOL",
+    ("u", 1): "U8",
+    ("i", 1): "I8",
+    ("i", 2): "I16",
+    ("u", 2): "U16",
+    ("f", 2): "F16",
+    ("i", 4): "I32",
+    ("u", 4): "U32",
+    ("f", 4): "F32",
+    ("i", 8): "I64",
+    ("u", 8): "U64",
+    ("f", 8): "F64",
+}
+
+
+def _json_no_dup_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"Duplicate JSON key in .safetensors header: {k!r}")
+        out[k] = v
+    return out
+
+
+def _json_reject_constant(token):
+    raise ValueError(f"Non-RFC-8259 JSON constant in .safetensors header: {token!r}")
+
+
+def inspect_safetensors_header(path):
+    """Strictly validate a .safetensors header (RFC-8259, zero deps) and return (header_dict, metadata_dict, data_base, file_size)."""
+    p = Path(path)
+    with open(p, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Expected a regular file for .safetensors: {p}")
+        file_size = int(st.st_size)
+        if file_size < 8:
+            raise ValueError(f"Truncated .safetensors file ({file_size} bytes): {p}")
+        head = f.read(8)
+        if len(head) != 8:
+            raise ValueError(f"Failed to read .safetensors header length: {p}")
+        if head[:4] == b"PK\x03\x04":
+            raise ValueError(f"File is a ZIP / legacy .pt archive, not .safetensors: {p}")
+        hlen = struct.unpack("<Q", head)[0]
+        if hlen == 0 or hlen > _SAFETENSORS_MAX_HEADER or hlen > file_size - 8:
+            raise ValueError(f"Invalid .safetensors header length {hlen} (file_size={file_size}): {p}")
+        raw_hdr = f.read(hlen)
+        if len(raw_hdr) != hlen:
+            raise ValueError(f"Truncated .safetensors header ({len(raw_hdr)}/{hlen} bytes): {p}")
+
+    try:
+        hdr_text = raw_hdr.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Invalid UTF-8 in .safetensors header: {p}") from exc
+
+    try:
+        parsed = json.loads(
+            hdr_text,
+            object_pairs_hook=_json_no_dup_pairs,
+            parse_constant=_json_reject_constant,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Malformed JSON in .safetensors header: {exc}") from exc
+
+    if not isinstance(parsed, dict):
+        raise ValueError(".safetensors header must be a JSON object")
+
+    data_base = 8 + hlen
+    data_len = file_size - data_base
+
+    metadata = {}
+    if "__metadata__" in parsed:
+        raw_meta = parsed.pop("__metadata__")
+        if not isinstance(raw_meta, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in raw_meta.items()
+        ):
+            raise ValueError(".safetensors __metadata__ must be an object mapping strings to strings")
+        metadata = raw_meta
+
+    header = {}
+    spans = []
+    for name, entry in parsed.items():
+        if not isinstance(name, str) or not isinstance(entry, dict):
+            raise ValueError(f"Invalid tensor entry in .safetensors header: {name!r}")
+        dtype = entry.get("dtype")
+        shape = entry.get("shape")
+        offsets = entry.get("data_offsets")
+        if not isinstance(dtype, str) or dtype not in _SAFETENSORS_DTYPE_BYTES:
+            raise ValueError(f"Unsupported or invalid dtype {dtype!r} for tensor {name!r}")
+        if not isinstance(shape, list) or not all(type(d) is int and d >= 0 for d in shape):
+            raise ValueError(f"Invalid shape {shape!r} for tensor {name!r}")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or type(offsets[0]) is not int
+            or type(offsets[1]) is not int
+        ):
+            raise ValueError(f"Invalid data_offsets {offsets!r} for tensor {name!r}")
+        begin, end = offsets
+        if begin < 0 or end < begin or end > data_len:
+            raise ValueError(f"Out-of-bounds data_offsets {offsets!r} for tensor {name!r} (data_len={data_len})")
+        elem_bytes = _SAFETENSORS_DTYPE_BYTES[dtype]
+        if 0 in shape:
+            expected_bytes = 0
+        else:
+            numel = 1
+            for d in shape:
+                numel *= d
+                if numel * elem_bytes > data_len:
+                    raise ValueError(
+                        f"Shape product overflow for tensor {name!r}: shape={shape} exceeds data_len={data_len}"
+                    )
+            expected_bytes = numel * elem_bytes
+        if (end - begin) != expected_bytes:
+            raise ValueError(
+                f"Byte span mismatch for tensor {name!r}: got {end - begin}, expected {expected_bytes} "
+                f"(dtype={dtype}, shape={shape})"
+            )
+        spans.append((begin, end))
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [begin, end]}
+
+    if spans:
+        spans.sort()
+        if spans[0][0] != 0:
+            raise ValueError(f".safetensors data spans do not start at 0 (starts at {spans[0][0]})")
+        for i in range(1, len(spans)):
+            if spans[i][0] != spans[i - 1][1]:
+                raise ValueError(
+                    f".safetensors data spans are not contiguous between {spans[i - 1]} and {spans[i]}"
+                )
+        if spans[-1][1] != data_len:
+            raise ValueError(f".safetensors trailing bytes after tensors ({spans[-1][1]} != {data_len})")
+    elif data_len != 0:
+        raise ValueError(f".safetensors has no tensors but {data_len} payload bytes")
+
+    return header, metadata, data_base, file_size
+
+
+def load_safetensors_raw(path):
+    """Zero-dependency raw .safetensors loader returning (dict[name -> (dtype_str, shape_tuple, memoryview)], metadata)."""
+    header, metadata, data_base, file_size = inspect_safetensors_header(path)
+    data_len = file_size - data_base
+    buf = bytearray(data_len)
+    if data_len:
+        with open(path, "rb") as f:
+            f.seek(data_base)
+            got = f.readinto(buf)
+        if got != data_len:
+            raise ValueError(f"Short read on .safetensors payload ({got}/{data_len} bytes): {path}")
+    mv = memoryview(buf)
+    tensors = {}
+    for name, entry in header.items():
+        b, e = entry["data_offsets"]
+        tensors[name] = (entry["dtype"], tuple(entry["shape"]), mv[b:e])
+    return tensors, metadata
+
+
+def _extract_tensor_payload(name, val):
+    """Normalize a torch.Tensor, np.ndarray, or raw (dtype, shape, bytes) tuple into (dtype_str, shape_list, bytes_like)."""
+    if isinstance(val, tuple) and len(val) == 3 and isinstance(val[0], str):
+        dtype_str, shape_in, raw = val
+        if dtype_str not in _SAFETENSORS_DTYPE_BYTES:
+            raise ValueError(f"Unsupported safetensors dtype {dtype_str!r} for {name!r}")
+        shape = [int(d) for d in shape_in]
+        if any(d < 0 for d in shape):
+            raise ValueError(f"Negative dimension in shape {shape!r} for {name!r}")
+        mv = memoryview(raw).cast("B")
+        data = mv if mv.c_contiguous else mv.tobytes()
+        numel = 1
+        for d in shape:
+            numel *= d
+        expected = numel * _SAFETENSORS_DTYPE_BYTES[dtype_str]
+        if len(data) != expected:
+            raise ValueError(f"Byte length mismatch for {name!r}: got {len(data)}, expected {expected}")
+        return dtype_str, shape, data
+
+    if hasattr(val, "detach") and hasattr(val, "data_ptr") and hasattr(val, "element_size"):
+        t = val.detach().cpu().contiguous()
+        dtype_str = _TORCH_DTYPE_TO_ST.get(str(t.dtype))
+        if dtype_str is None:
+            raise ValueError(f"Unsupported torch dtype {t.dtype} for {name!r}")
+        shape = [int(d) for d in t.shape]
+        nbytes = int(t.numel()) * int(t.element_size())
+        data = ctypes.string_at(int(t.data_ptr()), nbytes) if nbytes else b""
+        return dtype_str, shape, data
+
+    if hasattr(val, "dtype") and hasattr(val, "shape") and hasattr(val, "tobytes"):
+        dt = val.dtype
+        dtype_str = _NUMPY_KIND_SIZE_TO_ST.get((dt.kind, dt.itemsize))
+        if dtype_str is None:
+            raise ValueError(f"Unsupported numpy dtype {dt} for {name!r}")
+        arr = val
+        if dt.itemsize > 1 and (dt.byteorder == ">" or (dt.byteorder == "=" and sys.byteorder == "big")):
+            arr = arr.astype(dt.newbyteorder("<"), copy=False)
+        shape = [int(d) for d in arr.shape]
+        return dtype_str, shape, arr.tobytes(order="C")
+
+    raise TypeError(
+        f"Unsupported tensor type {type(val).__name__} for {name!r}; "
+        f"expected torch.Tensor, np.ndarray, or (dtype_str, shape, bytes)"
+    )
+
+
+def save_safetensors(state_dict, path, metadata=None):
+    """Save tensors atomically as .safetensors using pure Python stdlib (supports torch.Tensor, np.ndarray, or raw tuples)."""
+    entries = []
+    for name, val in state_dict.items():
+        dt_str, shape, data = _extract_tensor_payload(str(name), val)
+        entries.append((str(name), dt_str, shape, data))
+    # Sort descending by dtype byte width (then name) to preserve natural payload alignment.
+    entries.sort(key=lambda item: (-_SAFETENSORS_DTYPE_BYTES[item[1]], item[0]))
+
     meta = {"format": "aniterm"}
     if metadata:
         meta.update({str(k): str(v) for k, v in metadata.items()})
+
+    header = {"__metadata__": meta}
+    offset = 0
+    for name, dt_str, shape, data in entries:
+        nbytes = len(data)
+        header[name] = {"dtype": dt_str, "shape": shape, "data_offsets": [offset, offset + nbytes]}
+        offset += nbytes
+
+    hdr_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    pad = (-len(hdr_bytes)) % 8
+    if pad:
+        hdr_bytes += b" " * pad
+
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(delete=False, dir=out.parent, prefix=f".{out.name}.") as tmp:
             tmp_path = Path(tmp.name)
-        save_file(clean, str(tmp_path), metadata=meta)
+            tmp.write(struct.pack("<Q", len(hdr_bytes)))
+            tmp.write(hdr_bytes)
+            for _, _, _, data in entries:
+                if data:
+                    tmp.write(data)
+            tmp.flush()
         os.replace(tmp_path, out)
         tmp_path = None
     except BaseException:
@@ -327,17 +600,64 @@ def save_safetensors(state_dict, path, metadata=None):
 
 
 def load_state_file(path, device="cpu"):
-    """Load a checkpoint state_dict from .safetensors (zero-pickle) or legacy .pt (weights_only=True)."""
+    """Load a checkpoint state_dict as torch.Tensors from .safetensors (stdlib reader) or legacy .pt (weights_only=True)."""
     p = Path(path)
-    if p.suffix.lower() == ".safetensors":
-        from safetensors.torch import load_file
+    is_st = p.suffix.lower() == ".safetensors"
+    if not is_st and p.suffix.lower() not in (".pt", ".pth"):
+        with open(p, "rb") as f:
+            head = f.read(9)
+        if len(head) == 9 and head[:4] != b"PK\x03\x04":
+            hlen = struct.unpack("<Q", head[:8])[0]
+            is_st = (0 < hlen <= _SAFETENSORS_MAX_HEADER) and head[8:9] in (b"{", b" ", b"\t", b"\n", b"\r")
 
-        # Always load to CPU first (avoids WSL2/Windows direct-CUDA mmap & torch.device quirks).
-        state = load_file(str(p), device="cpu")
-        if str(device) != "cpu":
-            state = {k: v.to(device) for k, v in state.items()}
+    if is_st:
+        raw, _meta = load_safetensors_raw(p)
+        try:
+            import torch
+        except ImportError as exc:
+            raise RuntimeError(
+                "load_state_file() returns torch.Tensors and requires PyTorch (`pip install aniterm-cli[train]`); "
+                "use load_safetensors_raw() or NativeRenderer for zero-PyTorch inference"
+            ) from exc
+
+        st_to_torch = {
+            "BOOL": torch.bool,
+            "U8": torch.uint8,
+            "I8": torch.int8,
+            "I16": torch.int16,
+            "F16": torch.float16,
+            "BF16": torch.bfloat16,
+            "I32": torch.int32,
+            "F32": torch.float32,
+            "I64": torch.int64,
+            "F64": torch.float64,
+        }
+        for st_k, attr in (("U16", "uint16"), ("U32", "uint32"), ("U64", "uint64")):
+            if hasattr(torch, attr):
+                st_to_torch[st_k] = getattr(torch, attr)
+
+        state = {}
+        dev_str = str(device)
+        for name, (dt_str, shape, mv) in raw.items():
+            tdt = st_to_torch.get(dt_str)
+            if tdt is None:
+                raise ValueError(f"Unsupported .safetensors dtype {dt_str!r} for torch tensor {name!r}")
+            if len(mv) == 0:
+                t = torch.empty(shape, dtype=tdt)
+            else:
+                t = torch.frombuffer(mv, dtype=tdt).reshape(shape).clone()
+            if dev_str != "cpu":
+                t = t.to(device)
+            state[name] = t
         return state
-    import torch
+
+    try:
+        import torch
+    except ImportError as exc:
+        raise RuntimeError(
+            "Legacy .pt checkpoint requires PyTorch (`pip install aniterm-cli[train]`) "
+            "or convert once to .safetensors"
+        ) from exc
 
     return torch.load(p, map_location=device, weights_only=True)
 

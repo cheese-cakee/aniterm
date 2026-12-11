@@ -20,7 +20,10 @@ from aniterm.ansi import GLYPH_BYTE_LEN, GLYPH_COMP, GLYPH_SHOWS, DiffWriter, c_
 from aniterm.baselines import HysteresisRenderer, to_uint8
 from aniterm.cells import Cells, render
 from aniterm.glyphs import CELL_H, CELL_W
-from aniterm.harness import HYSTERESIS_TOL
+try:
+    from aniterm.harness import HYSTERESIS_TOL
+except ImportError:
+    HYSTERESIS_TOL = 0.008
 from aniterm.metrics import (VISIBLE_CHANGE, Lpips, edge_counts, edge_f1, oklab_delta_e, ssim,
                              temporal_regime_sums)
 from aniterm.net import PRIOR_SCALE, GlyphNet, NetRenderer, load_into, reference_logits, relative_errors, to_tensor, with_keep
@@ -286,8 +289,8 @@ def chosen_levels(glyph, fg, bg):
 @functools.cache
 def _glyph_cost_tables(device_str):
     dev = torch.device(device_str)
-    comp = torch.from_numpy(GLYPH_COMP).to(dev, torch.int64)
-    shows = torch.from_numpy(GLYPH_SHOWS).to(dev, torch.int64)
+    comp = torch.as_tensor(np.asarray(GLYPH_COMP), device=dev, dtype=torch.int64)
+    shows = torch.as_tensor(np.asarray(GLYPH_SHOWS), device=dev, dtype=torch.int64)
     utf8_len = torch.tensor(GLYPH_BYTE_LEN, device=dev, dtype=torch.float32)
     return comp, shows, utf8_len
 

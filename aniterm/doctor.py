@@ -1,12 +1,15 @@
 """Environment self-diagnostics and visual Unicode-16 / truecolor swatch card (`aniterm doctor`).
 
-Zero network I/O; checks Python, PyTorch + CUDA/MPS/ROCm, compiled C/CUDA extensions,
-`ffmpeg`/`ffprobe`/`ffplay`, `yt-dlp`, terminal capabilities & glyph tier, and local weight cache status.
+Zero network I/O, zero PyTorch, zero NumPy; checks Python, unified native C/CUDA libraries
+(`_core`, `_audio`, `_infer_cuda`), GPU/Accelerate/SIMD engine, `ffmpeg`/`ffprobe`/`ffplay`,
+`yt-dlp`, terminal capabilities & glyph tier, and local weight cache status.
 """
 
+import importlib.util
 import json
 import locale
 import os
+import platform
 import shutil
 import sys
 from pathlib import Path
@@ -19,12 +22,121 @@ PKG_DIR = Path(__file__).resolve().parent
 MIN_ROWS = 12
 
 
+def _has_module(name):
+    """Check module availability via find_spec without importing or executing it."""
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError, AttributeError):
+        return False
+
+
+def _default_shlib_ext():
+    if sys.platform == "win32":
+        return ".dll"
+    if sys.platform == "darwin":
+        return ".dylib"
+    return ".so"
+
+
 def _check_shlib(stem):
     for ext in (".so", ".dylib", ".dll"):
         p = PKG_DIR / f"{stem}{ext}"
         if p.is_file():
             return True, p.name
-    return False, f"{stem}.so"
+    return False, f"{stem}{_default_shlib_ext()}"
+
+
+def _probe_field(probe, key, default=None):
+    if probe is None:
+        return default
+    val = probe.get(key, default) if isinstance(probe, dict) else getattr(probe, key, default)
+    if isinstance(val, (bytes, bytearray)):
+        val = val.decode("utf-8", errors="replace").rstrip("\x00")
+    return val
+
+
+def _fmt_cuda_ver(ver):
+    if not ver:
+        return ""
+    if isinstance(ver, str):
+        return ver
+    try:
+        iv = int(ver)
+    except (TypeError, ValueError):
+        return str(ver)
+    if iv >= 1000:
+        return f"{iv // 1000}.{(iv % 1000) // 10}"
+    return str(iv)
+
+
+def _probe_native_runtime():
+    """Inspect unified native libraries (_core, _audio, _infer_cuda) and CUDA probe with zero torch/numpy."""
+    core_ok, core_name = _check_shlib("_core")
+    audio_ok, audio_name = _check_shlib("_audio")
+    cuda_lib_ok, cuda_lib_name = _check_shlib("_infer_cuda")
+    probe = None
+    core_err = ""
+    cuda_err = ""
+
+    try:
+        from aniterm import _native
+
+        if callable(getattr(_native, "native_lib_path", None)):
+            p_core = _native.native_lib_path("_core")
+            p_audio = _native.native_lib_path("_audio")
+            p_cuda = _native.native_lib_path("_infer_cuda")
+            core_ok, core_name = p_core.is_file(), p_core.name
+            audio_ok, audio_name = p_audio.is_file(), p_audio.name
+            cuda_lib_ok, cuda_lib_name = p_cuda.is_file(), p_cuda.name
+
+        load_core = getattr(_native, "load_core_lib", None) or getattr(_native, "load_core", None)
+        if callable(load_core):
+            if core_ok:
+                try:
+                    lib = load_core()
+                    core_ok = lib is not None and hasattr(lib, "aniterm_cpu_create")
+                    if not core_ok:
+                        core_err = "loaded library lacks native CPU inference symbols (aniterm_cpu_create)"
+                except OSError as exc:
+                    core_ok = False
+                    core_err = str(exc)
+        elif callable(getattr(_native, "core_available", None)):
+            core_ok = bool(_native.core_available())
+
+        load_audio = getattr(_native, "load_audio_lib", None)
+        if callable(load_audio) and audio_ok:
+            try:
+                audio_ok = load_audio() is not None
+            except OSError:
+                audio_ok = False
+        elif callable(getattr(_native, "audio_available", None)):
+            try:
+                audio_ok = audio_ok or bool(_native.audio_available())
+            except Exception:
+                pass
+
+        probe_cuda = getattr(_native, "probe_cuda", None)
+        if callable(probe_cuda):
+            try:
+                probe = probe_cuda()
+                if bool(_probe_field(probe, "available", 0)):
+                    cuda_lib_ok = True
+            except Exception as exc:
+                cuda_err = str(exc)
+    except ImportError:
+        pass
+
+    return {
+        "core_ok": core_ok,
+        "core_name": core_name,
+        "core_err": core_err,
+        "audio_ok": audio_ok,
+        "audio_name": audio_name,
+        "cuda_lib_ok": cuda_lib_ok,
+        "cuda_lib_name": cuda_lib_name,
+        "cuda_err": cuda_err,
+        "probe": probe,
+    }
 
 
 def collect_checks():
@@ -41,77 +153,95 @@ def collect_checks():
     else:
         add("python", "warn", f"Python {py_ver} (< 3.12)", fix="Upgrade to Python 3.12+ for full compatibility")
 
-    # 2. Native C extensions (Python fallbacks exist, so missing C libs are a warning on non-Linux or build hint)
-    cpu_ok = []
-    cpu_missing = []
-    for stem in ("_ansi", "_player"):
-        exists, name = _check_shlib(stem)
-        (cpu_ok if exists else cpu_missing).append(name)
-    audio_c_ok, audio_c_name = _check_shlib("_audio")
-    if not cpu_missing:
-        extra = f", {audio_c_name}" if audio_c_ok else ""
-        add("c_libs", "ok", f"C extensions built ({', '.join(cpu_ok)}{extra})")
+    # 2. Unified native C/CUDA extensions (_core, _audio, _infer_cuda) via aniterm._native
+    native = _probe_native_runtime()
+    core_ok = native["core_ok"]
+    core_name = native["core_name"]
+    audio_c_ok = native["audio_ok"]
+    audio_c_name = native["audio_name"]
+    cuda_lib_ok = native["cuda_lib_ok"]
+    cuda_lib_name = native["cuda_lib_name"]
+    probe = native["probe"]
+
+    if core_ok:
+        loaded = [core_name]
+        if audio_c_ok:
+            loaded.append(audio_c_name)
+        if cuda_lib_ok:
+            loaded.append(cuda_lib_name)
+        add("c_libs", "ok", f"Native C libraries ready ({', '.join(loaded)})")
     else:
+        detail = native["core_err"]
+        summary = (
+            f"Failed to load native core library ({core_name}): {detail}"
+            if detail
+            else f"Missing native core library: {core_name}"
+        )
         add(
             "c_libs",
-            "warn" if sys.platform == "win32" else "fail",
-            f"Missing C extension(s): {', '.join(cpu_missing)}",
-            fix="Build with: make cpu   (or: make all)",
+            "fail",
+            summary,
+            detail=detail,
+            fix="Reinstall prebuilt wheel (`pip install --force-reinstall aniterm-cli`) or build with: make cpu",
         )
 
-    cuda_ok = []
-    cuda_missing = []
-    for stem in ("_glyph_kernels", "_features_tc"):
-        exists, name = _check_shlib(stem)
-        (cuda_ok if exists else cuda_missing).append(name)
+    # 3. Native GPU / Accelerate / SIMD inference engine (zero PyTorch — preserves `"cuda"` key)
     nvcc = shutil.which("nvcc") or ("/usr/local/cuda/bin/nvcc" if Path("/usr/local/cuda/bin/nvcc").is_file() else None)
+    probe_avail = bool(_probe_field(probe, "available", 0))
+    if probe_avail:
+        dev_name = _probe_field(probe, "name", "NVIDIA GPU") or "NVIDIA GPU"
+        major = int(_probe_field(probe, "major", 0) or 0)
+        minor = int(_probe_field(probe, "minor", 0) or 0)
+        has_tc = bool(_probe_field(probe, "has_tc", 0))
+        vram_bytes = int(_probe_field(probe, "total_vram", 0) or 0)
+        drv_str = _fmt_cuda_ver(_probe_field(probe, "driver_ver", 0))
 
-    # 3. PyTorch + CUDA / ROCm / Apple Silicon MPS
-    try:
-        import torch
-
-        is_rocm = bool(getattr(torch.version, "hip", None))
-        has_mps = hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
-        if torch.cuda.is_available() and is_rocm:
-            dev_name = torch.cuda.get_device_name(0)
-            vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-            add("cuda", "ok", f"AMD ROCm ready: {dev_name} ({vram_gb:.1f} GiB, PyTorch {torch.__version__})")
-        elif torch.cuda.is_available():
-            dev_name = torch.cuda.get_device_name(0)
-            cap = torch.cuda.get_device_capability(0)
-            vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-            add("cuda", "ok", f"CUDA ready: {dev_name} (sm_{cap[0]}{cap[1]}, {vram_gb:.1f} GiB, PyTorch {torch.__version__})")
-            if "gtx 16" in dev_name.lower() or cap < (7, 5):
-                add(
-                    "cuda_libs",
-                    "warn",
-                    f"{dev_name} lacks Turing+ Tensor Cores — will use optimized PyTorch CUDA fallback",
-                )
-            elif not cuda_missing:
-                add("cuda_libs", "ok", f"CUDA kernels built ({', '.join(cuda_ok)})")
-            else:
-                add(
-                    "cuda_libs",
-                    "warn",
-                    f"Missing CUDA kernel(s): {', '.join(cuda_missing)} (will fall back to PyTorch CUDA path)",
-                    fix=f"PATH=/usr/local/cuda/bin:$PATH CUDA_ARCH=sm_{cap[0]}{cap[1]} make cuda",
-                )
-        elif has_mps:
-            add("cuda", "ok", f"Apple Silicon MPS ready (PyTorch {torch.__version__} — optimized GEMM GPU path)")
-        else:
+        mode = "Tensor Core WMMA" if has_tc else "SIMT FP32"
+        sm = f"sm_{major}{minor}" if (major or minor) else ""
+        vram = f"{vram_bytes / (1024**3):.1f} GiB" if vram_bytes > 0 else ""
+        drv = f"driver {drv_str}" if drv_str else ""
+        meta = ", ".join(part for part in (sm, mode, vram, drv) if part)
+        add("cuda", "ok", f"Native CUDA ready: {dev_name} ({meta}, zero PyTorch)")
+        if cuda_lib_ok:
+            add("cuda_libs", "ok", f"Native CUDA inference library loaded ({cuda_lib_name})")
+    elif sys.platform == "darwin" and platform.machine() == "arm64":
+        add(
+            "cuda",
+            "ok" if core_ok else "warn",
+            "Apple Silicon native Accelerate AMX + NEON engine (zero PyTorch)",
+            fix="" if core_ok else "Build with: make cpu",
+        )
+    else:
+        add(
+            "cuda",
+            "ok" if core_ok else "fail",
+            (
+                "Native C CPU SIMD engine active (zero PyTorch; install NVIDIA driver for CUDA)"
+                if core_ok
+                else f"No active inference engine ({core_name} unavailable and no CUDA GPU detected)"
+            ),
+            detail=native["cuda_err"],
+            fix="" if core_ok else "Reinstall prebuilt wheel or build with: make cpu",
+        )
+        if cuda_lib_ok:
+            add("cuda_libs", "ok", f"Native CUDA library present ({cuda_lib_name}; no active NVIDIA GPU)")
+        elif shutil.which("nvidia-smi") and sys.platform.startswith("linux"):
             add(
-                "cuda",
+                "cuda_libs",
                 "warn",
-                f"No GPU accelerator (PyTorch {torch.__version__}; CPU fallback works at small grids)",
-                fix="Install CUDA/MPS PyTorch for real-time 24+ fps playback",
+                f"NVIDIA driver detected, but {cuda_lib_name} is not built (using CPU SIMD engine)",
+                fix="PATH=/usr/local/cuda/bin:$PATH make cuda",
             )
-            if not cuda_missing:
-                add("cuda_libs", "ok", f"CUDA kernels present ({', '.join(cuda_ok)})")
-    except Exception as exc:
-        add("cuda", "fail", f"PyTorch import failed: {exc}", fix="pip install -e .")
+            if nvcc is None:
+                add(
+                    "nvcc",
+                    "warn",
+                    "nvcc not found on PATH (needed only to build CUDA kernels from source)",
+                    fix="Install CUDA Toolkit or prebuilt wheel",
+                )
 
-    if nvcc is None and cuda_missing and sys.platform.startswith("linux"):
-        add("nvcc", "warn", "nvcc not found on PATH (needed only to build CUDA kernels from source)", fix="Install CUDA Toolkit or prebuilt wheel")
+    if _has_module("torch"):
+        add("train_extras", "ok", "PyTorch detected (optional [train] extras available)")
 
     # 4. Media binaries & optional URL streaming tools
     from aniterm.sources import _find_ytdlp_cmd
@@ -137,7 +267,7 @@ def collect_checks():
     elif ffplay:
         add("ffplay", "ok", f"ffplay found ({ffplay}) — audio ready")
     else:
-        add("ffplay", "warn", "Neither _audio.so nor ffplay found (video works; audio will auto-mute)", fix="Install ffmpeg with ffplay or build C audio")
+        add("ffplay", "warn", f"Neither {audio_c_name} nor ffplay found (video works; audio will auto-mute)", fix="Install ffmpeg with ffplay or build C audio")
     if ytdlp:
         if js_rt:
             add("yt_dlp", "ok", f"yt-dlp + JS runtime ready ({Path(js_rt).name}) — YouTube/URL playback supported")
@@ -263,7 +393,7 @@ def render_font_swatch(color_mode="auto", stream=None):
     return "\n".join(lines)
 
 
-def run_doctor(version="0.4.1", as_json=False, show_swatch=True, color_mode="auto", stream=None):
+def run_doctor(version="0.5.0", as_json=False, show_swatch=True, color_mode="auto", stream=None):
     """Execute doctor checks, print report, and return exit code (0 ok, 1 warn, 2 fail)."""
     out = stream if stream is not None else sys.stdout
     checks, rc = collect_checks()

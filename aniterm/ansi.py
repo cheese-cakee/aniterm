@@ -1,52 +1,62 @@
 """Convert cells to and from truecolor ANSI text."""
 
+from array import array
 import ctypes
 import functools
 import re
-from pathlib import Path
 
-import numpy as np
-
-from aniterm.cells import Cells
-from aniterm.glyphs import ALPHA_MASKS, CHARS, INDEX, MASKS
+from aniterm.cells import Cells, _GridBuf, _render_numpy
+from aniterm.glyphs import (
+    ALPHA_MASKS_F32_BYTES,
+    CELL_H,
+    CELL_W,
+    CHARS,
+    INDEX,
+    MASK_BITS_BYTES,
+    _MaskView,
+)
 
 SGR = re.compile(r"\x1b\[([0-9;]*)m")
 DEFAULT_FG = (255, 255, 255)
 DEFAULT_BG = (0, 0, 0)
 
-
 COLOUR_CODE = "\x1b[38;2;%d;%d;%d;48;2;%d;%d;%dm"
 FG_CODE = "\x1b[38;2;%d;%d;%dm"
 BG_CODE = "\x1b[48;2;%d;%d;%dm"
-def _find_shlib(stem):
-    """Locate a compiled C shared library (.so / .dylib / .dll) next to this module."""
-    here = Path(__file__).parent
-    for ext in (".so", ".dylib", ".dll"):
-        p = here / f"{stem}{ext}"
-        if p.is_file():
-            return p
-    return here / f"{stem}.so"
 
-
-C_LIBRARY = _find_shlib("_ansi")
 GLYPH_UTF8 = b"".join(char.encode().ljust(4, b"\0") for char in CHARS)
 GLYPH_LEN = bytes(len(char.encode()) for char in CHARS)
 GLYPH_BYTE_LEN = [len(char.encode()) for char in CHARS]
 _SIZE_MAX = ctypes.c_size_t(-1).value
+_BOOL_TO_U8 = bytes([0] + [255] * 255)
+_INV_U8 = bytes(range(255, -1, -1))
+
+
+def _bytes_ptr(data: bytes) -> int:
+    return ctypes.cast(ctypes.c_char_p(data), ctypes.c_void_p).value or 0
+
+
+@functools.cache
+def _stock_alpha_f32_array() -> array:
+    arr = array("f")
+    arr.frombytes(ALPHA_MASKS_F32_BYTES)
+    return arr
 
 
 @functools.cache
 def _sorted_glyph_lookup():
     pairs = sorted((int.from_bytes(char.encode().ljust(4, b"\0"), "big"), i) for i, char in enumerate(CHARS))
-    keys = np.array([k for k, _ in pairs], dtype=np.uint32)
-    idx = np.array([i for _, i in pairs], dtype=np.int32)
+    keys = _GridBuf.from_sequence([k for k, _ in pairs], (len(pairs),), "uint32")
+    idx = _GridBuf.from_sequence([i for _, i in pairs], (len(pairs),), "int32")
     return keys, idx
 
 
 @functools.cache
 def c_encoder():
-    """The C encoder from csrc/ansi.c; build it with `make`."""
-    lib = ctypes.CDLL(str(C_LIBRARY), use_errno=True)
+    """The C encoder from csrc/ansi.c (loaded via aniterm._native.load_core_lib)."""
+    from aniterm._native import load_core_lib
+
+    lib = load_core_lib()
     lib.aniterm_ansi_capacity.argtypes = [ctypes.c_int, ctypes.c_int]
     lib.aniterm_ansi_capacity.restype = ctypes.c_size_t
     lib.aniterm_ansi.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 2 + [ctypes.c_char_p] * 2 + [ctypes.c_char_p]
@@ -77,36 +87,12 @@ def c_encoder():
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
         ]
         lib.aniterm_render_cells_rgb.restype = ctypes.c_int
+    if hasattr(lib, "aniterm_invalidate_rows"):
+        lib.aniterm_invalidate_rows.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+        ]
+        lib.aniterm_invalidate_rows.restype = None
     return lib
-
-
-def render_cells_rgb_fast(cells, masks=None, out=None):
-    """Bit-exact C float32 cell rasterizer (0-LSB match with cells.render, ~15-30x faster)."""
-    from aniterm.cells import render as _py_render
-    from aniterm.glyphs import CELL_H, CELL_W
-
-    m = ALPHA_MASKS if masks is None else masks
-    rows, cols = cells.glyph.shape
-    if out is None:
-        out = np.empty((rows * CELL_H, cols * CELL_W, 3), dtype=np.uint8)
-    c_out = out if (out.dtype == np.uint8 and out.flags.c_contiguous and out.shape == (rows * CELL_H, cols * CELL_W, 3)) else None
-    try:
-        lib = c_encoder()
-        if c_out is not None and hasattr(lib, "aniterm_render_cells_rgb"):
-            glyph, fg, bg = c_arrays(cells, check_glyphs=False)
-            m_f = np.ascontiguousarray(m, dtype=np.float32)
-            rc = lib.aniterm_render_cells_rgb(
-                glyph.ctypes.data, fg.ctypes.data, bg.ctypes.data,
-                m_f.ctypes.data, int(m_f.shape[0]), int(rows), int(cols),
-                c_out.ctypes.data,
-            )
-            if rc == 0:
-                return out
-    except OSError:
-        pass
-    rendered = _py_render(cells, masks=m)
-    np.copyto(out, rendered)
-    return out
 
 
 def c_encoder_available():
@@ -114,26 +100,210 @@ def c_encoder_available():
     try:
         c_encoder()
         return True
-    except OSError:
+    except (OSError, AttributeError):
         return False
+
+
+def _prepare_masks_f32_ptr(masks):
+    """Return (ptr, n_masks, keepalive_obj) for contiguous float32 (N, 12, 6) masks."""
+    cell_pix = CELL_H * CELL_W
+    if masks is None:
+        return _bytes_ptr(ALPHA_MASKS_F32_BYTES), len(CHARS), ALPHA_MASKS_F32_BYTES
+    if isinstance(masks, bytes):
+        return _bytes_ptr(masks), len(masks) // (cell_pix * 4), masks
+    if isinstance(masks, bytearray):
+        c_arr = (ctypes.c_uint8 * len(masks)).from_buffer(masks)
+        return ctypes.addressof(c_arr), len(masks) // (cell_pix * 4), (masks, c_arr)
+    if isinstance(masks, memoryview):
+        mv = masks.cast("B") if masks.c_contiguous else memoryview(masks.tobytes())
+        if not mv.readonly:
+            c_arr = (ctypes.c_uint8 * mv.nbytes).from_buffer(mv)
+            return ctypes.addressof(c_arr), mv.nbytes // (cell_pix * 4), (mv, c_arr)
+        raw = mv.tobytes()
+        return _bytes_ptr(raw), len(raw) // (cell_pix * 4), raw
+    if isinstance(masks, _MaskView):
+        if masks.dtype_name == "float32":
+            raw = masks.tobytes()
+            return _bytes_ptr(raw), int(masks.shape[0]), raw
+        raw = array("f", (1.0 if b else 0.0 for b in masks.tobytes())).tobytes()
+        return _bytes_ptr(raw), int(masks.shape[0]), raw
+    if isinstance(masks, _GridBuf):
+        if masks.dtype_name == "float32":
+            return masks.ctypes.data, int(masks.shape[0]), masks
+        raw = array("f", (float(v) for v in masks._flat_mv())).tobytes()
+        return _bytes_ptr(raw), int(masks.shape[0]), raw
+    if (
+        str(getattr(masks, "dtype", "")) == "float32"
+        and getattr(getattr(masks, "flags", None), "c_contiguous", False)
+        and hasattr(masks, "ctypes")
+        and hasattr(masks, "shape")
+    ):
+        return int(masks.ctypes.data), int(masks.shape[0]), masks
+    import numpy as np
+
+    m_f = np.ascontiguousarray(masks, dtype=np.float32)
+    return m_f.ctypes.data, int(m_f.shape[0]), m_f
+
+
+def _resolve_out_rgb(cells, rows, cols, out):
+    """Return (out_obj, out_ptr_or_None, keepalive) matching caller container type."""
+    img_shape = (rows * CELL_H, cols * CELL_W, 3)
+    img_nbytes = img_shape[0] * img_shape[1] * 3
+    if out is None:
+        if isinstance(cells.glyph, _GridBuf):
+            buf = _GridBuf(img_shape, "uint8")
+            return buf, buf.ctypes.data, buf
+        try:
+            import numpy as np
+
+            arr = np.empty(img_shape, dtype=np.uint8)
+            return arr, arr.ctypes.data, arr
+        except ImportError:
+            buf = _GridBuf(img_shape, "uint8")
+            return buf, buf.ctypes.data, buf
+
+    if isinstance(out, _GridBuf):
+        if out.dtype_name == "uint8" and out.shape == img_shape:
+            return out, out.ctypes.data, out
+        return out, None, out
+    if isinstance(out, bytearray):
+        if len(out) == img_nbytes:
+            c_arr = (ctypes.c_uint8 * img_nbytes).from_buffer(out)
+            return out, ctypes.addressof(c_arr), (out, c_arr)
+        return out, None, out
+    if isinstance(out, memoryview):
+        if not out.readonly and out.c_contiguous and out.nbytes == img_nbytes:
+            mv = out.cast("B")
+            c_arr = (ctypes.c_uint8 * img_nbytes).from_buffer(mv)
+            return out, ctypes.addressof(c_arr), (mv, c_arr)
+        return out, None, out
+    dtype_str = str(getattr(out, "dtype", ""))
+    flags = getattr(out, "flags", None)
+    if (
+        dtype_str == "uint8"
+        and flags is not None
+        and getattr(flags, "c_contiguous", False)
+        and tuple(getattr(out, "shape", ())) == img_shape
+    ):
+        return out, out.ctypes.data, out
+    return out, None, out
+
+
+def _render_cells_rgb_c(cells, masks=None, out=None):
+    """C-only fast path for cell rasterization; returns output buffer on success or None."""
+    rows, cols = cells.glyph.shape
+    out_obj, out_ptr, _out_keep = _resolve_out_rgb(cells, int(rows), int(cols), out)
+    if out_ptr is None:
+        return None
+    try:
+        lib = c_encoder()
+        if not hasattr(lib, "aniterm_render_cells_rgb"):
+            return None
+        glyph, fg, bg = c_arrays(cells, check_glyphs=False)
+        m_ptr, n_masks, _m_keep = _prepare_masks_f32_ptr(masks)
+        rc = lib.aniterm_render_cells_rgb(
+            glyph.ctypes.data, fg.ctypes.data, bg.ctypes.data,
+            m_ptr, int(n_masks), int(rows), int(cols),
+            out_ptr,
+        )
+        if rc == 0:
+            return out_obj
+    except (OSError, AttributeError):
+        pass
+    return None
+
+
+def render_cells_rgb_fast(cells, masks=None, out=None):
+    """Bit-exact C float32 cell rasterizer (0-LSB match with cells.render, ~15-30x faster)."""
+    res = _render_cells_rgb_c(cells, masks=masks, out=out)
+    if res is not None:
+        return res
+
+    rows, cols = cells.glyph.shape
+    img_shape = (int(rows) * CELL_H, int(cols) * CELL_W, 3)
+    m_for_np = masks
+    if isinstance(masks, (bytes, bytearray, memoryview)):
+        import numpy as np
+
+        raw = masks if isinstance(masks, bytes) else (bytes(masks) if isinstance(masks, bytearray) else masks.tobytes())
+        m_for_np = np.frombuffer(raw, dtype=np.float32).reshape(-1, CELL_H, CELL_W)
+    rendered = _render_numpy(cells, alpha=True, masks=m_for_np)
+    if out is None:
+        return rendered
+    if isinstance(out, bytearray):
+        out[:] = rendered.tobytes()
+    elif isinstance(out, memoryview):
+        out.cast("B")[:] = rendered.tobytes()
+    elif isinstance(out, _GridBuf):
+        if out.shape != img_shape or out.dtype_name != "uint8":
+            raise ValueError(f"out buffer shape/dtype mismatch: {out.shape} {out.dtype_name}")
+        raw_out = rendered.tobytes()
+        ctypes.memmove(out.ctypes.data, raw_out, len(raw_out))
+    else:
+        import numpy as np
+
+        np.copyto(out, rendered)
+    return out
+
+
+def _buf_dtype_name(x) -> str:
+    if isinstance(x, _GridBuf):
+        return x.dtype_name
+    return str(getattr(x, "dtype", ""))
+
+
+def _is_c_contiguous_buf(x, expected_dtype: str) -> bool:
+    if isinstance(x, _GridBuf):
+        return x.dtype_name == expected_dtype
+    return (
+        str(getattr(x, "dtype", "")) == expected_dtype
+        and bool(getattr(getattr(x, "flags", None), "c_contiguous", False))
+        and hasattr(x, "ctypes")
+        and hasattr(x, "shape")
+    )
+
+
+def _buf_min_max(x):
+    if hasattr(x, "min") and hasattr(x, "max"):
+        return x.min(), x.max()
+    mv = memoryview(x).cast("B").cast("q")
+    return min(mv), max(mv)
 
 
 def c_arrays(cells, shape=None, check_glyphs=True, n_glyphs=None):
     """Contiguous int64 glyphs and uint8 colours, checked so the C side cannot read or write past any array:
     glyph indices inside the table (when check_glyphs is True), colours (rows, cols, 3), and the grid equal
     to shape when given."""
-    glyph = cells.glyph if cells.glyph.dtype == np.int64 and cells.glyph.flags.c_contiguous else np.ascontiguousarray(cells.glyph, dtype=np.int64)
-    fg = cells.fg if cells.fg.dtype == np.uint8 and cells.fg.flags.c_contiguous else np.ascontiguousarray(cells.fg, dtype=np.uint8)
-    bg = cells.bg if cells.bg.dtype == np.uint8 and cells.bg.flags.c_contiguous else np.ascontiguousarray(cells.bg, dtype=np.uint8)
-    if glyph.ndim != 2 or fg.shape != glyph.shape + (3,) or bg.shape != fg.shape:
+    g_in, fg_in, bg_in = cells.glyph, cells.fg, cells.bg
+    if _is_c_contiguous_buf(g_in, "int64") and _is_c_contiguous_buf(fg_in, "uint8") and _is_c_contiguous_buf(bg_in, "uint8"):
+        glyph, fg, bg = g_in, fg_in, bg_in
+    else:
+        import numpy as np
+
+        glyph = g_in if _is_c_contiguous_buf(g_in, "int64") else np.ascontiguousarray(g_in, dtype=np.int64)
+        fg = fg_in if _is_c_contiguous_buf(fg_in, "uint8") else np.ascontiguousarray(fg_in, dtype=np.uint8)
+        bg = bg_in if _is_c_contiguous_buf(bg_in, "uint8") else np.ascontiguousarray(bg_in, dtype=np.uint8)
+    if len(glyph.shape) != 2 or tuple(fg.shape) != tuple(glyph.shape) + (3,) or tuple(bg.shape) != tuple(fg.shape):
         raise ValueError(f"cells must be (rows, cols) glyphs with (rows, cols, 3) colours, got {glyph.shape}, "
                          f"{fg.shape}, {bg.shape}")
-    if shape is not None and glyph.shape != tuple(shape):
+    if shape is not None and tuple(glyph.shape) != tuple(shape):
         raise ValueError(f"expected a {tuple(shape)} grid, got {glyph.shape}")
     limit = len(CHARS) if n_glyphs is None else int(n_glyphs)
-    if check_glyphs and glyph.size and not 0 <= glyph.min() <= glyph.max() < limit:
-        raise ValueError("glyph index out of range")
+    if check_glyphs and glyph.size:
+        gmin, gmax = _buf_min_max(glyph)
+        if not (0 <= gmin <= gmax < limit):
+            raise ValueError("glyph index out of range")
     return glyph, fg, bg
+
+
+def _to_gridbuf_1d(vals, dtype_name: str) -> _GridBuf:
+    if isinstance(vals, _GridBuf) and vals.dtype_name == dtype_name and vals.ndim == 1:
+        return vals
+    if hasattr(vals, "tolist"):
+        seq = vals.tolist()
+    else:
+        seq = list(vals)
+    return _GridBuf.from_sequence(seq, (len(seq),), dtype_name)
 
 
 class GlyphTables:
@@ -144,21 +314,171 @@ class GlyphTables:
         self.utf8 = bytes(utf8)
         self.lens = bytes(lens)
         self.byte_len = tuple(self.lens)
-        self.comp = np.ascontiguousarray(comp, dtype=np.int32)
-        self.shows = np.ascontiguousarray(shows, dtype=np.uint8)
+        self.comp = _to_gridbuf_1d(comp, "int32")
+        self.shows = _to_gridbuf_1d(shows, "uint8")
         self.comp_list = self.comp.tolist()
         self.shows_list = self.shows.tolist()
         self.n_glyphs = len(self.chars)
 
 
+def _extract_mask_spec(masks):
+    """Normalize any mask container into (n_glyphs, pixels_per_glyph, kind, payload).
+
+    kind is `"bool_bytes"` (payload is `bytes` of 0/1) or `"f32_bytes"` (payload is native float32 `bytes`).
+    Zero NumPy and zero PyTorch imports required unless a PyTorch Tensor is explicitly passed.
+    """
+    cell_pix = CELL_H * CELL_W
+    if masks is None:
+        return len(CHARS), cell_pix, "bool_bytes", MASK_BITS_BYTES
+    if hasattr(masks, "detach") and hasattr(masks, "cpu"):
+        t = masks.detach().float().cpu().contiguous()
+        shape = tuple(int(d) for d in t.shape)
+        n = shape[0] if len(shape) >= 2 else (t.numel() // cell_pix)
+        pix = (t.numel() // n) if n else cell_pix
+        return n, pix, "f32_bytes", t.numpy().tobytes()
+    if isinstance(masks, _MaskView):
+        n = masks.shape[0]
+        pix = (masks.size // n) if n else cell_pix
+        kind = "bool_bytes" if masks.dtype_name == "bool" else "f32_bytes"
+        return n, pix, kind, masks.tobytes()
+    if isinstance(masks, _GridBuf):
+        n = masks.shape[0] if masks.ndim >= 2 else (masks.size // cell_pix)
+        pix = (masks.size // n) if n else cell_pix
+        if masks.dtype_name == "bool":
+            return n, pix, "bool_bytes", masks.tobytes()
+        if masks.dtype_name == "float32":
+            return n, pix, "f32_bytes", masks.tobytes()
+        return n, pix, "f32_bytes", array("f", (float(v) for v in masks._flat_mv())).tobytes()
+    if isinstance(masks, bytes):
+        n = len(masks) // (cell_pix * 4)
+        return n, cell_pix, "f32_bytes", masks
+    if isinstance(masks, bytearray):
+        raw = bytes(masks)
+        n = len(raw) // (cell_pix * 4)
+        return n, cell_pix, "f32_bytes", raw
+    if isinstance(masks, memoryview):
+        fmt = masks.format
+        raw = masks.tobytes()
+        if fmt == "?":
+            shape = masks.shape
+            n = shape[0] if len(shape) >= 2 else (len(raw) // cell_pix)
+            pix = (len(raw) // n) if n else cell_pix
+            return n, pix, "bool_bytes", raw
+        if fmt in ("f", "<f", "=f"):
+            shape = masks.shape
+            total = len(raw) // 4
+            n = shape[0] if len(shape) >= 2 else (total // cell_pix)
+            pix = (total // n) if n else cell_pix
+            return n, pix, "f32_bytes", raw
+        n = len(raw) // (cell_pix * 4)
+        return n, cell_pix, "f32_bytes", raw
+    if isinstance(masks, array) and masks.typecode == "f":
+        n = len(masks) // cell_pix
+        return n, cell_pix, "f32_bytes", masks.tobytes()
+    if hasattr(masks, "dtype") and hasattr(masks, "shape") and hasattr(masks, "tobytes"):
+        shape = tuple(int(d) for d in masks.shape)
+        dtype_str = str(masks.dtype)
+        total = 1
+        for dim in shape:
+            total *= dim
+        n = shape[0] if len(shape) >= 2 else (total // cell_pix)
+        pix = (total // n) if n else cell_pix
+        flags = getattr(masks, "flags", None)
+        is_c = True if flags is None else bool(getattr(flags, "c_contiguous", True))
+        if dtype_str == "bool":
+            raw = masks.tobytes() if is_c else masks.copy().tobytes()
+            return n, pix, "bool_bytes", raw
+        if dtype_str == "float32":
+            raw = masks.tobytes() if is_c else masks.copy().tobytes()
+            return n, pix, "f32_bytes", raw
+        arr_f = masks.astype("float32", copy=False)
+        flags_f = getattr(arr_f, "flags", None)
+        is_cf = True if flags_f is None else bool(getattr(flags_f, "c_contiguous", True))
+        raw = arr_f.tobytes() if is_cf else arr_f.copy().tobytes()
+        return n, pix, "f32_bytes", raw
+    # Generic nested Python sequence fallback
+    seq = list(masks)
+    n = len(seq)
+    flat = []
+
+    def _collect(x):
+        if isinstance(x, (list, tuple)):
+            for item in x:
+                _collect(item)
+        else:
+            flat.append(float(x))
+
+    _collect(seq)
+    pix = (len(flat) // n) if n else cell_pix
+    return n, pix, "f32_bytes", array("f", flat).tobytes()
+
+
+def _glyph_tables_from_spec(n: int, pix: int, kind: str, payload: bytes):
+    rows_q = []
+    index = {}
+    shows = bytearray(n)
+    if kind == "bool_bytes":
+        u8_all = payload.translate(_BOOL_TO_U8)
+        for i in range(n):
+            off = i * pix
+            q = u8_all[off:off + pix]
+            rows_q.append(q)
+            index[q] = i
+            has_fg = 1 if any(q) else 0
+            has_bg = 2 if (pix > 0 and min(q) < 255) else 0
+            shows[i] = has_fg | has_bg
+    else:
+        floats = array("f")
+        floats.frombytes(payload)
+        _round = round
+        for i in range(n):
+            off = i * pix
+            q = bytes(max(0, min(255, int(_round(v * 255.0)))) for v in floats[off:off + pix])
+            rows_q.append(q)
+            index[q] = i
+            has_fg = 1 if any(q) else 0
+            has_bg = 2 if (pix > 0 and min(q) < 255) else 0
+            shows[i] = has_fg | has_bg
+    comp_list = [index.get(q.translate(_INV_U8), -1) for q in rows_q]
+    return (
+        _GridBuf.from_sequence(comp_list, (n,), "int32"),
+        _GridBuf.from_bytes(bytes(shows), (n,), "uint8"),
+    )
+
+
+def glyph_tables(masks=None):
+    """Per glyph: its complement's index (-1 if the table has none), and which colours it shows (bit 0: fg pixels,
+    bit 1: bg pixels). Supports bool masks, float32 [0, 1] masks, raw float32 bytes, _MaskView, and _GridBuf."""
+    n, pix, kind, payload = _extract_mask_spec(masks)
+    return _glyph_tables_from_spec(n, pix, kind, payload)
+
+
+GLYPH_COMP, GLYPH_SHOWS = _glyph_tables_from_spec(len(CHARS), CELL_H * CELL_W, "f32_bytes", ALPHA_MASKS_F32_BYTES)
+_GLYPH_COMP_LIST = GLYPH_COMP.tolist()
+_GLYPH_SHOWS_LIST = GLYPH_SHOWS.tolist()
+
+
 def custom_glyph_tables(masks, pua_base=0xE000):
     """Build GlyphTables for a custom (N, H, W) mask array (e.g. VQ-1024 PUA), or None if it matches stock ALPHA_MASKS."""
-    m = np.asarray(masks, dtype=np.float32)
-    n = len(m)
+    n, pix, kind, payload = _extract_mask_spec(masks)
     # Tolerate fp16/bf16 rounding (~2.5e-4) from GraphRenderer(half=True) so stock nets never emit PUA codepoints!
-    if n <= len(ALPHA_MASKS) and m.shape[1:] == ALPHA_MASKS.shape[1:] and np.allclose(m, ALPHA_MASKS[:n], atol=2e-3):
-        return None
-    comp, shows = glyph_tables(m)
+    if n <= len(CHARS) and pix == CELL_H * CELL_W:
+        if kind == "f32_bytes" and payload == ALPHA_MASKS_F32_BYTES[: n * pix * 4]:
+            return None
+        if kind == "bool_bytes":
+            floats = array("f", (1.0 if b else 0.0 for b in payload))
+        else:
+            floats = array("f")
+            floats.frombytes(payload)
+        stock_f = _stock_alpha_f32_array()
+        matches = True
+        for a, b in zip(floats, stock_f):
+            if abs(a - b) > 2e-3:
+                matches = False
+                break
+        if matches:
+            return None
+    comp, shows = _glyph_tables_from_spec(n, pix, kind, payload)
     chars = [" " if (i == 0 and int(shows[0]) == 2) else chr(pua_base + i) for i in range(n)]
     utf8 = b"".join(c.encode("utf-8").ljust(4, b"\0") for c in chars)
     lens = bytes(len(c.encode("utf-8")) for c in chars)
@@ -167,27 +487,65 @@ def custom_glyph_tables(masks, pua_base=0xE000):
 
 def glyph_tables_for_chars(chars, masks):
     """Build explicit GlyphTables for any subset of stock Unicode characters (never falling back to PUA)."""
-    m = np.asarray(masks, dtype=np.float32)
-    comp, shows = glyph_tables(m)
+    comp, shows = glyph_tables(masks)
     chars_t = tuple(chars)
     utf8 = b"".join(c.encode("utf-8").ljust(4, b"\0") for c in chars_t)
     lens = bytes(len(c.encode("utf-8")) for c in chars_t)
     return GlyphTables(chars_t, utf8, lens, comp, shows)
 
 
-def tables_for_net(net):
-    """Return custom GlyphTables if net uses a custom font (VQ-1024) or an explicit glyph subset, else None."""
-    if net is None or not hasattr(net, "masks"):
-        return None
-    from aniterm.glyphs import CELL_H, CELL_W
+def _looks_like_mask_buffer(obj) -> bool:
+    return (
+        isinstance(obj, (bytes, bytearray, memoryview, _GridBuf, _MaskView, array))
+        or (hasattr(obj, "dtype") and hasattr(obj, "shape") and hasattr(obj, "tobytes"))
+        or (hasattr(obj, "detach") and hasattr(obj, "cpu"))
+    )
 
-    masks_np = net.masks.detach().float().cpu().numpy().reshape(-1, CELL_H, CELL_W)
-    explicit_chars = getattr(net, "glyph_chars", None)
+
+def tables_for_net(net_or_renderer, glyph_chars=None):
+    """Return custom GlyphTables if net/renderer uses a custom font (VQ-1024) or explicit glyph subset, else None.
+
+    Accepts a NativeRenderer, PyTorch nn.Module, GraphRenderer, or raw float32 mask buffer.
+    """
+    if net_or_renderer is None:
+        return None
+
+    obj = net_or_renderer
+    explicit_chars = glyph_chars if glyph_chars is not None else getattr(obj, "glyph_chars", None)
+
+    masks_src = None
+    if hasattr(obj, "masks"):
+        m = getattr(obj, "masks")
+        masks_src = m() if callable(m) else m
+    elif _looks_like_mask_buffer(obj):
+        masks_src = obj
+    elif hasattr(obj, "net") and getattr(obj, "net") is not None:
+        inner = getattr(obj, "net")
+        if explicit_chars is None:
+            explicit_chars = getattr(inner, "glyph_chars", None)
+        if hasattr(inner, "masks"):
+            m = getattr(inner, "masks")
+            masks_src = m() if callable(m) else m
+
+    if masks_src is None:
+        if explicit_chars is None:
+            return None
+        if len(explicit_chars) == len(CHARS) and tuple(explicit_chars) == tuple(CHARS):
+            return None
+        if all(c in INDEX for c in explicit_chars):
+            stride = CELL_H * CELL_W * 4
+            masks_src = b"".join(
+                ALPHA_MASKS_F32_BYTES[INDEX[c] * stride:(INDEX[c] + 1) * stride]
+                for c in explicit_chars
+            )
+        else:
+            return None
+
     if explicit_chars is not None:
         if len(explicit_chars) == len(CHARS) and tuple(explicit_chars) == tuple(CHARS):
             return None
-        return glyph_tables_for_chars(explicit_chars, masks_np)
-    return custom_glyph_tables(masks_np)
+        return glyph_tables_for_chars(explicit_chars, masks_src)
+    return custom_glyph_tables(masks_src)
 
 
 class DiffWriter:
@@ -198,7 +556,8 @@ class DiffWriter:
         if not (0 < rows and 0 < cols and 0 <= top and 0 <= left and top + rows < 1000 and left + cols < 1000):
             raise ValueError("picture must fit inside a 999x999-cell screen")
         self.fd, self.lib, self.prev = fd, c_encoder(), None
-        self.shape, self.top, self.left, self.tolerance = (rows, cols), top, left, tolerance
+        self.shape, self.rows, self.cols = (rows, cols), rows, cols
+        self.top, self.left, self.tolerance = top, left, tolerance
         self.perceptual, self.use_rep = bool(perceptual), bool(use_rep)
         self.use_reverse, self.canon_solid = bool(use_reverse), bool(canon_solid)
         self.custom_tables = custom_tables
@@ -217,21 +576,25 @@ class DiffWriter:
         self._glyph_comp_ptr = self._glyph_comp.ctypes.data
         self._glyph_shows_ptr = self._glyph_shows.ctypes.data
         self.buffer = ctypes.create_string_buffer(self.lib.aniterm_ansi_diff_capacity(rows, cols))
-        self._shown_buf = (
-            np.empty((rows, cols), dtype=np.int64),
-            np.empty((rows, cols, 3), dtype=np.uint8),
-            np.empty((rows, cols, 3), dtype=np.uint8),
-        )
-        self._shown_ptrs = tuple(a.ctypes.data for a in self._shown_buf)
+        shown_cells = Cells.alloc(rows, cols)
+        self._shown_buf = (shown_cells.glyph, shown_cells.fg, shown_cells.bg)
+        self._shown_ptrs = shown_cells.ptrs()
 
     def encode(self, cells, cell_bytes=None):
         """Encode cells against what the screen shows into the buffer; returns the byte count. cell_bytes, an
         int32 array of the grid's shape, receives each cell's share of it."""
         # The buffer was sized for this writer's grid, so any other shape would overflow it in C.
         glyph, fg, bg = c_arrays(cells, self.shape, check_glyphs=False)
-        if cell_bytes is not None and (cell_bytes.dtype != np.int32 or cell_bytes.shape != self.shape
-                                       or not cell_bytes.flags.c_contiguous):
-            raise ValueError(f"cell_bytes must be a contiguous int32 array of shape {self.shape}")
+        if cell_bytes is not None:
+            if isinstance(cell_bytes, _GridBuf):
+                cb_ok = cell_bytes.dtype_name == "int32" and cell_bytes.shape == self.shape
+            else:
+                import numpy as np
+
+                cb_ok = (cell_bytes.dtype == np.int32 and cell_bytes.shape == self.shape
+                         and cell_bytes.flags.c_contiguous)
+            if not cb_ok:
+                raise ValueError(f"cell_bytes must be a contiguous int32 array of shape {self.shape}")
         # Safe in-place aliasing ONLY when self.prev is our own internal buffer (never mutates caller-owned prev!).
         if self.prev is self._shown_buf:
             prev_ptrs = self._shown_ptrs
@@ -263,9 +626,18 @@ class DiffWriter:
         """Mark specific grid rows dirty so the next diff repaints only those rows (no full-screen flash)."""
         if self.prev is None:
             return
+        row_list = [int(r) for r in rows]
+        if not row_list:
+            return
         prev_glyph = self.prev[0]
-        max_r = prev_glyph.shape[0]
-        for r in rows:
+        max_r, cols = int(prev_glyph.shape[0]), int(prev_glyph.shape[1])
+        if hasattr(self.lib, "aniterm_invalidate_rows"):
+            idx_arr = (ctypes.c_int32 * len(row_list))(*row_list)
+            self.lib.aniterm_invalidate_rows(
+                prev_glyph.ctypes.data, max_r, cols, idx_arr, len(row_list)
+            )
+            return
+        for r in row_list:
             if 0 <= r < max_r:
                 prev_glyph[r, :] = -1
 
@@ -293,7 +665,8 @@ class PyDiffWriter:
         if not (0 < rows and 0 < cols and 0 <= top and 0 <= left and top + rows < 1000 and left + cols < 1000):
             raise ValueError("picture must fit inside a 999x999-cell screen")
         self.fd, self.prev = fd, None
-        self.shape, self.top, self.left, self.tolerance = (rows, cols), top, left, tolerance
+        self.shape, self.rows, self.cols = (rows, cols), rows, cols
+        self.top, self.left, self.tolerance = top, left, tolerance
         self.perceptual, self.use_rep = bool(perceptual), bool(use_rep)
         self.use_reverse, self.canon_solid = bool(use_reverse), bool(canon_solid)
         self.custom_tables = custom_tables
@@ -314,6 +687,8 @@ class PyDiffWriter:
     def write(self, cells, overlay=b""):
         import os as _os
 
+        if tuple(cells.glyph.shape) != self.shape:
+            raise ValueError(f"cells grid shape {tuple(cells.glyph.shape)} does not match writer shape {self.shape}")
         prev_cells = Cells(*self.prev) if self.prev is not None else None
         text, shown = to_ansi_diff(
             cells, prev=prev_cells, top=self.top, left=self.left, tolerance=self.tolerance,
@@ -348,7 +723,16 @@ def to_ansi_diff_bytes(cells, prev=None, top=0, left=0, tolerance=0, perceptual=
     if prev is not None:
         writer.prev = c_arrays(prev, cells.glyph.shape, n_glyphs=writer._n_glyphs)
     size = writer.encode(cells)
-    return writer.buffer.raw[:size], Cells(*(a.copy() for a in writer.prev))
+    if isinstance(cells.glyph, _GridBuf):
+        shown = Cells(*(a.copy() for a in writer.prev))
+    else:
+        try:
+            import numpy as np
+
+            shown = Cells(*(np.array(a, copy=True) for a in writer.prev))
+        except ImportError:
+            shown = Cells(*(a.copy() for a in writer.prev))
+    return writer.buffer.raw[:size], shown
 
 
 def ansi_diff_batch(glyph, fg, bg, prev_glyph=None, prev_fg=None, prev_bg=None,
@@ -360,6 +744,8 @@ def ansi_diff_batch(glyph, fg, bg, prev_glyph=None, prev_fg=None, prev_bg=None,
     Takes contiguous (B, R, C) int64 glyphs and (B, R, C, 3) uint8 colours; returns
     (shown_glyph, shown_fg, shown_bg, cell_bytes, frame_bytes).
     """
+    import numpy as np
+
     if glyph_utf8 is None:
         glyph_utf8 = GLYPH_UTF8
     if glyph_len is None:
@@ -411,15 +797,19 @@ def to_ansi_bytes(cells):
 
 def to_ansi(cells):
     """Full-frame ANSI text, emitting a colour code only when it changes."""
-    colours = np.concatenate([cells.fg, cells.bg], -1)
-    changed = np.ones(cells.glyph.shape, dtype=bool)
-    changed[:, 1:] = (colours[:, 1:] != colours[:, :-1]).any(-1)
-    # Plain Python ints and strs: per-cell work on NumPy scalars is what made this slow.
-    chars = np.array(CHARS, dtype=object)[cells.glyph].tolist()
+    glyph_rows = cells.glyph.tolist()
+    fg_rows = cells.fg.tolist()
+    bg_rows = cells.bg.tolist()
     lines = []
-    for row_colours, row_changed, row_chars in zip(colours.tolist(), changed.tolist(), chars):
-        parts = [COLOUR_CODE % tuple(colour) + char if change else char
-                 for colour, change, char in zip(row_colours, row_changed, row_chars)]
+    for g_row, f_row, b_row in zip(glyph_rows, fg_rows, bg_rows):
+        parts = []
+        prev_colour = None
+        for g, f, b in zip(g_row, f_row, b_row):
+            colour = (f[0], f[1], f[2], b[0], b[1], b[2])
+            if colour != prev_colour:
+                parts.append(COLOUR_CODE % colour)
+                prev_colour = colour
+            parts.append(CHARS[g])
         lines.append("".join(parts) + "\x1b[0m")
     return "\n".join(lines) + "\n"
 
@@ -437,25 +827,6 @@ def within_colour(a, b, tolerance, perceptual=False):
 
 def within(a, b, tolerance, perceptual=False):
     return within_colour(a, b, tolerance, perceptual)
-
-
-def glyph_tables(masks=MASKS):
-    """Per glyph: its complement's index (-1 if the table has none), and which colours it shows (bit 0: fg pixels,
-    bit 1: bg pixels). Supports both bool masks and float32 [0, 1] masks."""
-    if masks.dtype == np.bool_:
-        q = np.where(masks, np.uint8(255), np.uint8(0))
-    else:
-        q = np.round(masks * 255).astype(np.uint8)
-    flat = q.reshape(len(q), -1)
-    index = {m.tobytes(): i for i, m in enumerate(flat)}
-    complement = np.array([index.get((255 - m).tobytes(), -1) for m in flat], np.int32)
-    shows = ((flat > 0).any(1) * 1 + (flat < 255).any(1) * 2).astype(np.uint8)
-    return complement, shows
-
-
-GLYPH_COMP, GLYPH_SHOWS = glyph_tables(ALPHA_MASKS)
-_GLYPH_COMP_LIST = GLYPH_COMP.tolist()
-_GLYPH_SHOWS_LIST = GLYPH_SHOWS.tolist()
 
 
 def colour_code(send_fg, send_bg, f, b):
@@ -522,6 +893,25 @@ def _emit_move(cursor, r, c, top, left):
     return f"\x1b[{top + r + 1};{left + c + 1}H"
 
 
+def _cells_from_lists(shown_glyph, shown_fg, shown_bg, rows, cols, prefer_gridbuf=False):
+    if not prefer_gridbuf:
+        try:
+            import numpy as np
+
+            return Cells(
+                np.array(shown_glyph, np.int64),
+                np.array(shown_fg, np.uint8).reshape(rows, cols, 3),
+                np.array(shown_bg, np.uint8).reshape(rows, cols, 3),
+            )
+        except ImportError:
+            pass
+    out = Cells.alloc(rows, cols)
+    out.glyph[:] = [g for row in shown_glyph for g in row]
+    out.fg[:] = [ch for row in shown_fg for px in row for ch in px]
+    out.bg[:] = [ch for row in shown_bg for px in row for ch in px]
+    return out
+
+
 def to_ansi_diff(cells, prev=None, top=0, left=0, tolerance=0, perceptual=False, use_rep=True,
                  use_reverse=True, canon_solid=True, custom_tables=None):
     """(ANSI text, cells as shown) turning a screen that shows prev into cells: changed cells only, with cursor moves.
@@ -532,6 +922,8 @@ def to_ansi_diff(cells, prev=None, top=0, left=0, tolerance=0, perceptual=False,
     Byte-identical to aniterm_ansi_diff in C.
     """
     rows, cols = cells.glyph.shape
+    if prev is not None and tuple(prev.glyph.shape) != (rows, cols):
+        raise ValueError(f"prev grid shape {tuple(prev.glyph.shape)} does not match cells shape {(rows, cols)}")
     glyph, fg, bg = cells.glyph.tolist(), cells.fg.tolist(), cells.bg.tolist()
     shown_glyph, shown_fg, shown_bg = [row[:] for row in glyph], [row[:] for row in fg], [row[:] for row in bg]
     if prev is not None:
@@ -715,13 +1107,16 @@ def to_ansi_diff(cells, prev=None, top=0, left=0, tolerance=0, perceptual=False,
     if cur_rev:
         parts.append("\x1b[27m")
 
-    shown = Cells(np.array(shown_glyph, np.int64), np.array(shown_fg, np.uint8).reshape(cells.fg.shape),
-                  np.array(shown_bg, np.uint8).reshape(cells.bg.shape))
+    shown = _cells_from_lists(
+        shown_glyph, shown_fg, shown_bg, rows, cols, prefer_gridbuf=isinstance(cells.glyph, _GridBuf)
+    )
     return "".join(parts), shown
 
 
 def _parse_ansi_py(text, rows, cols):
     """Python oracle: parse SGR-coloured text into cells, resolving reverse video to the colours shown."""
+    import numpy as np
+
     glyph = np.zeros((rows, cols), dtype=np.int64)
     fg_out = np.zeros((rows, cols, 3), dtype=np.uint8)
     bg_out = np.zeros((rows, cols, 3), dtype=np.uint8)
@@ -748,6 +1143,8 @@ def _parse_ansi_py(text, rows, cols):
 
 def parse_ansi(text, rows, cols):
     """Parse SGR-coloured text into cells, resolving reverse video to the colours shown (C fast path)."""
+    import numpy as np
+
     data = text.encode("utf-8")
     glyph = np.empty((rows, cols), dtype=np.int64)
     fg_out = np.empty((rows, cols, 3), dtype=np.uint8)
@@ -761,7 +1158,7 @@ def parse_ansi(text, rows, cols):
         )
         if rc == 0:
             return Cells(glyph, fg_out, bg_out)
-    except OSError:
+    except (OSError, AttributeError):
         pass
     return _parse_ansi_py(text, rows, cols)
 

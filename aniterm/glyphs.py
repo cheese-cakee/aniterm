@@ -5,35 +5,119 @@ patterns), diagonal wedges, hourglasses, 1/8th blocks/lines, shades/checkerboard
 tools/extract_mosaic_masks.py rasterised from Cascadia Mono into mosaic_masks.npz.
 """
 
+from array import array
+import ast
 import functools
 import os
+from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
-from pathlib import Path
-
-import numpy as np
+import zipfile
 
 from aniterm._constants import GLYPH_TIER_NAMES
-from aniterm.base_glyphs import BASE_CHARS, BASE_MASKS, CELL_H, CELL_W, sextant_char  # noqa: F401
+from aniterm import base_glyphs as _base_glyphs
+from aniterm.base_glyphs import (  # noqa: F401
+    BASE_CHARS,
+    BASE_MASK_BYTES,
+    CELL_H,
+    CELL_W,
+    _MaskView,
+    sextant_char,
+)
 
 MOSAIC_MASKS_FILE = Path(__file__).with_name("mosaic_masks.npz")
 
+_NONZERO_TO_ONE = bytes([0] + [1] * 255)
+_NATIVE_LITTLE = sys.byteorder == "little"
+
+
+def _parse_npy(raw: bytes) -> tuple[str, tuple[int, ...], bytes]:
+    """Minimal stdlib-only NumPy .npy v1/v2/v3 parser returning (descr, shape, payload_bytes)."""
+    if len(raw) < 10 or raw[:6] != b"\x93NUMPY":
+        raise ValueError("invalid .npy magic header")
+    major, _minor = raw[6], raw[7]
+    if major == 1:
+        header_len = struct.unpack_from("<H", raw, 8)[0]
+        header_start = 10
+    elif major in (2, 3):
+        header_len = struct.unpack_from("<I", raw, 8)[0]
+        header_start = 12
+    else:
+        raise ValueError(f"unsupported .npy version {major}.{_minor}")
+    encoding = "utf-8" if major >= 3 else "latin1"
+    header = ast.literal_eval(raw[header_start:header_start + header_len].decode(encoding).strip())
+    if header.get("fortran_order", False):
+        raise ValueError("Fortran-order .npy arrays are not supported")
+    return str(header["descr"]), tuple(int(d) for d in header["shape"]), raw[header_start + header_len:]
+
+
+def _decode_int_array(descr: str, shape: tuple[int, ...], payload: bytes) -> list[int]:
+    count = 1
+    for dim in shape:
+        count *= dim
+    endian = "<" if descr[0] in ("<", "|", "=") else ">"
+    code_map = {"i4": "i", "u4": "I", "i8": "q", "u8": "Q", "i2": "h", "u2": "H", "i1": "b", "u1": "B"}
+    fmt_char = code_map.get(descr[1:])
+    if fmt_char is None:
+        raise ValueError(f"unsupported codepoints dtype {descr!r}")
+    return list(struct.unpack_from(f"{endian}{count}{fmt_char}", payload, 0))
+
+
+def _decode_f32_native_bytes(descr: str, payload: bytes) -> bytes:
+    if descr in ("<f4", "=f4") and _NATIVE_LITTLE:
+        return payload
+    if descr in (">f4", "=f4") and not _NATIVE_LITTLE:
+        return payload
+    if descr in ("<f4", ">f4"):
+        vals = array("f")
+        vals.frombytes(payload)
+        vals.byteswap()
+        return vals.tobytes()
+    if descr in ("<f8", ">f8", "=f8"):
+        endian = "<" if descr[0] in ("<", "=") else ">"
+        n = len(payload) // 8
+        return array("f", struct.unpack_from(f"{endian}{n}d", payload, 0)).tobytes()
+    raise ValueError(f"unsupported alpha_masks dtype {descr!r}")
+
 
 def mosaic_glyphs():
-    """Mosaic characters, binary masks (bool), and fractional coverage masks (float32 in [0, 1])."""
+    """Mosaic characters, binary masks (bytes of 0/1), and fractional coverage masks (float32 bytes in [0, 1])."""
     if not MOSAIC_MASKS_FILE.exists():
         raise FileNotFoundError(f"{MOSAIC_MASKS_FILE} is missing; regenerate it with tools/extract_mosaic_masks.py")
-    data = np.load(MOSAIC_MASKS_FILE)
-    masks = data["masks"].astype(bool)
-    alpha_masks = data["alpha_masks"].astype(np.float32) if "alpha_masks" in data else masks.astype(np.float32)
-    return [chr(c) for c in data["codepoints"]], masks, alpha_masks
+    with zipfile.ZipFile(MOSAIC_MASKS_FILE, "r") as zf:
+        names = set(zf.namelist())
+        cp_descr, cp_shape, cp_raw = _parse_npy(zf.read("codepoints.npy"))
+        codepoints = _decode_int_array(cp_descr, cp_shape, cp_raw)
+        chars = [chr(c) for c in codepoints]
+
+        m_descr, m_shape, m_raw = _parse_npy(zf.read("masks.npy"))
+        if m_descr not in ("|b1", "|u1", "|i1"):
+            raise ValueError(f"unsupported masks dtype {m_descr!r}")
+        expected_pix = len(chars) * CELL_H * CELL_W
+        if m_shape != (len(chars), CELL_H, CELL_W) or len(m_raw) < expected_pix:
+            raise ValueError(f"unexpected masks shape {m_shape}")
+        masks_bytes = m_raw[:expected_pix].translate(_NONZERO_TO_ONE)
+
+        if "alpha_masks.npy" in names:
+            a_descr, a_shape, a_raw = _parse_npy(zf.read("alpha_masks.npy"))
+            if a_shape != (len(chars), CELL_H, CELL_W):
+                raise ValueError(f"unexpected alpha_masks shape {a_shape}")
+            alpha_bytes = _decode_f32_native_bytes(a_descr, a_raw)
+        else:
+            alpha_bytes = array("f", (1.0 if b else 0.0 for b in masks_bytes)).tobytes()
+
+    return chars, masks_bytes, alpha_bytes
 
 
-_MOSAIC_CHARS, _MOSAIC_MASKS, _MOSAIC_ALPHA_MASKS = mosaic_glyphs()
+_MOSAIC_CHARS, _MOSAIC_MASK_BYTES, _MOSAIC_ALPHA_F32_BYTES = mosaic_glyphs()
 CHARS = BASE_CHARS + _MOSAIC_CHARS
-MASKS = np.concatenate([BASE_MASKS, _MOSAIC_MASKS])
-ALPHA_MASKS = np.concatenate([BASE_MASKS.astype(np.float32), _MOSAIC_ALPHA_MASKS])
+_BASE_MASK_FLAT = b"".join(BASE_MASK_BYTES)
+_BASE_ALPHA_F32_BYTES = array("f", (1.0 if b else 0.0 for b in _BASE_MASK_FLAT)).tobytes()
+MASK_BITS_BYTES = _BASE_MASK_FLAT + _MOSAIC_MASK_BYTES
+ALPHA_MASKS_F32_BYTES = _BASE_ALPHA_F32_BYTES + _MOSAIC_ALPHA_F32_BYTES
+
 INDEX = {char: i for i, char in enumerate(CHARS)}
 HALF_BLOCK = INDEX["▀"]
 SPACE = INDEX[" "]
@@ -51,11 +135,39 @@ GLYPH_TIERS = {
     "full": tuple(range(len(CHARS))),
 }
 
+_MASKS_NP = None
+_ALPHA_MASKS_NP = None
+
+
+def __getattr__(name):
+    global _MASKS_NP, _ALPHA_MASKS_NP
+    if name == "BASE_MASKS":
+        return getattr(_base_glyphs, "BASE_MASKS")
+    if name == "MASKS":
+        try:
+            import numpy as np
+        except ImportError:
+            return _MaskView(MASK_BITS_BYTES, (len(CHARS), CELL_H, CELL_W), "bool")
+        if _MASKS_NP is None:
+            _MASKS_NP = np.frombuffer(MASK_BITS_BYTES, dtype=np.bool_).reshape(
+                len(CHARS), CELL_H, CELL_W
+            ).copy()
+        return _MASKS_NP
+    if name == "ALPHA_MASKS":
+        try:
+            import numpy as np
+        except ImportError:
+            return _MaskView(ALPHA_MASKS_F32_BYTES, (len(CHARS), CELL_H, CELL_W), "float32")
+        if _ALPHA_MASKS_NP is None:
+            _ALPHA_MASKS_NP = np.frombuffer(ALPHA_MASKS_F32_BYTES, dtype=np.float32).reshape(
+                len(CHARS), CELL_H, CELL_W
+            ).copy()
+        return _ALPHA_MASKS_NP
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 def _sfnt_has_codepoints(path: Path, codepoints=(0x1CD00, 0x1CE1A)) -> bool:
     """Fast pure-Python SFNT cmap format-12 check for non-BMP Unicode 16 coverage (no external deps)."""
-    import struct
-
     try:
         with open(path, "rb") as f:
             head = f.read(12)
@@ -193,22 +305,24 @@ def detect_glyph_tier(env=None):
     return "blocks", "universal BMP blocks (16 glyphs; run `aniterm setup` for 739-glyph Cascadia Mono)"
 
 
-def apply_glyph_tier(net, tier="auto", env=None):
-    """Subset a stock v2/v3 network to the requested/detected glyph tier without retraining.
+def resolve_glyph_tier(
+    n_glyphs: int,
+    tier: str = "auto",
+    env=None,
+) -> tuple[str, str, tuple[int, ...] | None, tuple[str, ...] | None]:
+    """Pure zero-dependency glyph tier resolution for both native and PyTorch renderers.
 
-    Custom-font models (e.g. VQ-1024 where n_glyphs > len(CHARS)) are returned unchanged.
-    Returns (net_out, resolved_tier, reason).
+    Returns (resolved_tier, reason, keep_indices_or_None, glyph_chars_or_None).
+    For `"custom"` (e.g. VQ-1024 where n_glyphs != 739) and `"full"`, both
+    `keep_indices` and `glyph_chars` are `None` for zero-copy stock tables.
     """
-    from aniterm.net import subset_net
-
     t = (tier or "auto").strip().lower()
     if t not in GLYPH_TIER_NAMES:
         raise ValueError(f"unknown glyph tier {tier!r}; choose from {', '.join(GLYPH_TIER_NAMES)}")
 
-    n_g = int(getattr(net, "n_glyphs", len(CHARS)))
-    # Custom-vocab / PUA models (e.g. VQ-1024) stay untouched.
+    n_g = int(n_glyphs)
     if n_g != len(CHARS):
-        return net, "custom", f"custom {n_g}-glyph vocabulary"
+        return "custom", f"custom {n_g}-glyph vocabulary", None, None
 
     if t == "auto":
         resolved, reason = detect_glyph_tier(env=env)
@@ -216,7 +330,23 @@ def apply_glyph_tier(net, tier="auto", env=None):
         resolved, reason = t, f"--glyphs {t}"
 
     if resolved == "full":
-        return net, "full", reason
+        return "full", reason, None, None
     keep = GLYPH_TIERS[resolved]
     chars = tuple(CHARS[i] for i in keep)
+    return resolved, reason, keep, chars
+
+
+def apply_glyph_tier(net, tier="auto", env=None):
+    """Subset a stock v2/v3 network to the requested/detected glyph tier without retraining.
+
+    Custom-font models (e.g. VQ-1024 where n_glyphs > len(CHARS)) are returned unchanged.
+    Returns (net_out, resolved_tier, reason).
+    """
+    n_g = int(getattr(net, "n_glyphs", len(CHARS)))
+    resolved, reason, keep, chars = resolve_glyph_tier(n_g, tier=tier, env=env)
+    if resolved == "full" or keep is None:
+        return net, resolved, reason
+
+    from aniterm.net import subset_net
+
     return subset_net(net, keep, chars=chars), resolved, reason

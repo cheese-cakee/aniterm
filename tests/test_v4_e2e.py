@@ -296,7 +296,7 @@ def test_verify_regressions_weights_bench_mpv_config_cjk_cache(tmp_path, monkeyp
 
     # 3. `aniterm-mpv --version` works cleanly + space-separated --force-media-title
     assert main_mpv(["--version"]) == 0
-    assert "0.4.1" in capsys.readouterr().out
+    assert "0.5.0" in capsys.readouterr().out
     argv = translate_mpv_args(["--force-media-title", "Ep 1", "--start", "12.5", "https://ex.test/v.m3u8"])
     assert argv == ["--title", "Ep 1", "--start", "12.5", "https://ex.test/v.m3u8"]
 

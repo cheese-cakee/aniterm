@@ -18,21 +18,11 @@ import time
 from aniterm.sources import build_ffmpeg_header_args, ffmpeg_input_spec, is_url
 
 
-def _find_audio_lib():
-    here = Path(__file__).parent
-    for ext in (".so", ".dylib", ".dll"):
-        p = here / f"_audio{ext}"
-        if p.is_file():
-            return p
-    return here / "_audio.so"
-
-
-AUDIO_LIBRARY = _find_audio_lib()
-
-
 @functools.cache
 def c_audio():
-    lib = ctypes.CDLL(str(AUDIO_LIBRARY))
+    from aniterm._native import load_audio_lib
+
+    lib = load_audio_lib()
     lib.aniterm_audio_create.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
     lib.aniterm_audio_create.restype = ctypes.c_void_p
     lib.aniterm_audio_set_paused.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -54,7 +44,7 @@ def c_audio_available():
     try:
         c_audio()
         return True
-    except OSError:
+    except (OSError, AttributeError):
         return False
 
 

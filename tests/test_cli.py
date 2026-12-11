@@ -169,34 +169,62 @@ def test_build_vq_font_accepts_npz_and_npy(tmp_path):
 def test_demo_keep_bias_and_cuda_without_nvcc_fallback(monkeypatch, tmp_path):
     import torch
     from aniterm import demo as demo_mod
+    from aniterm import infer as infer_mod
     from aniterm import play as play_mod
     from aniterm.net import GlyphNetV3
-
-    tiny = GlyphNetV3(width=8, unet_width=8, pre_depth=1, unet_depth=1, post_depth=1, use_film=False).eval()
-    used_keep = []
 
     class DummyWriter:
         def write(self, cells):
             return 42
 
-    class SpyNetRenderer:
-        def __init__(self, net, keep_bias=0.0):
-            self.net = net
-            used_keep.append(keep_bias)
+    monkeypatch.setattr(play_mod, "make_diff_writer", lambda *a, **k: DummyWriter())
+    monkeypatch.setattr(play_mod, "write_all", lambda *a, **k: None)
+    monkeypatch.setattr(sys.stdout, "fileno", lambda: 1)
+
+    # 1. Default `.safetensors` preset (`v3.2`) uses NativeRenderer and forwards keep_bias.
+    native_keep = []
+
+    class SpyNativeRenderer:
+        def __init__(self, ckpt_path, *, glyph_tier="auto", lam=0.0, keep_bias=0.0, offline=False, **_kw):
+            self.glyph_tier = glyph_tier
+            self.backend = "cpu-test"
+            native_keep.append(float(keep_bias))
 
         def __call__(self, frame):
             return "cells"
 
-    monkeypatch.setattr("aniterm.net.load_net", lambda *a, **k: tiny)
-    monkeypatch.setattr("aniterm.net.NetRenderer", SpyNetRenderer)
-    monkeypatch.setattr(play_mod, "cuda_kernels_built", lambda: False)
-    monkeypatch.setattr(play_mod, "make_diff_writer", lambda *a, **k: DummyWriter())
-    monkeypatch.setattr(play_mod, "write_all", lambda *a, **k: None)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(sys.stdout, "fileno", lambda: 1)
+        def reset(self):
+            pass
 
-    rc = demo_mod.run_demo(net_spec="v3.2", duration=0.05, fps=24.0, keep_bias=2.5, synthetic=True)
-    assert rc == 0 and used_keep == [2.5]
+        def close(self):
+            pass
+
+    monkeypatch.setattr(infer_mod, "NativeRenderer", SpyNativeRenderer)
+    rc_native = demo_mod.run_demo(net_spec="v3.2", duration=0.05, fps=24.0, keep_bias=2.5, synthetic=True)
+    assert rc_native == 0 and native_keep == [2.5]
+
+    # 2. Explicit legacy `.pt` fallback on CUDA without compiled kernels routes to TorchRendererAdapter.
+    tiny = GlyphNetV3(width=8, unet_width=8, pre_depth=1, unet_depth=1, post_depth=1, use_film=False).eval()
+    torch_keep = []
+
+    class SpyTorchAdapter:
+        def __init__(self, net, lam=0.0, keep_bias=0.0, fast_fallback=True):
+            self.net = net
+            torch_keep.append(float(keep_bias))
+
+        def __call__(self, frame):
+            return "cells"
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(play_mod, "load_net", lambda *a, **k: tiny)
+    monkeypatch.setattr(play_mod, "TorchRendererAdapter", SpyTorchAdapter)
+    monkeypatch.setattr(play_mod, "cuda_kernels_built", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    rc_torch = demo_mod.run_demo(net_spec="legacy.pt", duration=0.05, fps=24.0, keep_bias=2.5, synthetic=True)
+    assert rc_torch == 0 and torch_keep == [2.5]
 
 
 def test_demo_default_uses_official_jjk_specialz_url(monkeypatch, tmp_path):

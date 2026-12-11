@@ -565,3 +565,51 @@ def test_cv4_ytdlp_atomic_staging_no_cache_poison(tmp_path, monkeypatch):
     cdir = media_cache_dir(tmp_path)
     assert list(cdir.iterdir()) == []
 
+
+def test_interactive_hub_persistent_loop(tmp_path, monkeypatch):
+    from aniterm import cli as cli_mod
+    from aniterm.cli import _hub_parse_line, _interactive_launcher
+
+    assert _hub_parse_line('aniterm "My Anime [01].mkv" --preset smooth') == ["My Anime [01].mkv", "--preset", "smooth"]
+    assert _hub_parse_line("   ") == []
+    assert _hub_parse_line('"unterminated.mp4') == ["unterminated.mp4"]
+
+    sub = tmp_path / "anime"
+    sub.mkdir()
+    ep1 = sub / "ep01.mp4"
+    ep1.write_bytes(b"")
+    monkeypatch.chdir(tmp_path)
+
+    dispatched = []
+    orig_main = cli_mod.main
+
+    def _spy_main(argv=None):
+        dispatched.append(list(argv or []))
+        if argv and argv[0] == "demo" and "--help" in argv:
+            raise SystemExit(0)
+        return 0
+
+    monkeypatch.setattr(cli_mod, "main", _spy_main)
+    inputs = iter([
+        "?",
+        "ls",
+        "cd anime",
+        "1",
+        "aniterm demo --help",
+        "doctor --no-swatch",
+        "q",
+    ])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
+    try:
+        rc = _interactive_launcher("0.4.1", color_mode="never")
+        assert rc == 0
+    finally:
+        monkeypatch.setattr(cli_mod, "main", orig_main)
+
+    assert dispatched == [
+        ["play", str(ep1)],
+        ["demo", "--help"],
+        ["doctor", "--no-swatch"],
+    ]
+
+

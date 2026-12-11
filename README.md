@@ -7,7 +7,7 @@
 </picture>
 
 Play anime in your terminal using pure UTF-8 text and 24-bit ANSI colors.<br>
-No Sixel, no Kitty graphics. **222+ fps** on a laptop GPU.
+No Sixel, no Kitty graphics. **Zero PyTorch, zero NumPy (~4.5 MB install, `<40 ms` startup).** **222+ fps** on a laptop GPU.
 
 [![Release](https://img.shields.io/github/v/release/cheese-cakee/aniterm?style=flat-square&color=blue)](https://github.com/cheese-cakee/aniterm/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/cheese-cakee/aniterm/ci.yml?style=flat-square&label=CI)](https://github.com/cheese-cakee/aniterm/actions/workflows/ci.yml)
@@ -24,25 +24,32 @@ No Sixel, no Kitty graphics. **222+ fps** on a laptop GPU.
 
 ## Hardware Support
 
-| Platform | Backend | Expected Speed (`160×45` / `288×81`) |
+Prebuilt native wheels ship for **Linux x86_64**, **macOS Apple Silicon (ARM64)**, and **Windows x64** — zero PyTorch, zero NumPy, zero cuBLAS/cuDNN at runtime.
+
+| Platform | Native Engine | Expected Speed (`160×45` / `288×81`) |
 |---|---|---|
-| **Linux / WSL2 + NVIDIA GPU (RTX 20xx+)** | FP16 Tensor-Core CUDA Graphs + C | **445 fps** / **222 fps** *(measured on RTX 4050)* |
-| **macOS Apple Silicon (M2–M4) / AMD ROCm** | Optimized GEMM PyTorch MPS / ROCm + C | **Real-time** at `160×45` (GPU-accelerated) |
-| **Linux / macOS / Windows CPU-only** | PyTorch CPU fallback (+ C ANSI on Linux/macOS) | Low FPS — best at smaller terminal grids (`~100×28`) |
+| **Linux / WSL2 / Windows + NVIDIA GPU (RTX 20xx+)** | Native C/CUDA FP16 WMMA Tensor-Core engine + CUDA Graphs | **445+ fps** / **222+ fps** *(measured on RTX 4050)* |
+| **macOS Apple Silicon (M1–M4)** | Native C + Apple Accelerate AMX + CoreAudio | **Real-time** at `160×45` (zero PyTorch) |
+| **Linux / Windows CPU-only** | Native C AVX2/NEON multi-threaded engine + miniaudio | Real-time on compact terminal grids (`~100×28` – `160×45`) |
 
 ## Quickstart
 
-Needs Python 3.12+, `ffmpeg`/`ffprobe`, and any 24-bit truecolor terminal. Weights auto-download on first run (SHA-256 verified `.safetensors`).
+Needs Python 3.12+, `ffmpeg`/`ffprobe`, and any 24-bit truecolor terminal. Weights (~1.7 MiB) auto-download on first run (SHA-256 verified `.safetensors`).
 
-**One-command install (skips `ffmpeg`, `uv`, or PyTorch if already present on your system):**
+**Try instantly in ~2 seconds (~4.5 MB total, zero PyTorch):**
+```bash
+uvx aniterm-cli demo
+```
+
+**One-command install (Linux / WSL2 / macOS — installs `ffmpeg` & `uv` only if missing):**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/cheese-cakee/aniterm/main/install.sh | sh
 ```
 
-**Or install directly from PyPI (includes `yt-dlp`, subtitles, and prebuilt Linux CUDA / macOS ARM64 binaries):**
+**Or install directly from PyPI (Linux CUDA, macOS ARM64 & Windows x64 wheels):**
 ```bash
-uv tool install aniterm-cli --torch-backend=auto   # auto-picks CUDA / MPS / CPU PyTorch
-# or inside an existing PyTorch venv (skips re-downloading torch):
+uv tool install aniterm-cli        # ~4.5 MB, installs in ~2 seconds
+# or:
 pip install aniterm-cli
 ```
 
@@ -50,11 +57,12 @@ pip install aniterm-cli
 ```bash
 git clone https://github.com/cheese-cakee/aniterm.git && cd aniterm
 pip install -e .
-PATH=/usr/local/cuda/bin:$PATH make all        # builds C ANSI/player/audio + CUDA kernels
+PATH=/usr/local/cuda/bin:$PATH make all        # builds _core, _audio & _infer_cuda (or `make cpu`)
 ```
 
 **Play anything:**
 ```bash
+aniterm                                        # open interactive `aniterm>` hub
 aniterm demo                                   # stream JJK S2 OP ("SPECIALZ") via YouTube (cached after 1st run)
 aniterm video.mp4                              # audio, native UTF-8 subtitles & perceptual diff ON
 aniterm ./episodes/ --loop                     # play a folder or .m3u playlist (< / > prev/next)
@@ -120,7 +128,7 @@ Evaluated on held-out non-credits frames of [*Sol Levante*](https://opencontent.
 | **`v3.2` (default)** | Stock 739α | **0.1379** | 0.7315 | 0.9105 | 0.01163 | **1.142** | **0.001** |
 | **`vq1024`** *(optional)* | `AnitermVQ1024.ttf` | **0.0690** | **0.8152** | **0.9428** | **0.00952** | 1.392 | **0.001** |
 
-**Speed on RTX 4050 Laptop GPU** (`GraphRenderer fp16`, interleaved median `[IQR]`, `0.017/255` pixel MAE vs `fp32`)
+**Speed on RTX 4050 Laptop GPU** (`fp16` Tensor-Core CUDA Graphs, interleaved median `[IQR]`, `0.017/255` pixel MAE vs `fp32`)
 
 | Grid | Canvas | Latency | Throughput |
 |---|---|---:|---:|
@@ -143,9 +151,9 @@ aniterm video.mp4 --net vq1024
 ## Troubleshooting
 
 - **Seeing `□` tofu boxes?** Your terminal font lacks Unicode 16 octants (`U+1CD00..`). `aniterm` auto-selects a safe tier by default; force `--glyphs octants` (Ghostty/Kitty), `--glyphs sextants`, or `--glyphs blocks`, or install **Cascadia Mono ≥ 2404.23** (`aniterm setup`).
-- **YouTube URL fails with HTTP 403 / format error?** Install `yt-dlp` plus a JS runtime (`deno` or Node 20+), or pass `--cookies-from-browser chrome`.
-- **No sound in WSL2 / SSH?** Audio auto-disables over SSH. Locally, prebuilt wheels include the native C `miniaudio` engine (from source: `make audio`), or install `ffplay`.
-- **Low FPS?** Run `aniterm doctor` to confirm CUDA/MPS is active. On CPU-only hosts, shrink the terminal window or pass `--preset smooth`.
+- **YouTube URL fails with HTTP 403 / format error?** Install a JS runtime (`deno` or Node 20+), or pass `--cookies-from-browser chrome`.
+- **No sound in WSL2 / SSH?** Audio auto-disables over SSH. Locally, prebuilt Linux/macOS/Windows wheels include the native C `miniaudio` engine (from source: `make cpu` / `make audio`), or install `ffplay`.
+- **Low FPS?** Run `aniterm doctor` to confirm the active native backend (`cuda-wmma`, `cpu-accelerate`, or `cpu-avx2`). On CPU-only hosts, shrink the terminal window or pass `--preset smooth`.
 
 ## Weights
 
@@ -163,27 +171,31 @@ Weights download automatically into `~/.cache/aniterm` (SHA-256 verified, `.safe
 ### Pipeline
 
 ```text
-ffmpeg / yt-dlp cache -> C pthread DecoderReader (or Python fallback)
-                      -> FP16 WMMA Oklab Solver + Warp Bitonic Top-32 (or GEMM MPS/ROCm/CPU)
+ffmpeg / yt-dlp cache -> Native C DecoderReader (_core, or Python pipe fallback)
+                      -> Native C/CUDA FP16 WMMA Oklab Solver + Warp Bitonic Top-32 (_infer_cuda)
+                         or Native C Apple Accelerate AMX / AVX2 / NEON Engine (_core)
                       -> GlyphNetV3 (DWConvGRU + 2x U-Net + nonlinear reranker, CUDA Graphs)
                       -> Native UTF-8 Subtitle & HUD Compositor (row-only dirty invalidation)
-                      -> Runtime-AVX2 C ANSI Diff Encoder (4-state 7m/27m Viterbi DP, REP, ?2026)
-                      -> Closed-loop C miniaudio Engine (or ffplay fallback)
+                      -> Runtime-AVX2 C ANSI Diff Encoder (_core: 4-state 7m/27m Viterbi DP, REP, ?2026)
+                      -> Closed-loop C miniaudio Engine (_audio: CoreAudio / WASAPI / Pulse / ALSA)
 ```
 
-- **Solver (`csrc/features_tc.cu`):** 3-term Ozaki FP16 WMMA least-squares in IEC sRGB ↔ Oklab space (`1.53e-7` max error) + 2-per-64-bucket warp bitonic Top-32 shortlist (`99.49%` Top-12 recall), with multi-arch fatbin support and safe fallbacks for GTX 16xx / older GPUs / MPS / ROCm.
-- **Model (`aniterm/net.py`, `aniterm/train_v3.py`, `csrc/glyph_kernels.cu`):** `GlyphNetV3` (`370k` params) trained in two stages: Stage-1 multi-cell STE (Oklab + Sobel + LPIPS), then Stage-2 lattice RLOO GRPO with a frozen KL anchor to cut static flicker ~2×. Supports zero-retrain runtime glyph subsetting (`subset_net`).
+- **Zero-PyTorch Native Runtime (`_core`, `_infer_cuda`, `_audio`):** Runtime playback uses zero PyTorch, zero NumPy, and zero cuBLAS/cuDNN — just Python stdlib + `ctypes` calling C11/CUDA shared libraries (`~4.5 MB` total install, `<40 ms` startup).
+- **CUDA Engine (`csrc/infer_cuda.cu`):** Standalone multi-arch fatbin (`sm_75, 80, 86, 89 + PTX`) combining the 3-term Ozaki FP16 WMMA Oklab least-squares solver (`1.53e-7` max error), warp bitonic Top-32 shortlist (`99.49%` Top-12 recall), and full `GlyphNetV3` forward pass under CUDA Graphs.
+- **CPU / Apple Silicon Engine (`csrc/infer_cpu.c`, `csrc/safetensors_v3.h`):** Built-in C `.safetensors` parser, Apple Accelerate AMX BLAS on macOS ARM64, and multi-threaded AVX2/NEON/scalar fallback on Linux & Windows.
 - **ANSI & Audio (`csrc/ansi.c`, `csrc/audio.c`):** Runtime-dispatched AVX2 C ANSI diff encoder (`-42.7%` bytes via 4-state Viterbi DP) with single-`writev` synchronized `?2026` subtitle/HUD compositing, paired with a lock-free C SPSC `miniaudio` audio engine for closed-loop hardware A/V sync.
+- **Training & Evaluation (`pip install aniterm-cli[train]` / `[eval]`):** `GlyphNetV3` (`370k` params, `aniterm/net.py`, `aniterm/train_v3.py`) is trained in PyTorch in two stages: Stage-1 multi-cell STE (Oklab + Sobel + LPIPS), then Stage-2 lattice RLOO GRPO with a frozen KL anchor to cut static flicker ~2×. Supports zero-retrain runtime glyph subsetting.
 
 ### Commands
 
 ```bash
+aniterm                               # open interactive `aniterm>` hub
 aniterm video.mp4                     # play file, folder, playlist, URL, webcam, or `-`
 aniterm -c                            # resume last watched video
 aniterm demo [--synthetic]            # stream JJK S2 OP ("SPECIALZ") via YouTube (or offline scene)
 aniterm export clip.mp4 -o out.mp4    # export MP4 / WebM / GIF / .cast / PNG (--split)
 aniterm history [--clear]             # view watch-later timestamps
-aniterm doctor [--json]               # GPU/CUDA/MPS/ROCm, fonts, glyph tier & ffmpeg check
+aniterm doctor [--json]               # native C/CUDA/Accelerate, fonts, glyph tier & ffmpeg check
 aniterm setup [--apply] [--vq1024]    # Windows Terminal fragment + Linux/macOS font snippets
 aniterm weights [list|download|clean] # manage cached safetensors weights & fonts
 aniterm bench --net v3.2              # interleaved latency benchmark

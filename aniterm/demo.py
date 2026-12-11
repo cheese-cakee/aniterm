@@ -1,23 +1,143 @@
-"""Interactive demo (`aniterm demo`): streams the official JJK S2 Shibuya OP ("SPECIALZ") via yt-dlp.
+"""Interactive demo (`aniterm demo`): streams the official JJK S2 OP ("SPECIALZ") via yt-dlp.
 
 - Streams & caches the official TOHO animation creditless OP from YouTube (no copyrighted media hosted in repo).
 - Repeat `aniterm demo` runs play instantly from `~/.cache/aniterm/media/` with full audio and live controls.
-- Keep `--synthetic` (and `generate_demo_frame`) for offline tests and `aniterm bench`.
+- Keep `--synthetic` (and `generate_demo_frame`) for offline tests, zero-ffmpeg fallback, and `aniterm bench`.
 """
 
+import ctypes
+import functools
+import inspect
 import math
 import shutil
 import sys
 import time
-import numpy as np
 
 # Official TOHO animation creditless Jujutsu Kaisen S2 Shibuya Incident Opening — King Gnu "SPECIALZ"
 DEMO_URL = "https://www.youtube.com/watch?v=5yb2N3pnztU"
 DEMO_TITLE = 'JJK S2 OP — "SPECIALZ" (TOHO animation)'
 
 
-def generate_demo_frame(frame_idx, height, width, fps=24.0):
-    """Generate a single uint8 (H, W, 3) cel-shaded anime-stress test frame in pure NumPy."""
+class _DTypeStub:
+    __slots__ = ("name", "itemsize")
+
+    def __init__(self, name="uint8", itemsize=1):
+        self.name = name
+        self.itemsize = itemsize
+
+    def __str__(self):
+        return self.name
+
+    def __repr__(self):
+        return f"dtype({self.name!r})"
+
+    def __eq__(self, other):
+        if isinstance(other, str):
+            return self.name == other
+        return getattr(other, "name", None) == self.name
+
+
+_UINT8_DTYPE = _DTypeStub("uint8", 1)
+
+
+class _CtypesView:
+    __slots__ = ("data",)
+
+    def __init__(self, addr):
+        self.data = addr
+
+
+class _EqResult:
+    __slots__ = ("_eq",)
+
+    def __init__(self, eq):
+        self._eq = bool(eq)
+
+    def all(self):
+        return self._eq
+
+    def any(self):
+        return self._eq
+
+    def __bool__(self):
+        return self._eq
+
+
+class _FrameBuf:
+    """Lightweight zero-NumPy (H, W, 3) uint8 RGB frame buffer backed by a ctypes array."""
+
+    __slots__ = ("_buf", "shape", "dtype", "ctypes", "nbytes", "ndim", "size")
+
+    def __init__(self, buf, height, width):
+        self._buf = buf
+        self.shape = (int(height), int(width), 3)
+        self.dtype = _UINT8_DTYPE
+        self.ctypes = _CtypesView(ctypes.addressof(buf))
+        self.nbytes = len(buf)
+        self.ndim = 3
+        self.size = self.nbytes
+
+    def data_ptr(self):
+        return self.ctypes.data
+
+    @property
+    def ptr(self):
+        return self.ctypes.data
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __buffer__(self, flags):
+        return memoryview(self._buf).cast("B", self.shape)
+
+    def tobytes(self):
+        return bytes(self._buf)
+
+    def __bytes__(self):
+        return bytes(self._buf)
+
+    def __array__(self, dtype=None, copy=None):
+        import numpy as np
+
+        arr = np.ctypeslib.as_array(self._buf).reshape(self.shape)
+        if dtype is not None and arr.dtype != np.dtype(dtype):
+            return arr.astype(dtype)
+        if copy:
+            return arr.copy()
+        return arr
+
+    def __eq__(self, other):
+        if isinstance(other, _FrameBuf):
+            if self.shape != other.shape:
+                return _EqResult(False)
+            return _EqResult(memoryview(self._buf) == memoryview(other._buf))
+        np_mod = sys.modules.get("numpy")
+        if np_mod is not None and isinstance(other, np_mod.ndarray):
+            return self.__array__() == other
+        return NotImplemented
+
+
+@functools.cache
+def _c_demo_frame_fn():
+    """Load `aniterm_generate_demo_frame` from `aniterm._native.load_core_lib()` if available."""
+    try:
+        from aniterm._native import load_core_lib
+
+        lib = load_core_lib()
+    except (ImportError, OSError):
+        lib = None
+    if lib is not None and hasattr(lib, "aniterm_generate_demo_frame"):
+        fn = lib.aniterm_generate_demo_frame
+        fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_void_p]
+        fn.restype = None
+        return fn
+    return None
+
+
+def _generate_demo_frame_py(frame_idx, height, width, fps=24.0):
+    """Pure-NumPy fallback when compiled `_core` library is unavailable."""
+    import numpy as np
+
     t = frame_idx / float(fps)
     aspect = width / max(1.0, float(height))
     ys = np.linspace(-1.0, 1.0, height, dtype=np.float32)[:, None]
@@ -77,6 +197,17 @@ def generate_demo_frame(frame_idx, height, width, fps=24.0):
     return np.clip(img, 0.0, 255.0).astype(np.uint8)
 
 
+def generate_demo_frame(frame_idx, height, width, fps=24.0):
+    """Generate a single uint8 (H, W, 3) cel-shaded anime-stress test frame via C `_core` (zero NumPy)."""
+    h, w = int(height), int(width)
+    fn = _c_demo_frame_fn()
+    if fn is not None:
+        buf = (ctypes.c_uint8 * (h * w * 3))()
+        fn(int(frame_idx), h, w, float(fps), ctypes.addressof(buf))
+        return _FrameBuf(buf, h, w)
+    return _generate_demo_frame_py(frame_idx, h, w, fps=fps)
+
+
 def run_demo(
     net_spec="v3.2",
     duration=None,
@@ -98,23 +229,29 @@ def run_demo(
         ENTER,
         LEAVE,
         _enable_win32_vt,
+        _fast_median,
         _half_block_left_half,
         fit_grid,
         make_diff_writer,
+        make_renderer,
         play,
         select_device,
         write_all,
     )
+
     _enable_win32_vt()
 
     # Default: stream & cache official TOHO animation JJK S2 OP ("SPECIALZ") via yt-dlp
     if not synthetic and not offline:
         if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
-            raise SystemExit(
-                "aniterm demo needs `ffmpeg` and `ffprobe` on PATH.\n"
-                "  Install with: brew install ffmpeg   (macOS)  |  sudo apt install ffmpeg   (Ubuntu/WSL)\n"
-                "  Or run offline synthetic stress test: aniterm demo --synthetic"
+            print(
+                "[aniterm] ffmpeg/ffprobe not found on PATH; auto-falling back to offline --synthetic demo "
+                "(install ffmpeg for local video & YouTube playback).",
+                file=sys.stderr,
             )
+            synthetic = True
+
+    if not synthetic and not offline:
         size = shutil.get_terminal_size((120, 36))
         est_rows, _, _, _ = fit_grid(size.columns, size.lines, 16.0 / 9.0)
         if est_rows < 12:
@@ -158,6 +295,8 @@ def run_demo(
                 "          Tip: pass `--cookies-from-browser chrome` if YouTube blocks your IP, or play any local file: `aniterm video.mp4`",
                 file=sys.stderr,
             )
+            if weight_thread is not None:
+                weight_thread.join(timeout=2.0)
             src = None
         else:
             if weight_thread is not None:
@@ -191,39 +330,18 @@ def run_demo(
     if rows < 12:
         raise SystemExit(f"terminal is {term_cols}x{term_rows}; zoom out or resize to at least 12 rows")
 
-    import inspect
-    from aniterm.fast import GraphRenderer, cuda_kernels_compatible
-    from aniterm.glyphs import apply_glyph_tier
-    from aniterm.net import NetRenderer, load_net
-    from aniterm.play import cuda_kernels_built
-
-    device = select_device()
-    net = load_net(net_spec, device=device, offline=offline)
-    net, resolved_tier, _ = apply_glyph_tier(net, glyph_tier)
-    if device == "cuda" and cuda_kernels_built() and cuda_kernels_compatible(
-        n_glyphs=int(getattr(net, "n_glyphs", 739)), version=int(getattr(net, "version", 3))
-    )[0]:
-        renderer = GraphRenderer(net, half=True, keep_bias=keep_bias)
-    else:
-        if device == "cuda":
-            print(
-                "[aniterm] CUDA kernels not built; using PyTorch GPU fallback (run `make cuda` for 200+ fps).",
-                file=sys.stderr,
-            )
-        nr_params = inspect.signature(NetRenderer.__init__).parameters
-        if "fast_fallback" in nr_params:
-            renderer = NetRenderer(net, keep_bias=keep_bias, fast_fallback=True)
-        else:
-            renderer = NetRenderer(net, keep_bias=keep_bias)
-    custom_tables = tables_for_net(getattr(renderer, "net", net))
+    renderer = make_renderer(
+        net_spec,
+        keep_bias=keep_bias,
+        offline=offline,
+        glyph_tier=glyph_tier,
+    )
+    resolved_tier = getattr(renderer, "glyph_tier", glyph_tier)
+    backend_label = getattr(renderer, "backend", None) or select_device()
+    custom_tables = tables_for_net(getattr(renderer, "net", renderer))
     h, w = rows * CELL_H, cols * CELL_W
 
     fd = sys.stdout.fileno()
-    writer = make_diff_writer(fd, rows, cols, top, left, tolerance, perceptual=perceptual, custom_tables=custom_tables)
-    try:
-        writer_has_overlay = "overlay" in inspect.signature(writer.write).parameters
-    except (TypeError, ValueError):
-        writer_has_overlay = False
     n_frames = max(1, int(round(duration * fps)))
     frame_period = 1.0 / fps
 
@@ -235,10 +353,27 @@ def run_demo(
     ab_mode = False
     cur_keep = float(keep_bias)
     i = 0
+    entered_alt = False
+    t_start = None
 
-    write_all(fd, ENTER)
-    t_start = time.perf_counter()
     try:
+        writer = make_diff_writer(fd, rows, cols, top, left, tolerance, perceptual=perceptual, custom_tables=custom_tables)
+        try:
+            writer_has_overlay = "overlay" in inspect.signature(writer.write).parameters
+        except (TypeError, ValueError):
+            writer_has_overlay = False
+
+        # Warm up frame 0 BEFORE entering alternate screen & starting wall-clock pacing (fixes cold-GPU fast-forward!).
+        if str(getattr(renderer, "backend", "")).startswith("cuda"):
+            print("[aniterm] warming GPU kernels...", file=sys.stderr, flush=True)
+        _ = renderer(generate_demo_frame(0, h, w, fps=fps))
+        if hasattr(renderer, "reset"):
+            renderer.reset()
+
+        write_all(fd, ENTER)
+        entered_alt = True
+        t_start = time.perf_counter()
+
         with KeyReader() as kr:
             while i < n_frames:
                 acts = kr.poll(0.02 if paused else 0.0)
@@ -257,7 +392,11 @@ def run_demo(
                     elif act == "hud":
                         show_hud = not show_hud
                         if not show_hud:
-                            writer.invalidate_rows({(term_rows - 1) - top})
+                            hud_r = (term_rows - 1) - top
+                            if 0 <= hud_r < rows:
+                                writer.invalidate_rows({hud_r})
+                            if left > 0 or hud_r < 0 or hud_r >= rows:
+                                os.write(fd, f"\x1b[{term_rows};1H\x1b[0m\x1b[2K".encode("ascii"))
                     elif act == "ab_toggle":
                         ab_mode = not ab_mode
                     elif act in ("keep_plus", "keep_minus"):
@@ -278,8 +417,8 @@ def run_demo(
 
                 hud_b = b""
                 if show_hud:
-                    med_ms = float(np.median(render_ms[-16:])) if render_ms else 0.0
-                    med_kb = float(np.median(sizes[-16:])) / 1000.0 if sizes else 0.0
+                    med_ms = _fast_median(render_ms[-16:]) if render_ms else 0.0
+                    med_kb = _fast_median(sizes[-16:]) / 1000.0 if sizes else 0.0
                     hud_b = format_hud_bytes(
                         term_rows, term_cols,
                         grid_rows=rows, grid_cols=cols,
@@ -299,16 +438,19 @@ def run_demo(
     except KeyboardInterrupt:
         pass
     finally:
-        try:
-            write_all(fd, LEAVE)
-        except OSError:
-            pass
+        if entered_alt:
+            try:
+                write_all(fd, LEAVE)
+            except OSError:
+                pass
+        if hasattr(renderer, "close"):
+            renderer.close()
 
-    elapsed = max(1e-6, time.perf_counter() - t_start)
-    med_ms = float(np.median(render_ms)) if render_ms else 0.0
-    med_kb = float(np.median(sizes)) / 1000.0 if sizes else 0.0
+    elapsed = max(1e-6, (time.perf_counter() - t_start) if t_start is not None else 1e-6)
+    med_ms = _fast_median(render_ms) if render_ms else 0.0
+    med_kb = _fast_median(sizes) / 1000.0 if sizes else 0.0
     print(
-        f"aniterm demo: {len(sizes)} frames @ {cols}x{rows} ({device}, {resolved_tier}) | "
+        f"aniterm demo: {len(sizes)} frames @ {cols}x{rows} ({backend_label}, {resolved_tier}) | "
         f"render {med_ms:.2f} ms median ({1000.0 / max(med_ms, 1e-3):.0f} fps cap) | "
         f"{med_kb:.1f} KB/f | {len(sizes) / elapsed:.1f} shown fps",
         file=sys.stderr,

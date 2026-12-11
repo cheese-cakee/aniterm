@@ -1,12 +1,14 @@
-"""Minimal setuptools wheel hook keeping Makefile as the single C/CUDA build truth.
+"""Minimal setuptools wheel hook keeping Makefile / CI native builds as the single C/CUDA build truth.
 
-When prebuilt pure C-ABI `.so`/`.dylib` libraries exist inside `aniterm/` (e.g. built by
-`CUDA_FATBIN=1 make all` on manylinux or `make cpu` on macOS), tags the wheel cleanly as
-`py3-none-<platform>` so one wheel serves Python 3.12+ across all PyTorch versions.
+When prebuilt pure C-ABI `.so`/`.dylib`/`.dll` libraries exist inside `aniterm/` (e.g. built by
+`CUDA_FATBIN=1 make all` on manylinux, `make cpu` on macOS, or `clang-cl`/`nvcc` on Windows),
+tags the wheel cleanly as `py3-none-<platform>` so one wheel serves Python 3.12+ with zero
+PyTorch or NumPy runtime dependencies.
 """
 
 from pathlib import Path
 from setuptools import setup
+from setuptools.command.build_py import build_py as _build_py
 from setuptools.dist import Distribution
 
 try:
@@ -18,7 +20,15 @@ except ImportError:  # pragma: no cover
         _bdist_wheel = None
 
 PKG = Path(__file__).resolve().parent / "aniterm"
-NATIVE_GLOBS = ("_ansi.*", "_player.*", "_audio.*", "_glyph_kernels.*", "_features_tc.*")
+NATIVE_GLOBS = (
+    "_core.*",
+    "_audio.*",
+    "_infer_cuda.*",
+    "_ansi.*",
+    "_player.*",
+    "_glyph_kernels.*",
+    "_features_tc.*",
+)
 
 
 def _has_native_libs():
@@ -30,7 +40,18 @@ class BinaryDistribution(Distribution):
         return _has_native_libs()
 
 
-cmdclass = {}
+class FilteredBuildPy(_build_py):
+    """Apply `[tool.setuptools.exclude-package-data]` to `.py` modules when building wheels."""
+
+    def find_package_modules(self, package, package_dir):
+        modules = super().find_package_modules(package, package_dir)
+        if self.editable_mode:
+            return modules
+        kept = set(self.exclude_data_files(package, package_dir, [f for _, _, f in modules]))
+        return [(p, m, f) for p, m, f in modules if f in kept]
+
+
+cmdclass = {"build_py": FilteredBuildPy}
 if _bdist_wheel is not None:
     class Py3PlatformWheel(_bdist_wheel):
         def finalize_options(self):

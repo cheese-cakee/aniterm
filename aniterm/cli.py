@@ -178,46 +178,209 @@ def _print_root_help(version, color_mode="auto", interactive_welcome=False):
     print("  -V, --version   Show aniterm version and exit")
 
 
+def _hub_parse_line(line):
+    """Split an interactive hub command line cleanly (handles quoted paths, drag-and-drop & Windows backslashes)."""
+    import shlex
+
+    s = line.strip()
+    if not s:
+        return []
+    try:
+        tokens = shlex.split(s, posix=(os.name != "nt"))
+    except ValueError:
+        tokens = [s.strip("\"'")]
+    if os.name == "nt":
+        tokens = [
+            t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"') else t
+            for t in tokens
+        ]
+    if tokens and tokens[0] == "aniterm":
+        tokens = tokens[1:]
+    return tokens
+
+
 def _interactive_launcher(version, color_mode="auto"):
-    """Friendly zero-arg TTY launcher when a user runs bare `aniterm` interactively."""
+    """Persistent interactive aniterm hub when a user runs bare `aniterm` in a TTY.
+
+    Type any shortcut (`c`, `d`, `1..5`), paste a file/folder/YouTube URL, or run any subcommand
+    (`demo`, `doctor`, `export ...`, `history`, `setup`, `weights`, `cd ...`) without re-typing `aniterm`.
+    Returns to the hub after playback finishes until `q` / `exit` / Ctrl-D.
+    """
     from pathlib import Path
     from aniterm.config import get_resume_entry
-    from aniterm.ui import Style, format_wordmark, safe_print, use_color
+    from aniterm.ui import Style, format_error, format_wordmark, safe_print, use_color
 
     st = Style(use_color(color_mode, sys.stdout))
-    safe_print(format_wordmark(version, color_mode=color_mode, stream=sys.stdout))
-    print()
-    last = get_resume_entry()
-    local_vids = sorted(
-        p for p in Path.cwd().iterdir()
-        if p.is_file() and p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"}
-    )
-    opts = []
-    if last:
-        safe_print(f"  {st.cyan('[c]')} Resume: {last.get('title', last['source'])} ({int(last.get('pos_s', 0))}s)")
-        opts.append("c")
-    safe_print(f"  {st.cyan('[d]')} Run interactive demo (zero files needed)")
-    opts.append("d")
-    if local_vids:
-        safe_print(f"  {st.cyan('[f]')} Play local video in cwd ({len(local_vids)} found: {local_vids[0].name})")
-        opts.append("f")
-    safe_print(f"  {st.cyan('[?]')} Show full help & commands   {st.dim('[q] Quit')}")
-    opts.extend(["?", "q"])
-    prompt_opts = "/".join(opts)
+    vid_exts = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".ts", ".flv"}
+
+    # Enable arrow-key history & tab-completion of subcommands/paths when readline is available.
     try:
-        choice = input(f"\n{st.bold(f'Choose [{prompt_opts}]:')} ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        return 0
-    if choice == "c" and last:
-        return _cmd_play(["-c"])
-    if choice == "d":
-        return _cmd_demo([])
-    if choice == "f" and local_vids:
-        return _cmd_play([str(local_vids[0])])
-    if choice in ("?", "h", "help"):
-        _print_root_help(version, color_mode=color_mode, interactive_welcome=False)
-        return 0
-    return 0
+        import glob
+        import readline
+
+        def _completer(text, state):
+            cands = []
+            buf = readline.get_line_buffer().lstrip()
+            if " " not in buf:
+                cands.extend(s for s in (*SUBCOMMANDS, "cd", "ls", "clear", "help", "quit") if s.startswith(text))
+            expanded = os.path.expanduser(text) if text else ""
+            for match in sorted(glob.glob(glob.escape(expanded) + "*")):
+                if os.path.isdir(match):
+                    match += os.sep
+                if any(ch.isspace() for ch in match):
+                    match = f'"{match}"'
+                cands.append(match)
+            return cands[state] if state < len(cands) else None
+
+        readline.set_completer_delims(" \t\n;")
+        readline.set_completer(_completer)
+        if "libedit" in (getattr(readline, "__doc__", "") or ""):
+            readline.parse_and_bind("bind ^I rl_complete")
+        else:
+            readline.parse_and_bind("tab: complete")
+    except Exception:
+        pass
+
+    def _scan_cwd():
+        try:
+            return sorted(
+                p for p in Path.cwd().iterdir()
+                if p.is_file() and p.suffix.lower() in vid_exts
+            )
+        except OSError:
+            return []
+
+    def _print_hub(show_banner=True):
+        if show_banner:
+            safe_print(format_wordmark(version, color_mode=color_mode, stream=sys.stdout))
+            print()
+        last = get_resume_entry()
+        local_vids = _scan_cwd()
+        if last:
+            safe_print(f"  {st.cyan('[c]')} Resume: {last.get('title', last['source'])} ({int(last.get('pos_s', 0))}s)")
+        safe_print(f"  {st.cyan('[d]')} Stream demo (JJK S2 OP — zero files needed)")
+        shown = local_vids[:5]
+        for idx, vp in enumerate(shown, start=1):
+            safe_print(f"  {st.cyan(f'[{idx}]')} {vp.name}")
+        if len(local_vids) > len(shown):
+            safe_print(f"  {st.dim(f'... +{len(local_vids) - len(shown)} more videos in {Path.cwd().name}/ (`ls` to list, `cd <dir>` to switch)')}")
+        safe_print(
+            f"\n  {st.dim('Paste a video path or YouTube URL, or type any command (`doctor`, `export`, `history`, `?`, `q`).')}"
+        )
+        return last, local_vids
+
+    last, local_vids = _print_hub(show_banner=True)
+
+    while True:
+        try:
+            raw_line = input("\naniterm> ")
+        except EOFError:
+            print()
+            return 0
+        except KeyboardInterrupt:
+            print()
+            continue
+
+        tokens = _hub_parse_line(raw_line)
+        if not tokens:
+            continue
+
+        head = tokens[0].lower()
+        if len(tokens) == 1 and head in ("q", "quit", "exit"):
+            return 0
+        if len(tokens) == 1 and head in ("?", "h", "help"):
+            _print_root_help(version, color_mode=color_mode, interactive_welcome=False)
+            safe_print(f"\n{st.bold('Hub shortcuts:')}")
+            safe_print("  c              Resume last watched video        d         Play demo")
+            safe_print("  1..5 / f       Play video from current folder   ls / cd   Browse folders")
+            safe_print("  <path | url>   Play any local file, folder, or YouTube URL directly")
+            safe_print("  clear          Redraw hub                       q / exit  Leave aniterm")
+            continue
+        if len(tokens) == 1 and head in ("clear", "cls"):
+            sys.stdout.write("\x1b[2J\x1b[H")
+            sys.stdout.flush()
+            last, local_vids = _print_hub(show_banner=True)
+            continue
+        if head == "ls":
+            local_vids = _scan_cwd()
+            try:
+                dirs = sorted(p for p in Path.cwd().iterdir() if p.is_dir() and not p.name.startswith("."))
+            except OSError:
+                dirs = []
+            safe_print(f"  {st.bold(str(Path.cwd()))}")
+            if dirs:
+                safe_print("  " + "  ".join(st.cyan(d.name + "/") for d in dirs[:12]))
+            if local_vids:
+                for idx, vp in enumerate(local_vids[:20], start=1):
+                    safe_print(f"  {st.cyan(f'[{idx}]')} {vp.name}")
+            else:
+                safe_print(f"  {st.dim('(no video files in this folder)')}")
+            continue
+        if head == "cd":
+            target = Path(tokens[1]).expanduser() if len(tokens) > 1 else Path.home()
+            try:
+                os.chdir(target)
+                last, local_vids = _print_hub(show_banner=False)
+            except OSError as exc:
+                safe_print(f"  cd: {exc}")
+            continue
+
+        # Single-token quick picks: c (resume), d (demo), f (first local video), or 1..N index
+        run_argv = tokens
+        if len(tokens) == 1:
+            if head == "c":
+                if not last:
+                    safe_print("  No watch history to resume yet — play a video or press [d] for the demo.")
+                    continue
+                run_argv = ["play", "-c"]
+            elif head == "d":
+                run_argv = ["demo"]
+            elif head == "f":
+                if not local_vids:
+                    safe_print("  No video files in this folder (`cd <dir>` to switch, or press [d] for the demo).")
+                    continue
+                run_argv = ["play", str(local_vids[0])]
+            elif head.isdigit() and not Path(tokens[0]).exists():
+                pick = int(head)
+                if 1 <= pick <= len(local_vids):
+                    run_argv = ["play", str(local_vids[pick - 1])]
+                else:
+                    safe_print(f"  No item [{pick}] in current folder (found {len(local_vids)} video(s)).")
+                    continue
+
+        if any(t in ("-h", "--help") for t in run_argv):
+            is_playback = False
+        else:
+            is_playback = (
+                run_argv[0] in ("play", "demo", "-c", "--continue")
+                or (
+                    run_argv[0] not in SUBCOMMANDS
+                    and any(t not in TOP_FLAGS for t in run_argv)
+                )
+            )
+        try:
+            main(run_argv)
+        except SystemExit as exc:
+            # Subcommands like `--help` or bad flags call sys.exit(); keep the interactive hub alive!
+            if isinstance(exc.code, str) and exc.code.strip():
+                safe_print(
+                    format_error(exc.code.strip(), "Type `?` for help or `doctor` to diagnose.", color_mode=color_mode),
+                    file=sys.stderr,
+                )
+        except KeyboardInterrupt:
+            print()
+        except Exception as exc:
+            safe_print(
+                format_error(str(exc), "Type `?` for help or `doctor` to diagnose.", color_mode=color_mode),
+                file=sys.stderr,
+            )
+
+        if is_playback:
+            print()
+            last, local_vids = _print_hub(show_banner=False)
+        else:
+            last = get_resume_entry()
+            local_vids = _scan_cwd()
 
 
 def _build_play_parser(cfg=None):
@@ -268,7 +431,7 @@ def _build_play_parser(cfg=None):
                    help="Use integer redmean perceptual colour tolerance (default: ON)")
     p.add_argument("--av-offset", type=float, default=float(cfg.get("av_offset", 0.0)), help="Audio/video offset in ms")
     p.add_argument("--sync-shown", action="store_true", help="Feed tolerance-snapped prev_shown back into renderer")
-    p.add_argument("--compile", action="store_true", help="torch.compile GraphRenderer backbone for max FPS")
+    p.add_argument("--compile", action="store_true", help="(legacy PyTorch option; native C/CUDA engine is already AOT-compiled)")
     p.add_argument("--keep-bias", type=float, default=None, help="Additive temporal keep bonus (0-10)")
     p.add_argument("--lam", type=float, default=float(cfg.get("lam", 0.0)), help="FiLM rate-distortion lambda")
     p.add_argument("--hud", action=argparse.BooleanOptionalAction, default=bool(cfg.get("hud", False)), help="Start with live stats HUD visible (--no-hud to override config)")
@@ -342,7 +505,7 @@ def _cmd_play(rest):
 
     if len(raw_inputs) == 1:
         tok = raw_inputs[0]
-        if tok not in ("-", "pipe:0") and not is_url(tok) and not is_capture(tok) and not Path(tok).exists() and not any(c in tok for c in "*?["):
+        if tok not in ("-", "pipe:0") and not is_url(tok) and not is_capture(tok) and not Path(tok).expanduser().exists() and not any(c in tok for c in "*?["):
             guess = difflib.get_close_matches(tok, SUBCOMMANDS, n=1, cutoff=0.6)
             if guess:
                 print(
@@ -368,6 +531,16 @@ def _cmd_play(rest):
         playlist = expand_inputs(raw_inputs)
     except FileNotFoundError as exc:
         print(format_error(str(exc), "Check the path or run `aniterm demo`.", color_mode=args.color), file=sys.stderr)
+        return 1
+    if not playlist:
+        print(
+            format_error(
+                "No playable video inputs found.",
+                "Check the playlist/path, pass a URL, or run `aniterm demo`.",
+                color_mode=args.color,
+            ),
+            file=sys.stderr,
+        )
         return 1
     if args.shuffle and len(playlist) > 1:
         random.shuffle(playlist)
@@ -533,13 +706,27 @@ def _cmd_demo(rest):
     _apply_color_mode(args.color)
 
     from aniterm.demo import run_demo
+    from aniterm.ui import format_error, safe_print
 
-    return run_demo(
-        net_spec=args.net, duration=args.duration, fps=args.fps, tolerance=args.tolerance,
-        perceptual=args.perceptual, keep_bias=args.keep_bias, offline=args.offline,
-        glyph_tier=args.glyphs, synthetic=args.synthetic,
-        cookies_from_browser=args.cookies_from_browser,
-    )
+    try:
+        return run_demo(
+            net_spec=args.net, duration=args.duration, fps=args.fps, tolerance=args.tolerance,
+            perceptual=args.perceptual, keep_bias=args.keep_bias, offline=args.offline,
+            glyph_tier=args.glyphs, synthetic=args.synthetic,
+            cookies_from_browser=args.cookies_from_browser,
+        )
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        safe_print(
+            format_error(
+                f"Demo failed: {exc}",
+                "Run `aniterm demo --synthetic` for offline mode, or `aniterm doctor` to diagnose.",
+                color_mode=args.color,
+            ),
+            file=sys.stderr,
+        )
+        return 1
 
 
 def _cmd_export(rest):
@@ -655,8 +842,13 @@ def _cmd_weights(rest):
 
 def _cmd_bench(rest):
     from aniterm.bench import main as bench_main
+    from aniterm.ui import format_error
 
-    bench_main(rest)
+    try:
+        bench_main(rest)
+    except (ValueError, RuntimeError, FileNotFoundError, OSError) as exc:
+        print(format_error(str(exc), "Run `aniterm bench --help` or `aniterm doctor` for diagnostics."), file=sys.stderr)
+        return 1
     return 0
 
 
@@ -671,6 +863,8 @@ def _cmd_completions(rest):
 
 
 def main(argv=None):
+    if sys.platform == "darwin":
+        os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
     raw = sys.argv[1:] if argv is None else list(argv)
     norm = normalize_argv(raw)
     version = get_version()

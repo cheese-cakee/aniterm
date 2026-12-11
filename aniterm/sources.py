@@ -351,7 +351,7 @@ def expand_inputs(raw_specs):
         if s in ("-", "pipe:0") or is_url(s) or is_capture(s):
             items.append(s)
             continue
-        p = Path(s)
+        p = Path(s).expanduser()
         if p.is_dir():
             found = [
                 str(child)
@@ -370,12 +370,13 @@ def expand_inputs(raw_specs):
                 if is_url(line):
                     items.append(line)
                 else:
-                    cand = Path(line) if Path(line).is_absolute() else (base / line)
+                    lp = Path(line).expanduser()
+                    cand = lp if lp.is_absolute() else (base / lp)
                     items.append(str(cand))
         elif p.is_file():
-            items.append(s)
+            items.append(str(p))
         elif any(ch in s for ch in "*?["):
-            matched = sorted(glob.glob(s), key=_natural_key)
+            matched = sorted(glob.glob(os.path.expanduser(s)), key=_natural_key)
             if not matched:
                 raise FileNotFoundError(f"No files matched pattern: {s}")
             items.extend(matched)
@@ -463,7 +464,7 @@ def resolve_source(
             src.sub_url = sub_url
         return src
 
-    p = Path(s)
+    p = Path(s).expanduser()
     if not p.is_file():
         raise FileNotFoundError(f"Video file not found: {s}")
     return MediaSource(
