@@ -1,6 +1,6 @@
 """Zero-dependency shared constants for ultra-fast CLI startup (<25 ms for --version/--help)."""
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 GLYPH_TIER_NAMES = ("auto", "full", "octants", "sextants", "blocks")
 
@@ -15,6 +15,13 @@ REPO_SLUG = "cheese-cakee/aniterm"
 RELEASE_BASE = f"https://github.com/{REPO_SLUG}/releases/download/{RELEASE_TAG}"
 HF_MIRROR_BASE = f"https://huggingface.co/{REPO_SLUG}/resolve/{RELEASE_TAG}"
 USER_AGENT = f"aniterm/{RELEASE_TAG.lstrip('v')}"
+
+PACKAGE_NAME = "aniterm-cli"
+PYPI_JSON_URL = f"https://pypi.org/pypi/{PACKAGE_NAME}/json"
+GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
+GITHUB_RELEASES_URL = f"https://github.com/{REPO_SLUG}/releases"
+UPDATE_USER_AGENT = f"aniterm/{__version__}"
+UPDATE_CHECK_TTL_SECONDS = 86400
 
 # Pinned release manifest: name -> (filename, sha256_hex_or_None, description)
 ASSETS = {

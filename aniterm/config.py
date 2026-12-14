@@ -40,7 +40,7 @@ def load_config(path=None):
         clean["preset"] = raw["preset"]
     if raw.get("glyphs") in GLYPH_TIER_NAMES:
         clean["glyphs"] = raw["glyphs"]
-    for bkey in ("audio", "perceptual", "hud", "mouse"):
+    for bkey in ("audio", "perceptual", "hud", "mouse", "check_updates"):
         if isinstance(raw.get(bkey), bool):
             clean[bkey] = raw[bkey]
     for ikey, lo, hi in (("volume", 0, 150), ("tolerance", 0, 255), ("max_height", 144, 4320)):

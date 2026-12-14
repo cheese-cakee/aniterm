@@ -16,7 +16,13 @@ import zlib
 
 from aniterm.ansi import render_cells_rgb_fast, tables_for_net, to_ansi_diff_bytes
 from aniterm.glyphs import ALPHA_MASKS_F32_BYTES, CELL_H, CELL_W
-from aniterm.sources import build_ffmpeg_header_args, ffmpeg_input_spec, is_url, resolve_source
+from aniterm.sources import (
+    build_ffmpeg_header_args,
+    ffmpeg_input_spec,
+    is_url,
+    normalize_local_path,
+    resolve_source,
+)
 from aniterm.subtitles import probe_media_info
 
 
@@ -178,7 +184,7 @@ def export_clip(
     """Export a video clip to `.mp4`, `.webm`, `.gif`, `.cast` (asciinema v2), `.ans`/`.txt`, or `.png`."""
     from aniterm.play import StderrDrain, make_renderer
 
-    out = Path(out_path)
+    out = Path(normalize_local_path(out_path))
     ext = out.suffix.lower()
     if ext not in SUPPORTED_EXPORT_EXTS:
         raise ValueError(
@@ -463,7 +469,7 @@ def build_zero_install_preview_script(
     if not frames_b64:
         raise RuntimeError(f"Decoded 0 frames from {source_spec} (check --start / source)" + (f": {err_txt}" if err_txt else ""))
 
-    out = Path(out_sh_path)
+    out = Path(normalize_local_path(out_sh_path))
     out.parent.mkdir(parents=True, exist_ok=True)
     delay = 1.0 / max(1.0, float(fps))
     script = f"""#!/usr/bin/env bash

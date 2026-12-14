@@ -69,7 +69,10 @@ aniterm ./episodes/ --loop                     # play a folder or .m3u playlist 
 aniterm -c                                     # resume right where you left off
 aniterm "https://www.youtube.com/watch?v=..."  # any YouTube / web URL (yt-dlp included)
 aniterm export clip.mp4 -s 10 -d 8 -o out.mp4 --split   # shareable MP4, GIF, or .cast
+aniterm update                                 # check PyPI & upgrade via your install method (`--check` to check only; alias `upgrade`)
 ```
+
+Pasting Windows paths (`"C:\Users\...\video.mp4"`), `file://` URIs, or dragging and dropping files works seamlessly on both Windows and WSL2. The `aniterm>` hub shows a passive 24h update notice when a newer PyPI release is out (opt out with `ANITERM_NO_UPDATE_CHECK=1`).
 
 **Always Cinema Mode (`288×81`, 6pt `Cascadia Mono`, 739 stock glyphs, 1080p):** Whenever you run `aniterm demo` or play a video from a regular 10–12pt tab, `aniterm` automatically opens a maximized pitch-black (`#000000`) 6pt Cinema Window (auto-installing its Windows Terminal fragment on Windows/WSL2, or launching Ghostty / Kitty / WezTerm / Alacritty with 6pt overrides on macOS/Linux) so playback always looks razor-sharp out of the box. Run `aniterm doctor` to inspect your setup, or `aniterm setup` for manual font snippets.
 
@@ -195,6 +198,7 @@ aniterm -c                            # resume last watched video
 aniterm demo                          # stream JJK S2 OP ("SPECIALZ") in Cinema Mode
 aniterm export clip.mp4 -o out.mp4    # export MP4 / WebM / GIF / .cast / PNG (--split)
 aniterm history [--clear]             # view watch-later timestamps
+aniterm update [--check]              # check PyPI & upgrade cleanly (alias: `upgrade`)
 aniterm doctor [--json]               # native C/CUDA/Accelerate, fonts, glyph tier & ffmpeg check
 aniterm setup [--apply] [--vq1024]    # Windows Terminal fragment + Linux/macOS font snippets
 aniterm weights [list|download|clean] # manage cached safetensors weights & fonts

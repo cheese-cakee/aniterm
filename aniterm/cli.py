@@ -12,6 +12,7 @@ and domain subcommands:
     aniterm setup [--apply] [--vq1024]         # safe WT fragment + Ghostty/Kitty/WezTerm/Alacritty snippets
     aniterm weights [list|download|clean|dir]  # verified safetensors & font cache manager
     aniterm bench [--net v3.2]                 # interleaved GPU & ANSI latency benchmark
+    aniterm update [--check] [--dry-run]       # check for and install the latest release
     aniterm completions <bash|zsh|fish|powershell>
 """
 
@@ -27,7 +28,8 @@ from aniterm._constants import (
     __version__ as _PKG_VERSION,
 )
 
-SUBCOMMANDS = ("play", "demo", "export", "history", "doctor", "setup", "weights", "bench", "completions")
+SUBCOMMANDS = ("play", "demo", "export", "history", "doctor", "setup", "weights", "bench", "update", "completions")
+SUBCOMMAND_ALIASES = {"upgrade": "update"}
 TOP_FLAGS = {"-h", "--help", "-V", "--version"}
 
 
@@ -51,6 +53,8 @@ def normalize_argv(argv):
     first = args[0]
     if first in TOP_FLAGS or first in SUBCOMMANDS:
         return args
+    if first in SUBCOMMAND_ALIASES:
+        return [SUBCOMMAND_ALIASES[first], *args[1:]]
     if first == "--":
         return ["play", *args]
     return ["play", *args]
@@ -67,6 +71,7 @@ def completion_script(shell):
         "--hud --mouse --stats --json --cookies-from-browser --live --direct "
         "--offline --quiet --help"
     )
+    update_flags = "--check --yes --dry-run --force --pre --offline --json --help"
     if shell == "bash":
         return f"""# aniterm bash completion (eval "$(aniterm completions bash)")
 _aniterm_complete() {{
@@ -76,6 +81,10 @@ _aniterm_complete() {{
     prev="${{COMP_WORDS[COMP_CWORD-1]}}"
     if [[ $COMP_CWORD -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "{subs} --help --version" -- "$cur") $(compgen -f -- "$cur") )
+        return 0
+    fi
+    if [[ "${{COMP_WORDS[1]}}" == "update" || "${{COMP_WORDS[1]}}" == "upgrade" ]]; then
+        COMPREPLY=( $(compgen -W "{update_flags}" -- "$cur") )
         return 0
     fi
     case "$prev" in
@@ -101,13 +110,21 @@ _aniterm() {{
         'setup:Install WT Cinema fragment or print terminal font snippets'
         'weights:List, download, or clean verified safetensors weights & fonts'
         'bench:Benchmark GPU inference & C ANSI encoding latency'
+        'update:Check for and install the latest aniterm release'
         'completions:Generate static shell tab-completion scripts'
     )
     if (( CURRENT == 2 )); then
         _describe 'command' subcmds
         _files
     else
-        _arguments '--net[model preset or path]:preset:({presets})' '--no-audio[mute audio]' '--continue[resume last video]' '--hud[show HUD]' '--stats[save JSON report]:file:_files' '--offline[no network]' '--help[show help]' '*:file:_files'
+        case "$words[2]" in
+            update|upgrade)
+                _arguments '--check[only check for updates]' '-y[skip confirmation]' '--yes[skip confirmation]' '--dry-run[show planned upgrade command]' '--force[upgrade even if up to date]' '--pre[include pre-releases]' '--offline[use local cache only]' '--json[emit JSON output]' '--help[show help]'
+                ;;
+            *)
+                _arguments '--net[model preset or path]:preset:({presets})' '--no-audio[mute audio]' '--continue[resume last video]' '--hud[show HUD]' '--stats[save JSON report]:file:_files' '--offline[no network]' '--help[show help]' '*:file:_files'
+                ;;
+        esac
     fi
 }}
 compdef _aniterm aniterm
@@ -121,12 +138,27 @@ complete -c aniterm -l no-audio -d "Disable audio playback"
 complete -c aniterm -l hud -d "Start with live HUD visible"
 complete -c aniterm -l offline -d "Fail if weights are not cached locally"
 complete -c aniterm -n "__fish_seen_subcommand_from weights" -a "list download clean dir"
+complete -c aniterm -n "__fish_seen_subcommand_from update upgrade" -l check -d "Only check for updates"
+complete -c aniterm -n "__fish_seen_subcommand_from update upgrade" -s y -l yes -d "Skip confirmation prompt"
+complete -c aniterm -n "__fish_seen_subcommand_from update upgrade" -l dry-run -d "Show planned upgrade command"
+complete -c aniterm -n "__fish_seen_subcommand_from update upgrade" -l force -d "Upgrade even if up to date"
+complete -c aniterm -n "__fish_seen_subcommand_from update upgrade" -l pre -d "Include pre-releases"
+complete -c aniterm -n "__fish_seen_subcommand_from update upgrade" -l offline -d "Use local cache only"
+complete -c aniterm -n "__fish_seen_subcommand_from update upgrade" -l json -d "Emit JSON output"
+complete -c aniterm -n "__fish_seen_subcommand_from update upgrade" -l help -d "Show help"
 complete -c aniterm -n "__fish_seen_subcommand_from completions" -a "bash zsh fish powershell"
 """
     if shell == "powershell":
+        update_ps = ", ".join(f"'{f}'" for f in update_flags.split())
         return f"""# aniterm completions powershell | Out-String | Invoke-Expression
 Register-ArgumentCompleter -Native -CommandName aniterm -ScriptBlock {{
     param($wordToComplete, $commandAst, $cursorPosition)
+    $elements = $commandAst.CommandElements
+    if ($elements.Count -ge 2 -and $elements[1].Extent.Text -in @('update', 'upgrade')) {{
+        @({update_ps}) | Where-Object {{ $_ -like "$wordToComplete*" }} |
+            ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}
+        return
+    }}
     @({", ".join(f"'{s}'" for s in SUBCOMMANDS)}) | Where-Object {{ $_ -like "$wordToComplete*" }} |
         ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}
 }}
@@ -155,6 +187,7 @@ def _print_root_help(version, color_mode="auto", interactive_welcome=False):
         ("setup", "Safe Windows Terminal fragment installer & Ghostty/Kitty/WezTerm snippets"),
         ("weights", "List, download, or clean verified safetensors weights & fonts"),
         ("bench", "Run interleaved GPU + C ANSI latency benchmarks"),
+        ("update", "Check for and install the latest aniterm release (alias: upgrade)"),
         ("completions", "Print static tab-completion script (bash/zsh/fish/powershell)"),
     ]
     for name, desc in cmds:
@@ -174,21 +207,190 @@ def _print_root_help(version, color_mode="auto", interactive_welcome=False):
 
 def _hub_parse_line(line):
     """Split an interactive hub command line cleanly (handles quoted paths, drag-and-drop & Windows backslashes)."""
+    import re
     import shlex
 
-    s = line.strip()
+    if not line:
+        return []
+
+    # 1. Strip leaked bracketed-paste escapes and BOM / invisible bidi marks.
+    s = str(line).replace("\x1b[200~", "").replace("\x1b[201~", "")
+    s = re.sub(r"[\ufeff\u202a-\u202c\u200e\u200f]", "", s)
+
+    # 2. Detect Windows path shapes (`C:\...`, `\\wsl...`, `\\?\...`, `\\server\share...`).
+    win_shape_re = re.compile(
+        r'(?:^|[\s="\'])(?:[A-Za-z]:\\|\\\\(?:wsl(?:\.localhost|\$)|\?|[^\\\s"\']+\\[^\\\s"\']+))',
+        re.IGNORECASE,
+    )
+
+    # 3. Normalize CRLF / CR line endings and take the first non-empty stripped line,
+    #    preserving a trailing POSIX escaped space (`\ `) on non-Windows platforms.
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    chosen = ""
+    for raw_ln in s.split("\n"):
+        ln = raw_ln.lstrip()
+        if not ln:
+            continue
+        if os.name == "nt":
+            ln = ln.rstrip()
+        else:
+            end = len(ln)
+            while end > 0 and ln[end - 1].isspace():
+                if ln[end - 1] == " ":
+                    bs = 0
+                    idx = end - 2
+                    while idx >= 0 and ln[idx] == "\\":
+                        bs += 1
+                        idx -= 1
+                    if bs % 2 == 1:
+                        break
+                end -= 1
+            ln = ln[:end]
+        if ln:
+            chosen = ln
+            break
+    s = chosen
     if not s:
         return []
-    try:
-        tokens = shlex.split(s, posix=(os.name != "nt"))
-    except ValueError:
-        tokens = [s.strip("\"'")]
-    if os.name == "nt":
-        tokens = [
-            t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"') else t
-            for t in tokens
-        ]
-    if tokens and tokens[0] == "aniterm":
+
+    # 4. Strip leading PowerShell `& ` ONLY when followed immediately by '...' or "...".
+    m_ps = re.match(r'^&[ \t]+((?:\'(?:[^\']|\'\')*\'|"[^"]*"))(?=$|[ \t])', s)
+    if m_ps:
+        s = s[m_ps.start(1) :]
+
+    use_win_mode = (os.name == "nt") or bool(m_ps) or bool(win_shape_re.search(s))
+
+    if not use_win_mode:
+        try:
+            tokens = shlex.split(s, posix=True)
+        except ValueError:
+            tokens = [s.strip("\"'")]
+        if tokens and tokens[0] == "aniterm":
+            tokens = tokens[1:]
+        return tokens
+
+    # Windows-safe tokenizer (strictly shell-free: never evaluates $VAR or $(...);
+    # backslashes are literal inside quotes and Windows-shaped tokens so `"C:\Downloads\" --loop`
+    # never escapes the closing quote, while on POSIX (`os.name != "nt"`) non-Windows unquoted
+    # tokens still honor POSIX backslash escapes like `\ `).
+    win_start_re = re.compile(r"^(?:[A-Za-z]:\\|\\\\)")
+    win_flag_val_re = re.compile(r"^(?:--[^=\s]+|-[A-Za-z])=(?:[A-Za-z]:\\|\\\\)")
+    flag_stop_re = re.compile(r"^(?:--.*|-[A-Za-z](?:=.*)?)$")
+    url_stop_re = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+://")
+    posix_stop_prefixes = ("/", "~/", "./", "../")
+    posix_escapable = frozenset(" \t'\"\\()[]{}&;|<>?*$#!~")
+
+    items = []  # list of (token_text, was_quoted, sep_before)
+    n = len(s)
+    i = 0
+    in_win_path = False
+    while i < n:
+        sep_start = i
+        while i < n and s[i] in (" ", "\t"):
+            i += 1
+        sep = s[sep_start:i]
+        if i >= n:
+            break
+
+        ch = s[i]
+        if ch in ("'", '"'):
+            in_win_path = False
+            quote = ch
+            i += 1
+            buf = []
+            while i < n:
+                if s[i] == quote:
+                    if quote == "'" and i + 1 < n and s[i + 1] == "'":
+                        buf.append("'")
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                buf.append(s[i])
+                i += 1
+            items.append(("".join(buf), True, sep))
+            continue
+
+        chunk_end = i
+        while chunk_end < n and s[chunk_end] not in (" ", "\t"):
+            chunk_end += 1
+        raw_chunk = s[i:chunk_end]
+
+        if win_start_re.match(raw_chunk):
+            tok_is_win = True
+            in_win_path = True
+        elif (
+            flag_stop_re.match(raw_chunk)
+            or url_stop_re.match(raw_chunk)
+            or raw_chunk.startswith(posix_stop_prefixes)
+        ):
+            in_win_path = False
+            tok_is_win = bool(win_flag_val_re.match(raw_chunk))
+        elif in_win_path:
+            tok_is_win = True
+        else:
+            tok_is_win = False
+
+        was_quoted = False
+        buf = []
+        while i < n and s[i] not in (" ", "\t"):
+            if s[i] == "=" and buf and buf[0] == "-" and i + 1 < n and s[i + 1] in ("'", '"'):
+                buf.append("=")
+                quote = s[i + 1]
+                i += 2
+                was_quoted = True
+                while i < n:
+                    if s[i] == quote:
+                        if quote == "'" and i + 1 < n and s[i + 1] == "'":
+                            buf.append("'")
+                            i += 2
+                            continue
+                        i += 1
+                        break
+                    buf.append(s[i])
+                    i += 1
+                break
+            if (
+                os.name != "nt"
+                and not tok_is_win
+                and s[i] == "\\"
+                and i + 1 < n
+                and s[i + 1] in posix_escapable
+            ):
+                buf.append(s[i + 1])
+                i += 2
+                continue
+            buf.append(s[i])
+            i += 1
+        items.append(("".join(buf), was_quoted, sep))
+
+    # Coalesce unquoted Windows paths containing spaces (e.g. `C:\Users\My Folder\ep 01.mp4 --no-audio`),
+    # stopping before flags (`--flag`, `-a`), quoted tokens, new Windows paths, URLs, or POSIX paths.
+    tokens = []
+    idx = 0
+    while idx < len(items):
+        tok, quoted, _sep = items[idx]
+        if not quoted and win_start_re.match(tok):
+            merged = tok
+            idx += 1
+            while idx < len(items):
+                nxt, nxt_quoted, nxt_sep = items[idx]
+                if (
+                    nxt_quoted
+                    or win_start_re.match(nxt)
+                    or flag_stop_re.match(nxt)
+                    or url_stop_re.match(nxt)
+                    or nxt.startswith(posix_stop_prefixes)
+                ):
+                    break
+                merged += (nxt_sep or " ") + nxt
+                idx += 1
+            tokens.append(merged)
+        else:
+            tokens.append(tok)
+            idx += 1
+
+    if tokens and tokens[0] == "aniterm" and not m_ps:
         tokens = tokens[1:]
     return tokens
 
@@ -201,7 +403,7 @@ def _interactive_launcher(version, color_mode="auto"):
     Returns to the hub after playback finishes until `q` / `exit` / Ctrl-D.
     """
     from pathlib import Path
-    from aniterm.config import get_resume_entry
+    from aniterm.config import get_resume_entry, load_config
     from aniterm.ui import Style, format_error, format_wordmark, safe_print, use_color
 
     st = Style(use_color(color_mode, sys.stdout))
@@ -216,7 +418,10 @@ def _interactive_launcher(version, color_mode="auto"):
             cands = []
             buf = readline.get_line_buffer().lstrip()
             if " " not in buf:
-                cands.extend(s for s in (*SUBCOMMANDS, "cd", "ls", "clear", "help", "quit") if s.startswith(text))
+                cands.extend(
+                    s for s in (*SUBCOMMANDS, *SUBCOMMAND_ALIASES, "cd", "ls", "clear", "help", "quit")
+                    if s.startswith(text)
+                )
             expanded = os.path.expanduser(text) if text else ""
             for match in sorted(glob.glob(glob.escape(expanded) + "*")):
                 if os.path.isdir(match):
@@ -248,6 +453,16 @@ def _interactive_launcher(version, color_mode="auto"):
         if show_banner:
             safe_print(format_wordmark(version, color_mode=color_mode, stream=sys.stdout))
             print()
+        try:
+            from aniterm.update import get_update_notice
+
+            upd = get_update_notice(current_version=version, start_refresh=show_banner, cfg=load_config())
+        except Exception:
+            upd = None
+        if upd and upd.get("latest_version") and upd.get("update_available", True):
+            safe_print(
+                f"  {st.cyan('↑')} Update available: v{version} -> v{upd['latest_version']}  {st.dim('(type `update` to upgrade)')}"
+            )
         last = get_resume_entry()
         local_vids = _scan_cwd()
         if last:
@@ -311,7 +526,15 @@ def _interactive_launcher(version, color_mode="auto"):
                 safe_print(f"  {st.dim('(no video files in this folder)')}")
             continue
         if head == "cd":
-            target = Path(tokens[1]).expanduser() if len(tokens) > 1 else Path.home()
+            if len(tokens) > 1:
+                from aniterm.sources import normalize_local_path
+
+                raw_dir = normalize_local_path(tokens[1])
+                if len(tokens) > 2 and not Path(raw_dir).expanduser().exists():
+                    raw_dir = normalize_local_path(" ".join(tokens[1:]))
+                target = Path(raw_dir).expanduser()
+            else:
+                target = Path.home()
             try:
                 os.chdir(target)
                 last, local_vids = _print_hub(show_banner=False)
@@ -349,6 +572,7 @@ def _interactive_launcher(version, color_mode="auto"):
                 run_argv[0] in ("play", "demo", "-c", "--continue")
                 or (
                     run_argv[0] not in SUBCOMMANDS
+                    and run_argv[0] not in SUBCOMMAND_ALIASES
                     and any(t not in TOP_FLAGS for t in run_argv)
                 )
             )
@@ -379,7 +603,6 @@ def _interactive_launcher(version, color_mode="auto"):
 
 def _build_play_parser(cfg=None):
     import argparse
-    from pathlib import Path
 
     if cfg is None:
         from aniterm.config import load_config
@@ -447,7 +670,7 @@ def _build_play_parser(cfg=None):
     p.add_argument("--live", action="store_true", help="Live stream mode (low-latency frame drop, no seek)")
     p.add_argument("--fps", type=float, default=None, help="Override FPS for stdin / live streams")
     p.add_argument("--aspect", type=float, default=None, help="Override aspect ratio for stdin / live streams")
-    p.add_argument("--stats", type=Path, default=None, help="Save end-of-run JSON report to FILE")
+    p.add_argument("--stats", type=str, default=None, help="Save end-of-run JSON report to FILE")
     p.add_argument("--json", dest="json_stats", action="store_true", help="Print full end-of-run JSON metrics to stderr")
     p.add_argument("--offline", action="store_true", help="Fail instead of downloading missing release weights")
     p.add_argument("-q", "--quiet", action="store_true", help="Suppress end-of-run summary and download chatter")
@@ -495,13 +718,28 @@ def _cmd_play(rest):
         print(format_error("Missing video input.", "Pass a file, folder, URL, `-`, or run `aniterm demo`.", color_mode=args.color), file=sys.stderr)
         return 2
 
-    # Typo check when single non-URL, non-existent token looks like a subcommand (e.g. `aniterm doctro`).
-    from aniterm.sources import expand_inputs, is_capture, is_url, parse_header_list, resolve_source
+    # Normalize local paths (Windows drive/UNC, file:// URIs, PowerShell paste) before typo/exists checks.
+    from aniterm.sources import (
+        expand_inputs,
+        is_capture,
+        is_url,
+        normalize_local_path,
+        parse_header_list,
+        resolve_source,
+    )
+
+    raw_inputs = [normalize_local_path(x) for x in raw_inputs]
+    if args.sub_file:
+        args.sub_file = normalize_local_path(args.sub_file) or None
+    if args.audio_file:
+        args.audio_file = normalize_local_path(args.audio_file) or None
+    if args.stats:
+        args.stats = Path(normalize_local_path(args.stats))
 
     if len(raw_inputs) == 1:
         tok = raw_inputs[0]
         if tok not in ("-", "pipe:0") and not is_url(tok) and not is_capture(tok) and not Path(tok).expanduser().exists() and not any(c in tok for c in "*?["):
-            guess = difflib.get_close_matches(tok, SUBCOMMANDS, n=1, cutoff=0.6)
+            guess = difflib.get_close_matches(tok, (*SUBCOMMANDS, *SUBCOMMAND_ALIASES), n=1, cutoff=0.6)
             if guess:
                 print(
                     format_error(
@@ -744,7 +982,7 @@ def _cmd_export(rest):
 
     p = argparse.ArgumentParser(prog="aniterm export", description="Export crisp shareable MP4, GIF, asciinema .cast, or PNG clips.")
     p.add_argument("source", type=str, help="Local video file or URL")
-    p.add_argument("-o", "--output", type=Path, required=True, help="Output path (.mp4, .webm, .gif, .cast, .png, .ans, or .sh preview)")
+    p.add_argument("-o", "--output", type=str, required=True, help="Output path (.mp4, .webm, .gif, .cast, .png, .ans, or .sh preview)")
     p.add_argument("-s", "--start", type=float, default=0.0, help="Start offset in seconds")
     p.add_argument("-d", "--duration", type=float, default=8.0, help="Clip duration in seconds (default: 8)")
     p.add_argument("--cols", type=int, default=None, help="Terminal grid columns (default: 240 for MP4/PNG/.cast, 120 for GIF/.sh)")
@@ -759,6 +997,11 @@ def _cmd_export(rest):
     p.add_argument("--color", choices=("auto", "always", "never"), default="auto")
     args = p.parse_args(rest)
     _apply_color_mode(args.color)
+
+    from aniterm.sources import normalize_local_path
+
+    args.source = normalize_local_path(args.source)
+    args.output = Path(normalize_local_path(args.output))
 
     from aniterm.export import build_zero_install_preview_script, export_clip
 
@@ -864,6 +1107,12 @@ def _cmd_bench(rest):
     return 0
 
 
+def _cmd_update(rest):
+    from aniterm.update import main as update_main
+
+    return int(update_main(rest) or 0)
+
+
 def _cmd_completions(rest):
     import argparse
 
@@ -904,6 +1153,8 @@ def main(argv=None):
         "setup": _cmd_setup,
         "weights": _cmd_weights,
         "bench": _cmd_bench,
+        "update": _cmd_update,
+        "upgrade": _cmd_update,
         "completions": _cmd_completions,
     }
     fn = handlers.get(head)

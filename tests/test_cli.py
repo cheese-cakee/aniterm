@@ -75,6 +75,112 @@ def test_wordmark_degrades_without_color():
     assert "aniterm" in out
 
 
+def test_wordmark_all_maroon_tiers(monkeypatch):
+    import os
+    from aniterm.ui import WORDMARK_LINES
+
+    class FakeTTY:
+        def isatty(self):
+            return True
+
+    def _clear_term_env():
+        for key in (
+            "COLORTERM",
+            "WT_SESSION",
+            "GHOSTTY_RESOURCES_DIR",
+            "KITTY_WINDOW_ID",
+            "WEZTERM_EXECUTABLE",
+            "TERM_PROGRAM",
+            "TERM",
+            "NO_COLOR",
+            "FORCE_COLOR",
+        ):
+            monkeypatch.delenv(key, raising=False)
+
+    def _set_cols(cols):
+        monkeypatch.setattr(
+            "aniterm.ui.shutil.get_terminal_size",
+            lambda fallback=(80, 24): os.terminal_size((cols, 24)),
+        )
+
+    old_rainbow = ("\x1b[1;35m", "\x1b[1;33m", "\x1b[1;36m", "\x1b[1;34m")
+
+    # 1. Truecolor tier (cols=100): all 5 rows carry 24-bit maroon; no old rainbow codes.
+    _clear_term_env()
+    monkeypatch.setenv("COLORTERM", "truecolor")
+    _set_cols(100)
+    out_tc = format_wordmark("0.6.1", color_mode="auto", stream=FakeTTY())
+    rows_tc = out_tc.splitlines()
+    assert len(rows_tc) == len(WORDMARK_LINES) + 1
+    for row, expected_art in zip(rows_tc[: len(WORDMARK_LINES)], WORDMARK_LINES):
+        assert "\x1b[38;2;176;28;51m" in row
+        assert expected_art in row
+    for bad in old_rainbow:
+        assert bad not in out_tc
+
+    # 2. 256-color tier (Apple_Terminal + xterm-256color, no COLORTERM/WT_SESSION).
+    _clear_term_env()
+    monkeypatch.setenv("TERM_PROGRAM", "Apple_Terminal")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    _set_cols(100)
+    out_256 = format_wordmark("0.6.1", color_mode="auto", stream=FakeTTY())
+    rows_256 = out_256.splitlines()
+    assert len(rows_256) == len(WORDMARK_LINES) + 1
+    for row, expected_art in zip(rows_256[: len(WORDMARK_LINES)], WORDMARK_LINES):
+        assert "\x1b[38;5;124m" in row
+        assert expected_art in row
+    assert "38;2;" not in out_256
+    for bad in old_rainbow:
+        assert bad not in out_256
+
+    # 3. 16-color tier (TERM=xterm, no COLORTERM/WT_SESSION/TERM_PROGRAM).
+    _clear_term_env()
+    monkeypatch.setenv("TERM", "xterm")
+    _set_cols(100)
+    out_16 = format_wordmark("0.6.1", color_mode="auto", stream=FakeTTY())
+    rows_16 = out_16.splitlines()
+    assert len(rows_16) == len(WORDMARK_LINES) + 1
+    for row, expected_art in zip(rows_16[: len(WORDMARK_LINES)], WORDMARK_LINES):
+        assert "\x1b[31m" in row
+        assert expected_art in row
+    assert "\x1b[1;31m" not in out_16
+    assert "38;2;" not in out_16
+    assert "38;5;" not in out_16
+
+    # 4. Narrow terminal (cols=60): single-line maroon across all color tiers.
+    _set_cols(60)
+    _clear_term_env()
+    monkeypatch.setenv("COLORTERM", "truecolor")
+    out_narrow_tc = format_wordmark("0.6.1", color_mode="auto", stream=FakeTTY())
+    assert len(out_narrow_tc.splitlines()) == 1
+    assert "\x1b[38;2;176;28;51m" in out_narrow_tc and "aniterm" in out_narrow_tc
+
+    _clear_term_env()
+    monkeypatch.setenv("TERM_PROGRAM", "Apple_Terminal")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    out_narrow_256 = format_wordmark("0.6.1", color_mode="auto", stream=FakeTTY())
+    assert len(out_narrow_256.splitlines()) == 1
+    assert "\x1b[38;5;124m" in out_narrow_256 and "38;2;" not in out_narrow_256
+
+    _clear_term_env()
+    monkeypatch.setenv("TERM", "xterm")
+    out_narrow_16 = format_wordmark("0.6.1", color_mode="auto", stream=FakeTTY())
+    assert len(out_narrow_16.splitlines()) == 1
+    assert "\x1b[31maniterm\x1b[0m" in out_narrow_16
+    assert "\x1b[1;31m" not in out_narrow_16
+
+    # 5. color_mode="never" and NO_COLOR=1 emit zero ANSI escapes.
+    _clear_term_env()
+    monkeypatch.setenv("COLORTERM", "truecolor")
+    _set_cols(100)
+    out_never = format_wordmark("0.6.1", color_mode="never", stream=FakeTTY())
+    assert "\x1b[" not in out_never and "aniterm" in out_never
+
+    monkeypatch.setenv("NO_COLOR", "1")
+    out_no_color = format_wordmark("0.6.1", color_mode="auto", stream=FakeTTY())
+    assert "\x1b[" not in out_no_color and "aniterm" in out_no_color
+
+
 def test_doctor_json_and_swatch(capsys):
     rc = run_doctor(version="0.3.2", as_json=True, show_swatch=False)
     assert rc in (0, 1, 2)
@@ -255,3 +361,160 @@ def test_demo_default_uses_official_jjk_specialz_url(monkeypatch, tmp_path):
     assert seen_urls == [demo_mod.DEMO_URL]
     assert "5yb2N3pnztU" in demo_mod.DEMO_URL
     assert len(played) == 1 and played[0][3].title == demo_mod.DEMO_TITLE and played[0][4]["duration"] == 90.0
+
+
+def test_interactive_hub_respects_config_check_updates_false(monkeypatch, tmp_path, capsys):
+    """Verify `_interactive_launcher._print_hub()` passes `cfg=load_config()` to `get_update_notice`."""
+    import builtins
+    import time
+    from aniterm import cli as cli_mod
+    from aniterm import update as update_mod
+
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text("check_updates = false\n", encoding="utf-8")
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+
+    monkeypatch.setenv("ANITERM_CONFIG", str(cfg_file))
+    monkeypatch.setenv("ANITERM_CACHE_DIR", str(cache_root))
+    for key in (
+        "ANITERM_OFFLINE",
+        "ANITERM_NO_UPDATE_CHECK",
+        "NO_UPDATE_NOTIFIER",
+        "CI",
+        "GITHUB_ACTIONS",
+        "GITLAB_CI",
+        "BUILDKITE",
+        "TF_BUILD",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    # Seed a fresh cached newer version so the notice WOULD print if check_updates were not false.
+    assert update_mod.write_update_cache(
+        {
+            "checked_at": time.time(),
+            "latest_version": "9.9.9",
+            "source": "pypi",
+            "release_url": "https://pypi.org/project/aniterm/9.9.9/",
+            "ttl_seconds": 86400,
+        },
+        cache_root=cache_root,
+    )
+
+    monkeypatch.setattr(update_mod, "_is_tty", lambda _stream: True)
+    monkeypatch.setattr(
+        update_mod,
+        "_spawn_background_refresh",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("background refresh must not run")),
+    )
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": "q")
+
+    seen_cfgs = []
+    real_get_update_notice = update_mod.get_update_notice
+
+    def _spy_get_update_notice(**kw):
+        seen_cfgs.append(kw.get("cfg"))
+        return real_get_update_notice(**kw)
+
+    monkeypatch.setattr(update_mod, "get_update_notice", _spy_get_update_notice)
+
+    rc = cli_mod._interactive_launcher("0.6.1", color_mode="never")
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert seen_cfgs == [{"check_updates": False}]
+    assert "Update available" not in out
+
+    # Sanity check: with `check_updates = true`, the exact same cached version DOES print the notice.
+    cfg_file.write_text("check_updates = true\n", encoding="utf-8")
+    seen_cfgs.clear()
+    rc2 = cli_mod._interactive_launcher("0.6.1", color_mode="never")
+    out2 = capsys.readouterr().out
+    assert rc2 == 0
+    assert seen_cfgs == [{"check_updates": True}]
+    assert "Update available: v0.6.1 -> v9.9.9" in out2
+
+
+def test_hub_parse_line_mixed_posix_escapes_and_windows_paths():
+    """Mixed POSIX `\\ ` escaped spaces and Windows paths on POSIX must preserve both cleanly."""
+    from aniterm.cli import _hub_parse_line
+
+    assert _hub_parse_line(r'export /home/u/My\ Folder/ep1.mp4 -o "C:\Users\lenovo\out.mp4"') == [
+        "export",
+        "/home/u/My Folder/ep1.mp4",
+        "-o",
+        r"C:\Users\lenovo\out.mp4",
+    ]
+    assert _hub_parse_line(r"C:\Users\lenovo\ep1.mp4 --sub-file /home/u/My\ Subs/ep1.ass") == [
+        r"C:\Users\lenovo\ep1.mp4",
+        "--sub-file",
+        "/home/u/My Subs/ep1.ass",
+    ]
+    assert _hub_parse_line(r"play /home/u/My\ Folder/ep1.mp4 C:\Users\lenovo\ep2.mp4") == [
+        "play",
+        "/home/u/My Folder/ep1.mp4",
+        r"C:\Users\lenovo\ep2.mp4",
+    ]
+    assert _hub_parse_line(r"play C:\Users\lenovo\ep1.mp4 /home/u/dir\ ") == [
+        "play",
+        r"C:\Users\lenovo\ep1.mp4",
+        "/home/u/dir ",
+    ]
+    assert _hub_parse_line(r"play C:\Users\lenovo\ep1.mp4 /home/u/dir\    ") == [
+        "play",
+        r"C:\Users\lenovo\ep1.mp4",
+        "/home/u/dir ",
+    ]
+    assert _hub_parse_line(r"C:\Users\My Dir\clip.mp4 --sub-file=/home/u/My\ Subs/ep1.ass") == [
+        r"C:\Users\My Dir\clip.mp4",
+        "--sub-file=/home/u/My Subs/ep1.ass",
+    ]
+    assert _hub_parse_line(r'export /home/u/\[SubsPlease\]\ O\'Connor/ep\ 01.mkv -o "C:\Users\lenovo\out.mp4"') == [
+        "export",
+        "/home/u/[SubsPlease] O'Connor/ep 01.mkv",
+        "-o",
+        r"C:\Users\lenovo\out.mp4",
+    ]
+    # Windows paths with literal trailing backslashes + trailing whitespace must NOT gain a trailing space.
+    assert _hub_parse_line(r"C:\Users\lenovo\Downloads\   ") == ["C:\\Users\\lenovo\\Downloads\\"]
+    assert _hub_parse_line(r"C:\Users\My Dir\Downloads\   ") == ["C:\\Users\\My Dir\\Downloads\\"]
+    # Existing Windows cases remain intact.
+    assert _hub_parse_line(r'"C:\Users\lenovo\Downloads\aniterm_teaser.mp4"') == [
+        r"C:\Users\lenovo\Downloads\aniterm_teaser.mp4"
+    ]
+    assert _hub_parse_line(r"C:\Users\My Dir\clip.mp4 --no-audio") == [
+        r"C:\Users\My Dir\clip.mp4",
+        "--no-audio",
+    ]
+    assert _hub_parse_line(r'"C:\Users\lenovo\Downloads\" --loop') == [
+        "C:\\Users\\lenovo\\Downloads\\",
+        "--loop",
+    ]
+    assert _hub_parse_line(r"\\wsl.localhost\Ubuntu\home\u\v.mp4 /home/u/My\ Folder/ep2.mp4") == [
+        r"\\wsl.localhost\Ubuntu\home\u\v.mp4",
+        "/home/u/My Folder/ep2.mp4",
+    ]
+
+
+def test_hub_parse_line_powershell_single_quotes_without_backslashes():
+    """PowerShell `& '...'` doubled-apostrophe escaping must work even with slash/POSIX/URI paths."""
+    from aniterm.cli import _hub_parse_line
+
+    assert _hub_parse_line("& 'C:/Users/O''Connor/ep.mp4' --no-audio") == [
+        "C:/Users/O'Connor/ep.mp4",
+        "--no-audio",
+    ]
+    assert _hub_parse_line("& '/home/u/O''Connor/ep.mp4'") == [
+        "/home/u/O'Connor/ep.mp4",
+    ]
+    assert _hub_parse_line("& 'file:///C:/Users/O''Connor/ep.mp4'") == [
+        "file:///C:/Users/O'Connor/ep.mp4",
+    ]
+    assert _hub_parse_line("& 'C:\\Users\\O''Connor\\ep.mp4' --loop") == [
+        "C:\\Users\\O'Connor\\ep.mp4",
+        "--loop",
+    ]
+    assert _hub_parse_line(r"& 'C:/Users/O''Connor/ep.mp4' --sub-file /home/u/My\ Subs/ep1.ass") == [
+        "C:/Users/O'Connor/ep.mp4",
+        "--sub-file",
+        "/home/u/My Subs/ep1.ass",
+    ]

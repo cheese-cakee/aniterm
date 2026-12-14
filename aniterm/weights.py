@@ -45,11 +45,15 @@ def _truthy_env(key):
 
 def cache_dir(override=None):
     """Return aniterm cache directory: explicit override > $ANITERM_CACHE_DIR > $XDG_CACHE_HOME/aniterm > ~/.cache/aniterm."""
+    raw = override if override is not None else os.environ.get("ANITERM_CACHE_DIR")
+    if raw is not None and str(raw).strip():
+        from aniterm.sources import normalize_local_path
+
+        norm = normalize_local_path(raw)
+        if norm:
+            return Path(norm).expanduser()
     if override is not None:
         return Path(override).expanduser()
-    env = os.environ.get("ANITERM_CACHE_DIR")
-    if env:
-        return Path(env).expanduser()
     xdg = os.environ.get("XDG_CACHE_HOME")
     if xdg:
         return Path(xdg).expanduser() / "aniterm"
@@ -266,7 +270,9 @@ def resolve_net_path(spec, cache_root=None, base_url=None, quiet=False, offline=
     s = str(spec)
     if s in MODEL_PRESETS and not Path(s).is_file():
         return fetch_asset(s, cache_root=cache_root, base_url=base_url, quiet=quiet, offline=offline)
-    return Path(s)
+    from aniterm.sources import normalize_local_path
+
+    return Path(normalize_local_path(s))
 
 
 def cache_summary(cache_root=None, verify_sha=False):

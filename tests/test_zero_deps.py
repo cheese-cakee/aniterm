@@ -71,7 +71,7 @@ def _run_blocked(code: str, *, env_extra: dict[str, str] | None = None, timeout:
 
 
 def test_zero_deps_all_runtime_module_imports():
-    """All 16 runtime modules import cleanly with torch, numpy, and safetensors completely blocked."""
+    """All 17 runtime modules import cleanly with torch, numpy, and safetensors completely blocked."""
     code = """
 import aniterm
 import aniterm.cli
@@ -89,7 +89,10 @@ import aniterm.controls
 import aniterm.subtitles
 import aniterm.sources
 import aniterm.audio
+import aniterm.update
 
+assert "urllib.request" not in sys.modules, "bare import of aniterm.update must not load urllib.request"
+assert "ssl" not in sys.modules, "bare import of aniterm.update must not load ssl"
 _assert_clean()
 print("ALL_IMPORTS_OK")
 """
@@ -97,8 +100,35 @@ print("ALL_IMPORTS_OK")
     assert "ALL_IMPORTS_OK" in res.stdout
 
 
+def test_zero_deps_cold_startup_does_not_eager_load_update():
+    """Cold CLI `--version` and `--help` must not eagerly load update, weights, config, network, json, or metadata."""
+    forbidden = {
+        "aniterm.update",
+        "aniterm.weights",
+        "aniterm.config",
+        "urllib.request",
+        "ssl",
+        "json",
+        "importlib.metadata",
+    }
+    for argv in (["--version"], ["--help"]):
+        code = f"""
+from aniterm.cli import main as cli_main
+
+rc = cli_main({argv!r})
+assert rc == 0, rc
+forbidden = {forbidden!r}
+leaked = sorted(m for m in forbidden if m in sys.modules)
+assert not leaked, f"cold startup for {argv!r} eagerly loaded: {{leaked}}"
+_assert_clean()
+print("COLD_STARTUP_OK")
+"""
+        res = _run_blocked(code)
+        assert "COLD_STARTUP_OK" in res.stdout
+
+
 def test_zero_deps_cli_commands_and_doctor_json():
-    """CLI --version, --help, setup --help, bench --help, and doctor --no-swatch --json run with zero torch/numpy."""
+    """CLI --version, --help, setup/bench/update/upgrade --help, update --check --offline --json, and doctor run with zero torch/numpy."""
     code = """
 import contextlib
 import io
@@ -129,6 +159,17 @@ assert rc == 0 and "setup" in out.lower(), (rc, out)
 
 rc, out, _ = _invoke(["bench", "--help"])
 assert rc == 0 and "bench" in out.lower(), (rc, out)
+
+rc, out, _ = _invoke(["update", "--help"])
+assert rc == 0 and "update" in out.lower(), (rc, out)
+
+rc, out, _ = _invoke(["upgrade", "--help"])
+assert rc == 0 and "update" in out.lower(), (rc, out)
+
+rc, out, err = _invoke(["update", "--check", "--offline", "--json"])
+upd = json.loads(out)
+assert rc == 0 and upd.get("ok") is True and upd.get("offline") is True, (rc, upd, err)
+assert "current_version" in upd and "install_method" in upd, upd
 
 rc, out, err = _invoke(["doctor", "--no-swatch", "--json"])
 data = json.loads(out)

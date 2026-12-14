@@ -431,7 +431,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="aniterm bench", description=__doc__)
     parser.add_argument("checkpoint", nargs="?", default=None, help="Optional checkpoint path or preset")
     parser.add_argument("--net", default=None, help=f"Checkpoint path or preset (default: {DEFAULT_PRESET})")
-    parser.add_argument("--out", type=Path, default=None, help="Optional directory to save bench.json & profile.txt")
+    parser.add_argument("--out", default=None, help="Optional directory to save bench.json & profile.txt")
     parser.add_argument("--frames", type=int, default=60)
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--rounds", type=int, default=5)
@@ -451,6 +451,11 @@ def main(argv=None):
     from aniterm.ansi import DiffWriter, c_encoder_available, tables_for_net, to_ansi_diff, to_ansi_diff_bytes
     from aniterm.glyphs import CELL_H, CELL_W
     from aniterm.weights import resolve_net_path
+
+    if args.out is not None:
+        from aniterm.sources import normalize_local_path
+
+        args.out = Path(normalize_local_path(args.out))
 
     ckpt_spec = args.net or args.checkpoint or DEFAULT_PRESET
     ckpt_path = resolve_net_path(ckpt_spec)

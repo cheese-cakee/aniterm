@@ -2,7 +2,7 @@
 
 Zero network I/O, zero PyTorch, zero NumPy; checks Python, unified native C/CUDA libraries
 (`_core`, `_audio`, `_infer_cuda`), GPU/Accelerate/SIMD engine, `ffmpeg`/`ffprobe`/`ffplay`,
-`yt-dlp`, terminal capabilities & glyph tier, and local weight cache status.
+`yt-dlp`, terminal capabilities & glyph tier, local weight cache, and cached update status.
 """
 
 import importlib.util
@@ -139,8 +139,14 @@ def _probe_native_runtime():
     }
 
 
-def collect_checks():
+def collect_checks(version=None):
     """Run all local environment checks and return structured findings + exit code (0 ok, 1 warn, 2 blocker)."""
+    if version is None:
+        from aniterm._constants import __version__
+        cur_ver = __version__
+    else:
+        cur_ver = version
+
     checks = []
 
     def add(key, status, summary, detail="", fix=""):
@@ -381,6 +387,22 @@ def collect_checks():
     else:
         add("weights", "ok", f"Weight cache ready ({csum['cache_dir']} — v3.2 will auto-download on first play)")
 
+    # 7. Cached update status (zero network I/O)
+    from aniterm.update import read_update_cache
+
+    upd = read_update_cache(current_version=cur_ver)
+    if upd and upd.get("update_available"):
+        add(
+            "update",
+            "ok",
+            f"Update available: aniterm {cur_ver} -> {upd['latest_version']} (cached)",
+            fix="aniterm update",
+        )
+    elif upd and upd.get("latest_version"):
+        add("update", "ok", f"aniterm {cur_ver} is up to date (latest {upd['latest_version']})")
+    else:
+        add("update", "ok", f"aniterm {cur_ver} (run `aniterm update --check` to check PyPI)")
+
     statuses = {c["status"] for c in checks}
     rc = 2 if "fail" in statuses else (1 if "warn" in statuses else 0)
     return checks, rc
@@ -427,7 +449,7 @@ def run_doctor(version=None, as_json=False, show_swatch=True, color_mode="auto",
         from aniterm._constants import __version__
         version = __version__
     out = stream if stream is not None else sys.stdout
-    checks, rc = collect_checks()
+    checks, rc = collect_checks(version=version)
     if as_json:
         print(json.dumps({"version": version, "exit_code": rc, "checks": checks}, indent=2), file=out)
         return rc
@@ -441,7 +463,10 @@ def run_doctor(version=None, as_json=False, show_swatch=True, color_mode="auto",
 
     safe_print(st.bold("Environment Checks"), file=out)
     for c in checks:
-        icon = st.ok() if c["status"] == "ok" else (st.warn() if c["status"] == "warn" else st.fail())
+        if c["check"] == "update" and c["fix"]:
+            icon = st.cyan("↑")
+        else:
+            icon = st.ok() if c["status"] == "ok" else (st.warn() if c["status"] == "warn" else st.fail())
         safe_print(f"  {icon} {c['summary']}", file=out)
         if c["fix"]:
             arrow = st.cyan("→") if st.enabled else "->"

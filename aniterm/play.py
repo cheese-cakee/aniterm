@@ -31,7 +31,13 @@ from aniterm.cells import Cells
 from aniterm.config import save_watch_position
 from aniterm.controls import KeyReader, _fmt_time, format_help_modal_bytes, format_hud_bytes
 from aniterm.glyphs import ALPHA_MASKS_F32_BYTES, CELL_H, CELL_W, HALF_BLOCK
-from aniterm.sources import MediaSource, build_ffmpeg_header_args, ffmpeg_input_spec, is_url
+from aniterm.sources import (
+    MediaSource,
+    build_ffmpeg_header_args,
+    ffmpeg_input_spec,
+    is_url,
+    normalize_local_path,
+)
 from aniterm.subtitles import (
     SubtitleIndex,
     extract_embedded_subtitles,
@@ -800,6 +806,8 @@ def _make_torch_renderer(net_path, *, compile=False, lam=0.0, keep_bias=0.0, off
 
 def make_renderer(net_spec, *, compile=False, lam=0.0, keep_bias=0.0, offline=False, glyph_tier="auto"):
     """Build the native C/CUDA renderer (zero PyTorch/NumPy), falling back to PyTorch only for `.pt`/`.pth`."""
+    if isinstance(net_spec, (str, os.PathLike)):
+        net_spec = normalize_local_path(str(net_spec))
     if str(net_spec).lower().endswith((".pt", ".pth")):
         return _make_torch_renderer(
             net_spec,
@@ -1248,7 +1256,8 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
     if aspect is None:
         aspect = cols / max(1, 2 * rows)
     if source is None:
-        source = MediaSource(video_url=str(args.video), title=Path(str(args.video)).stem)
+        raw_video = normalize_local_path(args.video)
+        source = MediaSource(video_url=raw_video, title=Path(raw_video).stem)
 
     perceptual = bool(getattr(args, "perceptual", False))
     av_offset_s = float(getattr(args, "av_offset", 0.0)) / 1000.0
@@ -1334,8 +1343,9 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
 
     # Load external subs immediately, or kick off embedded MKV demux asynchronously (zero 2-10s startup stall!).
     if not no_subs:
-        ext_sub = getattr(args, "sub_file", None) or source.sub_url
+        ext_sub = source.sub_url or getattr(args, "sub_file", None)
         if ext_sub:
+            ext_sub = normalize_local_path(ext_sub)
             try:
                 sub_cues = SubtitleIndex(load_external_subtitles(ext_sub, headers=source.headers))
             except Exception:
@@ -2273,7 +2283,7 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
         **stats("kb", [s / 1000 for s in total_written_sizes]),
     }
     if getattr(args, "stats", None):
-        Path(args.stats).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        Path(normalize_local_path(args.stats)).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     if json_stats:
         print(json.dumps(report, indent=2), file=sys.stderr)
     elif not quiet and nav_action is None:

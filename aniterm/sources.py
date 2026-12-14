@@ -15,16 +15,27 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import unquote, urlparse
 
 VIDEO_EXTENSIONS = {
     ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".ts", ".mts", ".m2ts", ".flv", ".ogv", ".mpg", ".mpeg", ".wmv",
 }
 DIRECT_MEDIA_EXTS = VIDEO_EXTENSIONS | {".m3u8", ".mpd"}
 PLAYLIST_EXTENSIONS = {".m3u", ".m3u8"}
-URL_SCHEMES = ("http://", "https://", "rtmp://", "rtmps://", "rtsp://", "rtp://", "udp://", "file://")
+URL_SCHEMES = ("http://", "https://", "rtmp://", "rtmps://", "rtsp://", "rtp://", "udp://")
 CAPTURE_SCHEMES = ("v4l2://", "avfoundation://", "dshow://", "x11grab://")
 
 MEDIA_CACHE_MAX_BYTES = 512 * 1024 * 1024  # 512 MiB LRU media cache for yt-dlp downloads
+
+_INVISIBLE_MARKS_RE = re.compile(r"[\ufeff\u202a\u202b\u202c\u200e\u200f]")
+_NET_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+:")
+_POWERSHELL_CALL_RE = re.compile(r"^&[ \t]+('.*'|\".*\")$")
+_FILE_URI_WIN_DRIVE_RE = re.compile(r"^/([A-Za-z]:[/\\])")
+_WSL_UNC_RE = re.compile(r"^(?:\\\\|//|\\)(?:wsl\.localhost|wsl\$)[\\/]([^\\/]+)(?:[\\/](.*))?$", re.IGNORECASE)
+_WIN_DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
+_SMB_UNC_RE = re.compile(r'^\\\\[^\\/?*<>|"]+\\[^\\/?*<>|"]+')
+_MSYS_DRIVE_RE = re.compile(r"^/([A-Za-z])/(.*)$")
+_PROC_MOUNT_OCTAL_RE = re.compile(r"\\([0-7]{3})")
 
 
 @dataclass
@@ -57,6 +68,265 @@ def is_url(spec):
 def is_capture(spec):
     low = str(spec).strip().lower()
     return low == "webcam" or low.startswith(CAPTURE_SCHEMES)
+
+
+def _is_wsl(env=None) -> bool:
+    """Return True when running inside WSL (WSL1 or WSL2) on Linux."""
+    if sys.platform != "linux":
+        return False
+    e = os.environ if env is None else env
+    if e.get("WSL_DISTRO_NAME") or e.get("WSL_INTEROP"):
+        return True
+    for proc_path in ("/proc/sys/kernel/osrelease", "/proc/version"):
+        try:
+            with open(proc_path, "r", encoding="utf-8", errors="ignore") as f:
+                if "microsoft" in f.read().lower():
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def _unescape_proc_mount(field: str) -> str:
+    return _PROC_MOUNT_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), field)
+
+
+def _wsl_drive_mount_root(drive_letter: str) -> str | None:
+    """Resolve a Windows drive letter (e.g. 'C') to its WSL mountpoint without forking."""
+    if not drive_letter or len(drive_letter) != 1 or not drive_letter.isascii() or not drive_letter.isalpha():
+        return None
+    drv_up = drive_letter.upper()
+    drv_lo = drive_letter.lower()
+    drive_targets = (f"{drv_up}:", f"{drv_up}:\\")
+    path_targets = (f"path={drv_up}:", f"path={drv_up}:\\")
+
+    # 1) Parse /proc/mounts for drvfs / 9p drvfs mounts matching {DRIVE}:\ or path={DRIVE}:\
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                fstype = parts[2].lower()
+                opts_raw = _unescape_proc_mount(parts[3])
+                if fstype != "drvfs" and not (fstype == "9p" and "drvfs" in opts_raw.lower()):
+                    continue
+                src_up = _unescape_proc_mount(parts[0]).upper()
+                matched = src_up in drive_targets
+                if not matched:
+                    for tok in re.split(r"[,;]", opts_raw):
+                        if tok.strip().upper() in (t.upper() for t in path_targets):
+                            matched = True
+                            break
+                if matched:
+                    return _unescape_proc_mount(parts[1])
+    except OSError:
+        pass
+
+    # 2) Fallback: parse /etc/wsl.conf [automount] root (default /mnt/) and verify dir exists
+    root = "/mnt/"
+    try:
+        in_automount = False
+        with open("/etc/wsl.conf", "r", encoding="utf-8", errors="ignore") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line or line.startswith(("#", ";")):
+                    continue
+                if line.startswith("[") and "]" in line:
+                    in_automount = line[1 : line.index("]")].strip().lower() == "automount"
+                    continue
+                if in_automount and "=" in line:
+                    k, _, v = line.partition("=")
+                    if k.strip().lower() == "root":
+                        val = v.split("#", 1)[0].split(";", 1)[0].strip().strip("\"'")
+                        if val:
+                            root = val
+    except OSError:
+        pass
+
+    cand = os.path.join(root, drv_lo)
+    if os.path.isdir(cand):
+        return cand
+    return None
+
+
+def _run_wslpath(win_path: str) -> str | None:
+    """Invoke `/usr/bin/wslpath -u -- <win_path>` with a 2s timeout, rejecting failures/empty/'.'."""
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/wslpath", "-u", "--", win_path],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    out = proc.stdout.rstrip("\r\n")
+    if not out or out == ".":
+        return None
+    return out
+
+
+def _strip_edge_whitespace(s: str) -> str:
+    """Strip leading/trailing whitespace while preserving a POSIX trailing escaped space (`\\ `)."""
+    s = s.lstrip()
+    if not s:
+        return ""
+    if sys.platform == "win32" or _WIN_DRIVE_RE.match(s) or s.startswith("\\\\"):
+        return s.rstrip()
+    end = len(s)
+    while end > 0 and s[end - 1].isspace():
+        if s[end - 1] == " ":
+            bs = 0
+            idx = end - 2
+            while idx >= 0 and s[idx] == "\\":
+                bs += 1
+                idx -= 1
+            if bs % 2 == 1:
+                break
+        end -= 1
+    return s[:end]
+
+
+def _is_early_bypass(s: str) -> bool:
+    if not s or s in ("-", "pipe:0") or s.startswith("pipe:") or "\x00" in s or "\n" in s:
+        return True
+    if is_capture(s):
+        return True
+    if _NET_SCHEME_RE.match(s) and not s.lower().startswith("file:"):
+        return True
+    return False
+
+
+def normalize_local_path(raw) -> str:
+    """Normalize drag-and-drop / pasted local paths across Windows, macOS, Linux, and WSL2.
+
+    Strictly idempotent, zero heavy imports, and preserves URLs, capture specs, pipes,
+    and existing literal POSIX filenames unchanged.
+    """
+    if raw is None:
+        return ""
+    if isinstance(raw, os.PathLike):
+        raw = os.fspath(raw)
+    if isinstance(raw, bytes):
+        s = os.fsdecode(raw)
+    else:
+        s = str(raw)
+    if not s:
+        return ""
+
+    # Stage 0: strip leaked bracketed-paste escapes, BOM/invisible bidi marks, CR, and edge whitespace
+    s = s.replace("\x1b[200~", "").replace("\x1b[201~", "")
+    s = _INVISIBLE_MARKS_RE.sub("", s)
+    s = s.replace("\r\n", "\n").replace("\r", "")
+    s = _strip_edge_whitespace(s)
+
+    # Early bypass: empty, stdin/pipe, NUL/newline, capture devices, or non-file network URLs
+    if _is_early_bypass(s):
+        return s
+
+    # Stage 1: PowerShell `& '...'` / `& "..."` prefix, matching outer quotes, and Win32 \\?\ prefixes
+    m_ps = _POWERSHELL_CALL_RE.match(s)
+    if m_ps:
+        s = m_ps.group(1)
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        s = s[1:-1].replace("''", "'")
+    elif len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        s = s[1:-1]
+    if _is_early_bypass(s):
+        return s
+    if s.startswith("\\\\?\\"):
+        rest_ext = s[4:]
+        if rest_ext[:4].upper() == "UNC\\":
+            s = "\\\\" + rest_ext[4:]
+        else:
+            s = rest_ext
+
+    # Stage 2: Decode file: URIs safely (never unquote_plus; reject %2f/%5c path-separator smuggling)
+    if s.lower().startswith("file:"):
+        parsed = urlparse(s)
+        raw_netloc = parsed.netloc or ""
+        raw_path = parsed.path or ""
+        low_raw = (raw_netloc + raw_path).lower()
+        if "%2f" in low_raw or "%5c" in low_raw or "%00" in low_raw:
+            return s
+        dec_netloc = unquote(raw_netloc)
+        dec_path = unquote(raw_path)
+        if "\x00" in dec_netloc or "\x00" in dec_path or "\n" in dec_netloc or "\n" in dec_path:
+            return s
+        netloc_low = dec_netloc.lower()
+        if netloc_low in ("wsl.localhost", "wsl$"):
+            s = f"\\\\{dec_netloc}{dec_path.replace('/', chr(92))}"
+        elif len(dec_netloc) == 2 and dec_netloc[0].isascii() and dec_netloc[0].isalpha() and dec_netloc[1] == ":":
+            s = f"{dec_netloc}{dec_path}"
+        elif dec_netloc and netloc_low != "localhost":
+            s = f"\\\\{dec_netloc}{dec_path.replace('/', chr(92))}"
+        else:
+            s = dec_path
+        s = _FILE_URI_WIN_DRIVE_RE.sub(r"\1", s)
+        if sys.platform == "win32":
+            s = s.replace("/", "\\")
+
+    # Stage 3: Preserve existing literal local paths unchanged (e.g. Re:Zero.mp4 or literal backslashes)
+    try:
+        if os.path.exists(s):
+            return s
+    except (OSError, ValueError):
+        pass
+
+    # Stage 4 (WSL only): positive Windows allowlist translation
+    if sys.platform == "linux" and _is_wsl():
+        # 4a) WSL UNC: \\wsl.localhost\<distro>\... or \\wsl$\<distro>\...
+        m_unc = _WSL_UNC_RE.match(s)
+        if m_unc:
+            distro, rest = m_unc.group(1), m_unc.group(2) or ""
+            cur_distro = os.environ.get("WSL_DISTRO_NAME", "")
+            if cur_distro and distro.lower() == cur_distro.lower():
+                return "/" + rest.replace("\\", "/").lstrip("/")
+            unc = s
+            if unc.startswith("//"):
+                unc = "\\\\" + unc[2:].replace("/", "\\")
+            elif unc.startswith("\\") and not unc.startswith("\\\\"):
+                unc = "\\" + unc
+            translated = _run_wslpath(unc)
+            return translated if translated is not None else s
+
+        # 4b) Windows drive absolute: C:\... or C:/...
+        m_drv = _WIN_DRIVE_RE.match(s)
+        if m_drv:
+            drive, rest = m_drv.group(1), m_drv.group(2)
+            mount = _wsl_drive_mount_root(drive)
+            if mount:
+                rest_posix = rest.replace("\\", "/").lstrip("/")
+                return f"{mount.rstrip('/')}/{rest_posix}"
+            s_win = f"{drive}:\\{rest.replace('/', chr(92))}"
+            translated = _run_wslpath(s_win)
+            return translated if translated is not None else s
+
+        # 4c) General SMB UNC: \\server\share\... (never Win32 device namespace \\.\...)
+        if not s.startswith("\\\\.\\") and _SMB_UNC_RE.match(s):
+            translated = _run_wslpath(s)
+            return translated if translated is not None else s
+
+        # Optional MSYS /c/Users/... (only if literal does not exist and translated target exists)
+        m_msys = _MSYS_DRIVE_RE.match(s)
+        if m_msys:
+            drive, rest = m_msys.group(1), m_msys.group(2)
+            mount = _wsl_drive_mount_root(drive)
+            if mount:
+                cand = f"{mount.rstrip('/')}/{rest.lstrip('/')}"
+                try:
+                    if not os.path.exists(s) and os.path.exists(cand):
+                        return cand
+                except (OSError, ValueError):
+                    pass
+
+    # Stage 5: Expand leading ~
+    if s.startswith("~"):
+        return os.path.expanduser(s)
+    return s
 
 
 def is_direct_media_url(url):
@@ -351,7 +621,7 @@ def expand_inputs(raw_specs):
     """Expand files, directories, globs, and local `.m3u` playlists into an ordered list of input strings."""
     items = []
     for raw in raw_specs:
-        s = str(raw).strip()
+        s = normalize_local_path(raw)
         if not s:
             continue
         if s in ("-", "pipe:0") or is_url(s) or is_capture(s):
@@ -369,15 +639,25 @@ def expand_inputs(raw_specs):
             items.extend(found)
         elif p.is_file() and p.suffix.lower() in PLAYLIST_EXTENSIONS:
             base = p.parent
-            for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = line.strip()
-                if not line or line.startswith("#"):
+            for raw_line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = raw_line.strip().lstrip("\ufeff")
+                if not stripped or stripped.startswith("#"):
+                    continue
+                line = normalize_local_path(raw_line)
+                if not line:
                     continue
                 if is_url(line):
                     items.append(line)
                 else:
                     lp = Path(line).expanduser()
-                    cand = lp if lp.is_absolute() else (base / lp)
+                    if lp.is_absolute():
+                        cand = lp
+                    else:
+                        cand = base / lp
+                        if sys.platform == "linux" and _is_wsl() and "\\" in line and not cand.exists():
+                            alt = base / Path(line.replace("\\", "/"))
+                            if alt.exists():
+                                cand = alt
                     items.append(str(cand))
         elif p.is_file():
             items.append(str(p))
@@ -408,7 +688,11 @@ def resolve_source(
     quiet=False,
 ):
     """Resolve one input spec (file, URL, stdin `-`, webcam) into a normalized MediaSource."""
-    s = str(spec).strip()
+    s = normalize_local_path(spec)
+    if audio_url:
+        audio_url = normalize_local_path(audio_url) or None
+    if sub_url:
+        sub_url = normalize_local_path(sub_url) or None
     hdrs = dict(headers or {})
 
     if s in ("-", "pipe:0"):

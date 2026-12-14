@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from aniterm.sources import build_ffmpeg_header_args, ffmpeg_input_spec, is_url
+from aniterm.sources import build_ffmpeg_header_args, ffmpeg_input_spec, is_url, normalize_local_path
 
 BITMAP_SUB_CODECS = {"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub", "pgssub"}
 _ASS_TAG_RE = re.compile(r"\{[^}]*\}")
@@ -315,7 +315,7 @@ def parse_subtitle_text(raw_text, fmt_hint=None):
 
 def load_external_subtitles(path_or_url, headers=None):
     """Load an external `.srt`/`.ass`/`.vtt` file (local or HTTP URL) into `list[SubtitleCue]`."""
-    s = str(path_or_url)
+    s = normalize_local_path(path_or_url)
     if is_url(s):
         import urllib.request
 
@@ -323,8 +323,7 @@ def load_external_subtitles(path_or_url, headers=None):
         with urllib.request.urlopen(req, timeout=20) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
         return parse_subtitle_text(raw)
-    p = Path(s)
-    raw = p.read_text(encoding="utf-8", errors="replace")
+    raw = Path(s).expanduser().read_text(encoding="utf-8", errors="replace")
     return parse_subtitle_text(raw)
 
 
