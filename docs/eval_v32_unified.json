@@ -1,0 +1,116 @@
+{
+  "sol_160x45": {
+    "v2_sota_steady": {
+      "frames": 384,
+      "lpips_alex": 0.1958,
+      "edge_f1": 0.7003,
+      "ssim": 0.8609,
+      "oklab_de": 0.01651,
+      "pop_pct": 1.374,
+      "static_flk_pct": 0.022,
+      "fast_lag": 2.0193,
+      "kb_per_frame": 178.63
+    },
+    "v31_mask_basis": {
+      "frames": 384,
+      "lpips_alex": 0.1865,
+      "edge_f1": 0.7105,
+      "ssim": 0.8658,
+      "oklab_de": 0.01623,
+      "pop_pct": 1.926,
+      "static_flk_pct": 0.057,
+      "fast_lag": 1.8756,
+      "kb_per_frame": 183.25
+    },
+    "v32_stage1_ste": {
+      "frames": 384,
+      "lpips_alex": 0.1815,
+      "edge_f1": 0.7126,
+      "ssim": 0.8651,
+      "oklab_de": 0.01632,
+      "pop_pct": 1.94,
+      "static_flk_pct": 0.068,
+      "fast_lag": 1.8883,
+      "kb_per_frame": 182.17
+    },
+    "v32_flagship": {
+      "frames": 384,
+      "lpips_alex": 0.1835,
+      "edge_f1": 0.7115,
+      "ssim": 0.8655,
+      "oklab_de": 0.01628,
+      "pop_pct": 1.859,
+      "static_flk_pct": 0.036,
+      "fast_lag": 1.8853,
+      "kb_per_frame": 181.96
+    },
+    "vq1024": {
+      "frames": 384,
+      "lpips_alex": 0.0932,
+      "edge_f1": 0.7615,
+      "ssim": 0.9089,
+      "oklab_de": 0.01329,
+      "pop_pct": 1.74,
+      "static_flk_pct": 0.037,
+      "fast_lag": 1.847,
+      "kb_per_frame": 188.65
+    }
+  },
+  "sol_288x81": {
+    "v2_sota_steady": {
+      "frames": 120,
+      "lpips_alex": 0.1436,
+      "edge_f1": 0.723,
+      "ssim": 0.9083,
+      "oklab_de": 0.01181,
+      "pop_pct": 0.915,
+      "static_flk_pct": 0.002,
+      "fast_lag": 1.5525,
+      "kb_per_frame": 474.8
+    },
+    "v31_mask_basis": {
+      "frames": 120,
+      "lpips_alex": 0.1393,
+      "edge_f1": 0.7323,
+      "ssim": 0.911,
+      "oklab_de": 0.01159,
+      "pop_pct": 1.151,
+      "static_flk_pct": 0.001,
+      "fast_lag": 1.4763,
+      "kb_per_frame": 485.56
+    },
+    "v32_stage1_ste": {
+      "frames": 120,
+      "lpips_alex": 0.1368,
+      "edge_f1": 0.732,
+      "ssim": 0.9102,
+      "oklab_de": 0.01167,
+      "pop_pct": 1.157,
+      "static_flk_pct": 0.0,
+      "fast_lag": 1.497,
+      "kb_per_frame": 481.0
+    },
+    "v32_flagship": {
+      "frames": 120,
+      "lpips_alex": 0.1379,
+      "edge_f1": 0.7315,
+      "ssim": 0.9105,
+      "oklab_de": 0.01163,
+      "pop_pct": 1.142,
+      "static_flk_pct": 0.001,
+      "fast_lag": 1.4885,
+      "kb_per_frame": 481.88
+    },
+    "vq1024": {
+      "frames": 120,
+      "lpips_alex": 0.069,
+      "edge_f1": 0.8152,
+      "ssim": 0.9428,
+      "oklab_de": 0.00952,
+      "pop_pct": 1.392,
+      "static_flk_pct": 0.001,
+      "fast_lag": 1.9141,
+      "kb_per_frame": 515.75
+    }
+  }
+}

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=70.1"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -9,18 +9,38 @@ description = "Play anime and video in your terminal at 205 fps (288×81) / 600+
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
-keywords = ["terminal", "anime", "cuda", "accelerate", "ansi", "neural-rendering", "reinforcement-learning", "cli"]
+keywords = [
+    "terminal",
+    "anime",
+    "video-player",
+    "neural-rendering",
+    "reinforcement-learning",
+    "grpo",
+    "cuda",
+    "tensor-cores",
+    "viterbi",
+    "oklab",
+    "accelerate",
+    "ansi",
+    "safetensors",
+    "cli",
+]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "Intended Audience :: Science/Research",
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
     "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Programming Language :: C",
     "Topic :: Multimedia :: Video :: Display",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Terminals",
 ]
 dependencies = [
     "yt-dlp",
@@ -51,8 +71,10 @@ dev = [
 [project.urls]
 Homepage = "https://github.com/cheese-cakee/aniterm"
 Repository = "https://github.com/cheese-cakee/aniterm"
-Models = "https://huggingface.co/cheese-cakee/aniterm"
+"Technical Report" = "https://github.com/cheese-cakee/aniterm/blob/main/docs/RESEARCH.md"
+"Model Weights" = "https://huggingface.co/cheese-cakee/aniterm"
 Releases = "https://github.com/cheese-cakee/aniterm/releases"
+Issues = "https://github.com/cheese-cakee/aniterm/issues"
 
 [project.scripts]
 aniterm = "aniterm.cli:main"
