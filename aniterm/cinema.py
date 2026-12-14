@@ -136,20 +136,235 @@ def _argv_requests_vq1024(argv) -> bool:
     return False
 
 
+_WT_CINEMA_CONFLICT_KEYS = (
+    "font",
+    "fontFace",
+    "fontSize",
+    "fontWeight",
+    "background",
+    "colorScheme",
+    "backgroundImage",
+    "backgroundImageOpacity",
+    "opacity",
+    "useAcrylic",
+    "acrylicOpacity",
+    "padding",
+    "scrollbarState",
+)
+_WT_LEGACY_KEYS_TO_DROP = ("fontFace", "fontSize", "fontWeight", "acrylicOpacity")
+
+
+def _wt_settings_has_vq1024(settings_path: Path, target_guid: str) -> bool:
+    """Return True if `settings_path` already configures `Aniterm VQ1024` on our profile GUID."""
+    from aniterm.glyphs import _parse_jsonc
+
+    try:
+        data = _parse_jsonc(settings_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    profiles = data.get("profiles")
+    if not isinstance(profiles, dict) or not isinstance(profiles.get("list"), list):
+        return False
+    want = target_guid.strip().lower()
+    for prof in profiles["list"]:
+        if not isinstance(prof, dict):
+            continue
+        if str(prof.get("guid") or "").strip().lower() != want:
+            continue
+        font = prof.get("font")
+        face = str(font.get("face") if isinstance(font, dict) else prof.get("fontFace") or "")
+        return "vq1024" in face.lower()
+    return False
+
+
+def _wt_profile_entry_matches(
+    entry: dict,
+    desired_profile: dict,
+    *,
+    clear_bg_image: bool,
+    force_normal_weight: bool,
+) -> bool:
+    """Return True if a WT `settings.json` `profiles.list` entry already enforces all Cinema properties."""
+    if str(entry.get("guid") or "").strip().lower() != str(desired_profile["guid"]).strip().lower():
+        return False
+    if entry.get("hidden") is True:
+        return False
+    for legacy in _WT_LEGACY_KEYS_TO_DROP:
+        if legacy in entry:
+            return False
+    want_font = desired_profile.get("font") or {}
+    cur_font = entry.get("font")
+    if not isinstance(cur_font, dict):
+        return False
+    for fk in ("face", "size", "cellWidth", "cellHeight", "builtinGlyphs"):
+        if cur_font.get(fk) != want_font.get(fk):
+            return False
+    if force_normal_weight and str(cur_font.get("weight") or "").lower() != "normal":
+        return False
+    for key in ("commandline", "background", "opacity", "useAcrylic", "padding", "scrollbarState"):
+        if entry.get(key) != desired_profile.get(key):
+            return False
+    if clear_bg_image and ("backgroundImage" not in entry or entry.get("backgroundImage") is not None):
+        return False
+    return True
+
+
+def _sync_wt_settings_cinema_profile(settings_path: Path, desired_profile: dict) -> bool:
+    """Ensure WT `settings.json` `profiles.list` explicitly enforces Cinema properties when needed.
+
+    In Windows Terminal (`SettingsLoader::FinalizeLayering`), layering precedence is:
+        `settings.json profiles.list[*]` > `settings.json profiles.defaults` > JSON Fragments.
+    Whenever `profiles.defaults` sets any font/size/opacity/acrylic/padding/theme property, WT
+    silently clobbers `Fragments/aniterm/profile.json` unless our `{ANITERM_WT_GUID}` entry in
+    `profiles.list` declares those properties explicitly.
+
+    Safety guarantees:
+      - No-op (0 bytes written) when `profiles.defaults` has no conflicting keys and any existing
+        entry for our GUID does not conflict.
+      - Never mutates any other profile, `defaultProfile`, `profiles.defaults`, `schemes`, or
+        `actions`/`keybindings`.
+      - Creates a one-time backup `<settings.json>.aniterm.bak` before its first write.
+      - Serializes, round-trip verifies JSON, and replaces atomically via a sibling temp file.
+    """
+    from aniterm.glyphs import _parse_jsonc
+
+    try:
+        raw_bytes = settings_path.read_bytes()
+        data = _parse_jsonc(raw_bytes.decode("utf-8", errors="replace"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    profiles = data.get("profiles")
+    if not isinstance(profiles, dict):
+        return False
+
+    defaults = profiles.get("defaults")
+    if defaults is None:
+        defaults = {}
+    elif not isinstance(defaults, dict):
+        return False
+
+    plist = profiles.get("list")
+    if plist is not None and not isinstance(plist, list):
+        return False
+
+    target_guid = str(desired_profile["guid"]).strip().lower()
+    existing_idx = None
+    existing_entry = None
+    if isinstance(plist, list):
+        for idx, prof in enumerate(plist):
+            if isinstance(prof, dict) and str(prof.get("guid") or "").strip().lower() == target_guid:
+                existing_idx = idx
+                existing_entry = prof
+                break
+
+    has_defaults_conflict = any(k in defaults for k in _WT_CINEMA_CONFLICT_KEYS)
+    has_entry_conflict = False
+    if existing_entry is not None:
+        has_entry_conflict = bool(
+            existing_entry.get("hidden") is True
+            or any(k in existing_entry for k in _WT_CINEMA_CONFLICT_KEYS)
+        )
+
+    if not has_defaults_conflict and not has_entry_conflict:
+        return False
+
+    clear_bg_image = bool(defaults.get("backgroundImage"))
+    def_font = defaults.get("font") if isinstance(defaults.get("font"), dict) else {}
+    force_normal_weight = bool(
+        (isinstance(def_font.get("weight"), str) and def_font["weight"].lower() != "normal")
+        or (isinstance(defaults.get("fontWeight"), str) and defaults["fontWeight"].lower() != "normal")
+    )
+
+    if existing_entry is not None and _wt_profile_entry_matches(
+        existing_entry,
+        desired_profile,
+        clear_bg_image=clear_bg_image,
+        force_normal_weight=force_normal_weight,
+    ):
+        return False
+
+    updated = dict(existing_entry) if existing_entry is not None else {}
+    for legacy in _WT_LEGACY_KEYS_TO_DROP:
+        updated.pop(legacy, None)
+    updated["guid"] = desired_profile["guid"]
+    updated["name"] = desired_profile["name"]
+    updated["hidden"] = False
+    updated.setdefault("source", "aniterm")
+    updated["commandline"] = desired_profile["commandline"]
+    font_obj = dict(desired_profile["font"])
+    if force_normal_weight:
+        font_obj["weight"] = "normal"
+    updated["font"] = font_obj
+    updated["background"] = desired_profile["background"]
+    updated["opacity"] = desired_profile["opacity"]
+    updated["useAcrylic"] = desired_profile["useAcrylic"]
+    updated["padding"] = desired_profile["padding"]
+    updated["scrollbarState"] = desired_profile["scrollbarState"]
+    if clear_bg_image:
+        updated["backgroundImage"] = None
+
+    if plist is None:
+        profiles["list"] = [updated]
+    elif existing_idx is None:
+        plist.append(updated)
+    else:
+        plist[existing_idx] = updated
+
+    payload = json.dumps(data, indent=4) + "\n"
+    # Verify round-trip parse before touching disk.
+    json.loads(payload)
+
+    backup_path = settings_path.with_name(f"{settings_path.name}.aniterm.bak")
+    if not backup_path.exists():
+        try:
+            backup_path.write_bytes(raw_bytes)
+        except OSError:
+            pass
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            delete=False,
+            dir=settings_path.parent,
+            prefix=".settings.aniterm.",
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(payload)
+        os.replace(tmp_path, settings_path)
+        tmp_path = None
+        return True
+    except OSError:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        return False
+
+
 def _ensure_wt_cinema_profile(env=None, *, vq1024: bool = False) -> tuple[bool, Path | None]:
-    """Ensure the `aniterm` Windows Terminal JSON Fragment exists with solid-black 6pt Cascadia Mono.
+    """Ensure the `aniterm` Windows Terminal Cinema profile enforces solid-black 6pt Cascadia Mono.
+
+    Maintains `Fragments/aniterm/profile.json` and, whenever a WT `settings.json` has `profiles.defaults`
+    (or an existing entry for our GUID) that would override the fragment, safely upserts explicit
+    Cinema overrides on `{ANITERM_WT_GUID}` in `profiles.list` so WT never clobbers 6pt Cascadia Mono
+    with `profiles.defaults`.
 
     Preserves any existing `Aniterm VQ1024` font fallback installed by `aniterm setup --vq1024 --apply`.
-    Returns `(wrote_or_updated, fragment_path)`. When updated, touches all WT `settings.json` mtimes
-    (modifying 0 bytes) so an already-running Windows Terminal hot-reloads the fragment immediately.
+    Returns `(wrote_or_updated, fragment_path)`.
     """
     from aniterm.glyphs import _find_all_wt_settings_paths
-    from aniterm.setup_wt import build_wt_fragment, detect_wt_fragment_path, install_wt_fragment
+    from aniterm.setup_wt import ANITERM_WT_GUID, build_wt_fragment, detect_wt_fragment_path, install_wt_fragment
 
     e = os.environ if env is None else env
     target = detect_wt_fragment_path()
     if target is None:
         return False, None
+
+    settings_paths = [sp for sp in _find_all_wt_settings_paths(e) if sp.is_file()]
 
     keep_vq = bool(vq1024)
     existing = None
@@ -164,22 +379,31 @@ def _ensure_wt_cinema_profile(env=None, *, vq1024: bool = False) -> tuple[bool, 
                         keep_vq = True
         except Exception:
             existing = None
+    if not keep_vq:
+        for sp in settings_paths:
+            if _wt_settings_has_vq1024(sp, ANITERM_WT_GUID):
+                keep_vq = True
+                break
 
     distro = None if sys.platform == "win32" else (e.get("WSL_DISTRO_NAME") or "Ubuntu")
     desired = build_wt_fragment(vq1024=keep_vq, distro=distro, font_size=CINEMA_FONT_SIZE)
 
-    if existing == desired:
-        return False, target
+    frag_changed = existing != desired
+    if frag_changed:
+        install_wt_fragment(target, desired)
 
-    install_wt_fragment(target, desired)
-    # Trigger WT hot-reload of Fragments/ without modifying a single byte of settings.json.
-    for settings_path in _find_all_wt_settings_paths(e):
-        if settings_path.is_file():
+    desired_prof = desired["profiles"][0]
+    settings_changed = False
+    for settings_path in settings_paths:
+        if _sync_wt_settings_cinema_profile(settings_path, desired_prof):
+            settings_changed = True
+        elif frag_changed:
+            # Trigger WT hot-reload of Fragments/ without modifying a single byte of settings.json.
             try:
                 os.utime(settings_path, None)
             except OSError:
                 pass
-    return True, target
+    return (frag_changed or settings_changed), target
 
 
 def _find_macos_or_path_bin(name: str, app_rel: str | None = None) -> str | None:
@@ -434,8 +658,8 @@ def _try_launch_one(kind: str, meta: dict, argv, env, *, startup_timeout_s: floa
         if frag_path is None:
             return None
         if wrote:
-            # Give Windows Terminal's settings watcher a moment to ingest the new fragment.
-            time.sleep(0.35)
+            # Give Windows Terminal's settings watcher a moment to ingest the updated fragment/settings.
+            time.sleep(0.45)
 
     u16_fam = _local_u16_font_family()
     tmp_dir = Path(tempfile.mkdtemp(prefix="aniterm_cinema_"))
@@ -643,7 +867,7 @@ def _verify_spawned_cinema_window(launcher: str, expect_u16: bool) -> str | None
         from aniterm.setup_wt import ANITERM_WT_GUID
 
         prof_id = (os.environ.get("WT_PROFILE_ID") or "").strip().lower()
-        if prof_id and prof_id != ANITERM_WT_GUID.lower() and (cols < CINEMA_MIN_COLS or rows < CINEMA_MIN_ROWS or tier != "full"):
+        if prof_id and prof_id != ANITERM_WT_GUID.lower():
             return (
                 f"Windows Terminal opened your default profile ({cols}x{rows}, tier={tier}) instead of the "
                 f"`aniterm` Cinema profile ({ANITERM_WT_GUID}).\n"
@@ -683,11 +907,12 @@ def _exec_payload_main(payload_path_str: str) -> int:
 
     rc = 1
     try:
-        # Clear any inherited COLUMNS/LINES so shutil.get_terminal_size queries the real new PTY/console.
+        # Clear any inherited COLUMNS/LINES/ANITERM_GLYPHS so size & glyph tier reflect the real new Cinema Window.
         os.environ.pop("COLUMNS", None)
         os.environ.pop("LINES", None)
-        if payload.get("launcher") != "wt":
-            os.environ.pop("ANITERM_GLYPHS", None)
+        os.environ.pop("ANITERM_GLYPHS", None)
+        if payload.get("launcher") == "wt" and os.environ.get("WT_SESSION"):
+            os.environ.pop("TERM_PROGRAM", None)
         for k, v in (payload.get("env") or {}).items():
             os.environ[str(k)] = str(v)
         os.environ["ANITERM_IN_CINEMA"] = "1"

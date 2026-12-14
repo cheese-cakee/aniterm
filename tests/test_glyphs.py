@@ -114,3 +114,62 @@ def test_no_double_width_or_combining_glyphs():
         assert unicodedata.east_asian_width(ch) not in ("W", "F"), f"wide glyph [{i}] U+{ord(ch):04X}"
         assert unicodedata.category(ch) not in ("Mn", "Mc", "Me", "Cc", "Cf"), f"non-spacing glyph [{i}] U+{ord(ch):04X}"
         assert libc.wcwidth(ord(ch)) != 2, f"wcwidth=2 glyph [{i}] U+{ord(ch):04X}"
+
+
+def test_wt_glyph_tier_respects_profiles_defaults_over_fragment(tmp_path):
+    """WT layers `profiles.list` > `profiles.defaults` > JSON fragments; never lie about U16 support."""
+    import json
+    from aniterm.glyphs import detect_glyph_tier
+    from aniterm.setup_wt import ANITERM_WT_GUID
+
+    settings = (
+        tmp_path
+        / "Packages"
+        / "Microsoft.WindowsTerminal_8wekyb3d8bbwe"
+        / "LocalState"
+        / "settings.json"
+    )
+    settings.parent.mkdir(parents=True)
+    env = {"WT_SESSION": "sess-1", "WT_PROFILE_ID": ANITERM_WT_GUID, "LOCALAPPDATA": str(tmp_path)}
+
+    # 1. No settings.json on disk -> fragment Cascadia Mono assumed
+    tier_missing, _ = detect_glyph_tier(env)
+    assert tier_missing == "full"
+
+    # 2. profiles.defaults overrides font.face to SF Mono; ANITERM_WT_GUID stub has no explicit font -> sextants
+    settings.write_text(
+        json.dumps({
+            "profiles": {
+                "defaults": {"font": {"face": "SF Mono", "size": 10, "builtinGlyphs": True}},
+                "list": [{"guid": ANITERM_WT_GUID, "name": "aniterm", "source": "aniterm"}],
+            }
+        }),
+        encoding="utf-8",
+    )
+    tier_clobbered, reason = detect_glyph_tier(env)
+    assert tier_clobbered == "sextants" and "SF Mono" in reason
+
+    # 3. Explicit Cascadia Mono on ANITERM_WT_GUID inside profiles.list beats profiles.defaults -> full
+    settings.write_text(
+        json.dumps({
+            "profiles": {
+                "defaults": {"font": {"face": "SF Mono", "size": 10, "builtinGlyphs": True}},
+                "list": [
+                    {
+                        "guid": ANITERM_WT_GUID,
+                        "name": "aniterm",
+                        "source": "aniterm",
+                        "font": {"face": "Cascadia Mono", "size": 6, "builtinGlyphs": True},
+                    }
+                ],
+            }
+        }),
+        encoding="utf-8",
+    )
+    tier_explicit, _ = detect_glyph_tier(env)
+    assert tier_explicit == "full"
+
+    # 4. Empty profiles.defaults -> fragment Cascadia Mono -> full
+    settings.write_text(json.dumps({"profiles": {"defaults": {}, "list": []}}), encoding="utf-8")
+    tier_clean, _ = detect_glyph_tier(env)
+    assert tier_clean == "full"

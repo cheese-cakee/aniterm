@@ -518,3 +518,195 @@ def test_hub_parse_line_powershell_single_quotes_without_backslashes():
         "--sub-file",
         "/home/u/My Subs/ep1.ass",
     ]
+
+
+def test_ui_shared_helpers_color_tiers_and_no_color(monkeypatch):
+    """Verify ui.py shared helpers respect truecolor/256/16 tiers and emit zero ANSI under NO_COLOR."""
+    from aniterm.ui import (
+        Style,
+        accent,
+        bold,
+        dim,
+        format_bytes,
+        format_duration,
+        kv_row,
+        rule,
+        section_header,
+    )
+
+    class FakeTTY:
+        encoding = "utf-8"
+
+        def isatty(self):
+            return True
+
+    def _clear():
+        for k in (
+            "COLORTERM",
+            "WT_SESSION",
+            "GHOSTTY_RESOURCES_DIR",
+            "KITTY_WINDOW_ID",
+            "WEZTERM_EXECUTABLE",
+            "TERM_PROGRAM",
+            "TERM",
+            "NO_COLOR",
+            "FORCE_COLOR",
+        ):
+            monkeypatch.delenv(k, raising=False)
+
+    # Truecolor maroon (#B01C33)
+    _clear()
+    monkeypatch.setenv("COLORTERM", "truecolor")
+    tty = FakeTTY()
+    assert "\x1b[38;2;176;28;51m" in accent("hi", stream=tty)
+    hdr = section_header("Commands", "10 available", stream=tty)
+    assert "\x1b[38;2;176;28;51m" in hdr and "Commands" in hdr and "10 available" in hdr
+    row = kv_row("Cache", "/tmp/x", width=8, stream=tty)
+    assert "Cache" in row and "/tmp/x" in row
+    assert "─" in rule(12, stream=tty)
+    assert "\x1b[1m" in bold("x", stream=tty)
+    assert "\x1b[90m" in dim("x", stream=tty)
+
+    # 256-color fallback
+    _clear()
+    monkeypatch.setenv("TERM", "xterm-256color")
+    assert "\x1b[38;5;124m" in accent("hi", stream=tty)
+    assert "38;2;" not in accent("hi", stream=tty)
+
+    # 16-color fallback (never 1;31 bright red)
+    _clear()
+    monkeypatch.setenv("TERM", "xterm")
+    st16 = Style(True, stream=tty)
+    assert st16.accent("hi") == "\x1b[31mhi\x1b[0m"
+    assert st16.accent_bold("hi") == "\x1b[31mhi\x1b[0m"
+    assert "\x1b[1;31m" not in st16.accent_bold("hi")
+
+    # NO_COLOR disables all ANSI escapes
+    _clear()
+    monkeypatch.setenv("COLORTERM", "truecolor")
+    monkeypatch.setenv("NO_COLOR", "1")
+    for s in (
+        accent("hi", stream=tty),
+        bold("hi", stream=tty),
+        dim("hi", stream=tty),
+        section_header("Commands", "sub", stream=tty),
+        kv_row("Cache", "/tmp/x", stream=tty),
+        rule(10, stream=tty),
+    ):
+        assert "\x1b[" not in s
+
+    # Formatting helpers
+    assert format_bytes(512) == "512 B"
+    assert format_bytes(2048) == "2.0 KiB"
+    assert format_bytes(5 * 1024 * 1024) == "5.00 MiB"
+    assert format_duration(65) == "1:05"
+    assert format_duration(3661) == "1:01:01"
+
+
+def test_hub_recognizes_version_and_all_commands(monkeypatch, tmp_path, capsys):
+    """Typing version/-V/--version and every hub shortcut/subcommand must work cleanly without 'Video file not found'."""
+    import builtins
+    from aniterm import cli as cli_mod
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ANITERM_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("ANITERM_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.setenv("ANITERM_NO_UPDATE_CHECK", "1")
+    (tmp_path / "ep01.mp4").write_bytes(b"0" * 2048)
+
+    dispatched = []
+    orig_main = cli_mod.main
+
+    def _spy_main(argv=None):
+        dispatched.append(list(argv or []))
+        return 0
+
+    monkeypatch.setattr(cli_mod, "main", _spy_main)
+    inputs = iter([
+        "version",
+        "-V",
+        "--version",
+        "VERSION",
+        "help",
+        "?",
+        "h",
+        "help doctor",
+        "update --check",
+        "upgrade --check",
+        "Doctor --no-swatch",
+        "bench",
+        "history",
+        "weights list",
+        "setup",
+        "export --help",
+        "demo",
+        "d",
+        "c",
+        "ls",
+        "clear",
+        "cls",
+        "exit",
+    ])
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(inputs))
+    try:
+        rc = cli_mod._interactive_launcher("0.6.1", color_mode="never")
+    finally:
+        monkeypatch.setattr(cli_mod, "main", orig_main)
+
+    io_cap = capsys.readouterr()
+    assert rc == 0
+    assert "Video file not found" not in io_cap.out
+    assert "Video file not found" not in io_cap.err
+    assert io_cap.out.count("aniterm v0.6.1") >= 4
+    assert dispatched == [
+        ["doctor", "--help"],
+        ["update", "--check"],
+        ["upgrade", "--check"],
+        ["doctor", "--no-swatch"],
+        ["bench"],
+        ["history"],
+        ["weights", "list"],
+        ["setup"],
+        ["export", "--help"],
+        ["demo"],
+        ["demo"],
+    ]
+
+    # Top-level `aniterm version` also resolves to --version without falling through to play.
+    assert normalize_argv(["version"]) == ["--version"]
+    assert cli_main(["version"]) == 0
+    assert "aniterm " in capsys.readouterr().out
+
+
+def test_history_and_setup_polished_output_and_json(monkeypatch, tmp_path, capsys):
+    """Verify history (--json / human / --clear) and setup human output work cleanly under NO_COLOR."""
+    from aniterm.config import save_watch_position
+    from aniterm.setup_wt import run_setup
+
+    monkeypatch.setenv("ANITERM_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("NO_COLOR", "1")
+
+    # Empty history
+    assert cli_main(["history"]) == 0
+    out_empty = capsys.readouterr().out
+    assert "Watch History" in out_empty and "\x1b[" not in out_empty
+
+    # Populated history (human + JSON)
+    save_watch_position("/tmp/ep01.mp4", 125.0, duration_s=1400.0, title="Frieren Ep 1", cache_root=tmp_path / "cache")
+    assert cli_main(["history"]) == 0
+    out_hist = capsys.readouterr().out
+    assert "Frieren Ep 1" in out_hist and "2:05" in out_hist and "23:20" in out_hist and "\x1b[" not in out_hist
+
+    assert cli_main(["history", "--json"]) == 0
+    hist_json = json.loads(capsys.readouterr().out)
+    assert hist_json["count"] == 1 and hist_json["entries"][0]["title"] == "Frieren Ep 1"
+
+    assert cli_main(["history", "--clear", "--json"]) == 0
+    cleared = json.loads(capsys.readouterr().out)
+    assert cleared["cleared"] is True
+
+    # Setup human output (both WT detected and non-WT fallback)
+    monkeypatch.setattr("aniterm.setup_wt.detect_wt_fragment_path", lambda: None)
+    assert run_setup(apply=False, color_mode="never") == 0
+    out_setup = capsys.readouterr().out
+    assert "Cinema Mode Terminal Setup" in out_setup and "Ghostty" in out_setup and "\x1b[" not in out_setup

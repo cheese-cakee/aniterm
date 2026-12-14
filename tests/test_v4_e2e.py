@@ -326,6 +326,7 @@ def test_verify_regressions_weights_bench_mpv_config_cjk_cache(tmp_path, monkeyp
 
 def test_detect_wt_glyph_tier_reads_settings_json(tmp_path):
     """Windows Terminal auto-detection inspects settings.json (JSONC) so non-U16 fonts never emit tofu diamonds."""
+    import json
     from aniterm.setup_wt import ANITERM_WT_GUID
 
     settings = (
@@ -378,9 +379,29 @@ def test_detect_wt_glyph_tier_reads_settings_json(tmp_path):
     tier_b, _ = detect_glyph_tier({**base_env, "WT_PROFILE_ID": "{33333333-3333-3333-3333-333333333333}"})
     assert tier_b == "blocks"
 
-    # `aniterm` fragment profile GUID always resolves to full (739)
-    tier_a, _ = detect_glyph_tier({**base_env, "WT_PROFILE_ID": ANITERM_WT_GUID})
-    assert tier_a == "full"
+    # In WT (`SettingsLoader::FinalizeLayering`), `profiles.defaults` overrides JSON fragments
+    # unless `ANITERM_WT_GUID` explicitly declares its font in `profiles.list`.
+    tier_a_clobbered, _ = detect_glyph_tier({**base_env, "WT_PROFILE_ID": ANITERM_WT_GUID})
+    assert tier_a_clobbered == "sextants"
+
+    settings.write_text(
+        json.dumps({
+            "profiles": {
+                "defaults": {"font": {"face": "SF Mono, JetBrainsMono Nerd Font Mono", "builtinGlyphs": True}},
+                "list": [
+                    {
+                        "guid": ANITERM_WT_GUID,
+                        "name": "aniterm",
+                        "source": "aniterm",
+                        "font": {"face": "Cascadia Mono", "size": 6, "builtinGlyphs": True},
+                    }
+                ],
+            }
+        }),
+        encoding="utf-8",
+    )
+    tier_a_explicit, _ = detect_glyph_tier({**base_env, "WT_PROFILE_ID": ANITERM_WT_GUID})
+    assert tier_a_explicit == "full"
 
     # Empty defaults (stock WT = Cascadia Mono) -> full (739)
     settings.write_text('{"profiles": {"defaults": {}, "list": []}}', encoding="utf-8")

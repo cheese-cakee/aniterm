@@ -208,6 +208,40 @@ def generate_demo_frame(frame_idx, height, width, fps=24.0):
     return _generate_demo_frame_py(frame_idx, h, w, fps=fps)
 
 
+def _emit_demo_notice(headline, details=(), tip=None, *, kind="warn"):
+    """Emit a crisp, NO_COLOR/ASCII-safe status or fallback notice to stderr."""
+    from aniterm.ui import Style, safe_print, use_color
+
+    st = Style(use_color("auto", sys.stderr))
+    if kind == "warn":
+        prefix = st.warn("!") if st.enabled else "warning:"
+    else:
+        prefix = st.dim("·") if st.enabled else "-"
+    safe_print(f"{prefix} {st.bold(headline)}", file=sys.stderr)
+    for idx, line in enumerate(details):
+        text = str(line).strip()
+        if not text:
+            continue
+        formatted = text if idx == 0 else st.dim(text)
+        safe_print(f"  {formatted}", file=sys.stderr)
+    if tip:
+        arrow = st.cyan("→") if st.enabled else "->"
+        safe_print(f"  {arrow} {tip}", file=sys.stderr)
+
+
+def _emit_demo_footer():
+    """Print a concise next-step hint after demo playback finishes."""
+    from aniterm.ui import Style, safe_print, use_color
+
+    st = Style(use_color("auto", sys.stderr))
+    arrow = st.cyan("→") if st.enabled else "->"
+    safe_print(
+        f"  {arrow} Play any local file, folder, or YouTube URL: "
+        f"{st.bold('aniterm video.mp4')}  {st.dim('|')}  {st.bold('aniterm https://youtube.com/...')}",
+        file=sys.stderr,
+    )
+
+
 def run_demo(
     net_spec="v3.2",
     duration=None,
@@ -243,11 +277,11 @@ def run_demo(
 
     # Default: stream & cache official TOHO animation JJK S2 OP ("SPECIALZ") via yt-dlp
     if not synthetic and not offline:
-        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
-            print(
-                "[aniterm] ffmpeg/ffprobe not found on PATH; auto-falling back to offline --synthetic demo "
-                "(install ffmpeg for local video & YouTube playback).",
-                file=sys.stderr,
+        missing_bins = [b for b in ("ffmpeg", "ffprobe") if not shutil.which(b)]
+        if missing_bins:
+            _emit_demo_notice(
+                f"{'/'.join(missing_bins)} not found on PATH — running offline --synthetic demo.",
+                tip="Install ffmpeg for local video & YouTube playback.",
             )
             synthetic = True
 
@@ -290,11 +324,22 @@ def run_demo(
         except KeyboardInterrupt:
             return 130
         except RuntimeError as exc:
-            first_line = str(exc).splitlines()[0]
-            print(
-                f"[aniterm] Could not fetch online demo ({first_line}); falling back to offline --synthetic demo.\n"
-                "          Tip: pass `--cookies-from-browser chrome` if YouTube blocks your IP, or play any local file: `aniterm video.mp4`",
-                file=sys.stderr,
+            raw_lines = [ln.strip() for ln in str(exc).splitlines() if ln.strip()]
+            low_exc = str(exc).lower()
+            has_hint = any(
+                tok in low_exc
+                for tok in ("--cookies-from-browser", "pip install", "uv tool install", "deno", "node 20")
+            )
+            tip = None
+            if not has_hint:
+                if any(tok in low_exc for tok in ("403", "sign in", "bot")):
+                    tip = "Try passing `--cookies-from-browser chrome` (or firefox/edge), or play any local file: `aniterm video.mp4`"
+                else:
+                    tip = "Play any local file with `aniterm video.mp4`, or skip online fetch with `aniterm demo --synthetic`."
+            _emit_demo_notice(
+                "Could not fetch online demo — falling back to offline --synthetic demo.",
+                details=raw_lines,
+                tip=tip,
             )
             if weight_thread is not None:
                 weight_thread.join(timeout=2.0)
@@ -322,7 +367,7 @@ def run_demo(
                 save_history=False, stats=None,
             )
             play(ns, rows, cols, top, left, clip_fps, aspect=clip_aspect, source=src, media_info=info)
-            print("Play any local file, folder, or YouTube URL: aniterm video.mp4  |  aniterm https://youtube.com/...", file=sys.stderr)
+            _emit_demo_footer()
             return 0
 
     duration = 8.0 if duration is None else float(duration)
@@ -368,7 +413,10 @@ def run_demo(
 
         # Warm up frame 0 BEFORE entering alternate screen & starting wall-clock pacing (fixes cold-GPU fast-forward!).
         if str(getattr(renderer, "backend", "")).startswith("cuda"):
-            print("[aniterm] warming GPU kernels...", file=sys.stderr, flush=True)
+            from aniterm.ui import Style, safe_print, use_color
+
+            st_warm = Style(use_color("auto", sys.stderr))
+            safe_print(f"{st_warm.dim('[aniterm]')} warming GPU kernels...", file=sys.stderr, flush=True)
         _ = renderer(generate_demo_frame(0, h, w, fps=fps))
         if hasattr(renderer, "reset"):
             renderer.reset()
@@ -452,14 +500,15 @@ def run_demo(
     elapsed = max(1e-6, (time.perf_counter() - t_start) if t_start is not None else 1e-6)
     med_ms = _fast_median(render_ms) if render_ms else 0.0
     med_kb = _fast_median(sizes) / 1000.0 if sizes else 0.0
-    print(
-        f"aniterm demo: {len(sizes)} frames @ {cols}x{rows} ({backend_label}, {resolved_tier}) | "
-        f"render {med_ms:.2f} ms median ({1000.0 / max(med_ms, 1e-3):.0f} fps cap) | "
-        f"{med_kb:.1f} KB/f | {len(sizes) / elapsed:.1f} shown fps",
+    from aniterm.ui import Style, safe_print, use_color
+
+    st = Style(use_color("auto", sys.stderr))
+    sep = st.dim("·") if st.enabled else "|"
+    safe_print(
+        f"{st.bold('aniterm demo')}  {len(sizes)} frames @ {cols}x{rows} ({backend_label}, {resolved_tier}) "
+        f"{sep} {med_ms:.2f} ms median ({1000.0 / max(med_ms, 1e-3):.0f} fps cap) "
+        f"{sep} {med_kb:.1f} KB/f {sep} {len(sizes) / elapsed:.1f} shown fps",
         file=sys.stderr,
     )
-    print(
-        "Next: play any local file, folder, or YouTube URL -> `aniterm video.mp4`  or  `aniterm https://youtube.com/...`",
-        file=sys.stderr,
-    )
+    _emit_demo_footer()
     return 0

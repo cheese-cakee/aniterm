@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 from aniterm.glyphs import detect_glyph_tier
-from aniterm.ui import Style, format_wordmark, use_color
+from aniterm.ui import Style, format_wordmark, rule, safe_print, section_header, use_color
 from aniterm.weights import cache_summary
 
 PKG_DIR = Path(__file__).resolve().parent
@@ -408,11 +408,41 @@ def collect_checks(version=None):
     return checks, rc
 
 
+_DOCTOR_SECTIONS = (
+    ("Runtime & Acceleration", ("python", "c_libs", "cuda", "cuda_libs", "nvcc", "train_extras")),
+    ("Media & Streaming", ("ffmpeg", "audio", "ffplay", "yt_dlp")),
+    ("Terminal & Display", ("truecolor", "glyphs", "vte", "utf8", "grid", "mux")),
+    ("Assets & Updates", ("weights", "update")),
+)
+
+_CHECK_LABELS = {
+    "python": "Python",
+    "c_libs": "Native C",
+    "cuda": "Engine",
+    "cuda_libs": "CUDA lib",
+    "nvcc": "nvcc",
+    "train_extras": "PyTorch",
+    "ffmpeg": "ffmpeg",
+    "audio": "Audio",
+    "ffplay": "ffplay",
+    "yt_dlp": "yt-dlp",
+    "truecolor": "Color",
+    "glyphs": "Glyphs",
+    "vte": "VTE",
+    "utf8": "Locale",
+    "grid": "Grid",
+    "mux": "Mux",
+    "weights": "Weights",
+    "update": "Version",
+}
+
+
 def render_font_swatch(color_mode="auto", stream=None):
     """7-line visual swatch card so users immediately spot broken truecolor or missing Unicode-16 glyphs."""
     target = stream if stream is not None else sys.stdout
     color_on = use_color(color_mode, target)
-    st = Style(color_on)
+    st = Style(color_on, stream=target)
+    pipe = st.dim("│" if st.unicode else "|")
 
     if color_on:
         ramp_cells = []
@@ -428,18 +458,21 @@ def render_font_swatch(color_mode="auto", stream=None):
             ramp_cells.append(f"\x1b[48;2;{r};{g};{b}m ")
         ramp = "".join(ramp_cells) + "\x1b[0m"
     else:
-        ramp = "[color disabled]"
+        ramp = "[color disabled]" + (" " * 20)
 
-    lines = [
-        st.bold("Visual Font & Color Self-Test") + "  " + st.dim("(no □ / ? diamonds = ready!)"),
-        f"  24-bit RGB │ {ramp} │ smooth gradient?",
-        "  Blocks     │ ▀ ▄ █ ▌ ▐ ▘ ▝ ▖ ▗ ▞ ▛ ▜ ▙ ▟        │ BMP blocks (16, universal)",
-        "  Sextants   │ 🬀 🬁 🬂 🬋 🬎 🬓 🬞 🬭 🬷 🬻              │ Unicode 13 sextants (76, U+1FB00)",
-        "  Octants    │ 𜴀 𜴅 𜴐 𜴥 𜵀 𜵕 𜶀 𜶪 𜷀 𜷥              │ Unicode 16 octants (306, Ghostty/Kitty)",
-        "  Wedges     │ 🬼 🬽 🬿 🭀 🭋 🭛 🭜 🭥 🭦 🭮              │ diagonal line art",
-        "  U16-Extra  │ 𜰡 𜸚 ⬒ ⬔ ⬕ ⬖ 𜸀 𜸅 𜸐 𜸥              │ Full Cinema Set (739, Cascadia Mono 2404+)",
-        "  VQ-1024α   │ \ue001 \ue010 \ue040 \ue100 \ue200 \ue300                  │ optional (needs AnitermVQ1024.ttf)",
+    rows = [
+        ("24-bit RGB", ramp, "smooth gradient?"),
+        ("Blocks", "▀ ▄ █ ▌ ▐ ▘ ▝ ▖ ▗ ▞ ▛ ▜ ▙ ▟         ", "BMP blocks (16, universal)"),
+        ("Sextants", "🬀 🬁 🬂 🬋 🬎 🬓 🬞 🬭 🬷 🬻                 ", "Unicode 13 sextants (76, U+1FB00)"),
+        ("Octants", "𜴀 𜴅 𜴐 𜴥 𜵀 𜵕 𜶀 𜶪 𜷀 𜷥                 ", "Unicode 16 octants (306, Ghostty/Kitty)"),
+        ("Wedges", "🬼 🬽 🬿 🭀 🭋 🭛 🭜 🭥 🭦 🭮                 ", "diagonal line art"),
+        ("U16-Extra", "𜰡 𜸚 ⬒ ⬔ ⬕ ⬖ 𜸀 𜸅 𜸐 𜸥                 ", "Full Cinema Set (739, Cascadia Mono 2404+)"),
+        ("VQ-1024α", "\ue001 \ue010 \ue040 \ue100 \ue200 \ue300                         ", "optional (needs AnitermVQ1024.ttf)"),
     ]
+    sub = "no □ / ? diamonds = ready" if st.unicode else "no missing glyphs = ready"
+    lines = [section_header("Visual Font & Color Self-Test", sub, style=st)]
+    for label, sample, desc in rows:
+        lines.append(f"  {st.dim(f'{label:<10}')} {pipe} {sample} {pipe} {st.dim(desc)}")
     return "\n".join(lines)
 
 
@@ -454,23 +487,55 @@ def run_doctor(version=None, as_json=False, show_swatch=True, color_mode="auto",
         print(json.dumps({"version": version, "exit_code": rc, "checks": checks}, indent=2), file=out)
         return rc
 
-    from aniterm.ui import safe_print
-
-    st = Style(use_color(color_mode, out))
+    st = Style(use_color(color_mode, out), stream=out)
     if out.isatty():
         safe_print(format_wordmark(version, color_mode=color_mode, stream=out), file=out)
         print(file=out)
+    else:
+        safe_print(f"aniterm doctor (v{version})", file=out)
+        print(file=out)
 
-    safe_print(st.bold("Environment Checks"), file=out)
+    by_key = {}
     for c in checks:
-        if c["check"] == "update" and c["fix"]:
-            icon = st.cyan("↑")
-        else:
-            icon = st.ok() if c["status"] == "ok" else (st.warn() if c["status"] == "warn" else st.fail())
-        safe_print(f"  {icon} {c['summary']}", file=out)
-        if c["fix"]:
-            arrow = st.cyan("→") if st.enabled else "->"
-            safe_print(f"      {arrow} {c['fix']}", file=out)
+        by_key.setdefault(c["check"], []).append(c)
+
+    emitted_keys = set()
+    first_section = True
+
+    def _print_group(title, items):
+        nonlocal first_section
+        if not items:
+            return
+        if not first_section:
+            print(file=out)
+        first_section = False
+        safe_print(section_header(title, style=st), file=out)
+        for c in items:
+            if c["check"] == "update" and c["fix"]:
+                icon = st.up() if st.enabled else "[UP]  "
+            elif c["status"] == "ok":
+                icon = st.ok() if st.enabled else "[OK]  "
+            elif c["status"] == "warn":
+                icon = st.warn() if st.enabled else "[WARN]"
+            else:
+                icon = st.fail() if st.enabled else "[FAIL]"
+            label = _CHECK_LABELS.get(c["check"], c["check"])
+            label_s = st.dim(f"{label:<9}")
+            safe_print(f"  {icon}  {label_s}  {c['summary']}", file=out)
+            if c["fix"]:
+                pad_fix = " " * (15 if st.enabled else 20)
+                safe_print(f"{pad_fix}{st.arrow()} {c['fix']}", file=out)
+
+    for sec_title, keys in _DOCTOR_SECTIONS:
+        sec_items = []
+        for k in keys:
+            if k in by_key:
+                sec_items.extend(by_key[k])
+                emitted_keys.add(k)
+        _print_group(sec_title, sec_items)
+
+    leftovers = [c for c in checks if c["check"] not in emitted_keys]
+    _print_group("Other", leftovers)
 
     if show_swatch:
         print(file=out)
@@ -480,11 +545,16 @@ def run_doctor(version=None, as_json=False, show_swatch=True, color_mode="auto",
             file=out,
         )
 
+    n_warn = sum(1 for c in checks if c["status"] == "warn")
+    n_fail = sum(1 for c in checks if c["status"] == "fail")
     print(file=out)
+    safe_print(rule(60, style=st), file=out)
     if rc == 0:
-        safe_print(f"{st.ok()} {st.bold('All systems ready!')} Try: {st.cyan('aniterm demo')}", file=out)
+        safe_print(f"{st.ok()} {st.bold('All systems ready!')}  {st.dim('Try:')} {st.bold('aniterm demo')}", file=out)
     elif rc == 1:
-        safe_print(f"{st.warn()} {st.bold('Ready with warnings above.')} Try: {st.cyan('aniterm demo')}", file=out)
+        w_lbl = f"{n_warn} warning{'s' if n_warn != 1 else ''}"
+        safe_print(f"{st.warn()} {st.bold(f'Ready with {w_lbl}.')}  {st.dim('Try:')} {st.bold('aniterm demo')}", file=out)
     else:
-        safe_print(f"{st.fail()} {st.bold('Fix the failing check(s) above before running playback.')}", file=out)
+        f_lbl = f"{n_fail} failing check{'s' if n_fail != 1 else ''}"
+        safe_print(f"{st.fail()} {st.bold(f'{f_lbl} above — fix before running playback.')}", file=out)
     return rc

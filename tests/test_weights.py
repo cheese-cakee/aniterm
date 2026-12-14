@@ -372,3 +372,32 @@ def test_safetensors_security_rejections(tmp_path, c_safetensors_lib):
             nt = ctypes.c_int()
             rc = c_safetensors_lib.test_st_open(str(path).encode(), ctypes.byref(nt))
             assert rc == -4, f"C aniterm_st_open failed to reject {label}: rc={rc}"
+
+
+def test_weights_cli_list_clean_dir_and_json(tmp_path, monkeypatch, capsys):
+    """Verify `aniterm weights` CLI formatting, --json contracts, dir output, and clean error handling."""
+    from aniterm.weights import main as weights_main
+
+    cdir = tmp_path / "wcache"
+    cdir.mkdir()
+    monkeypatch.setenv("NO_COLOR", "1")
+
+    assert weights_main(["dir", "--cache-dir", str(cdir)]) == 0
+    assert capsys.readouterr().out.strip() == str(cdir)
+
+    assert weights_main(["list", "--cache-dir", str(cdir)]) == 0
+    out_list = capsys.readouterr().out
+    assert "Weights & Assets" in out_list and "v3.2" in out_list and "\x1b[" not in out_list
+
+    assert weights_main(["list", "--json", "--cache-dir", str(cdir)]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["cache_dir"] == str(cdir)
+    assert any(a["name"] == "v3.2" for a in data["assets"])
+
+    assert weights_main(["clean", "--json", "--cache-dir", str(cdir)]) == 0
+    cleaned = json.loads(capsys.readouterr().out)
+    assert cleaned["removed"] == [] and cleaned["freed_bytes"] == 0
+
+    rc_bad = weights_main(["download", "no_such_preset", "--cache-dir", str(cdir)])
+    err_bad = capsys.readouterr().err
+    assert rc_bad == 1 and "no_such_preset" in err_bad and "Traceback" not in err_bad

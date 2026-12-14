@@ -50,6 +50,19 @@ def supports_256color(env=None) -> bool:
     return e.get("TERM_PROGRAM", "").strip().lower() == "apple_terminal"
 
 
+def supports_unicode(stream=None, env=None) -> bool:
+    """Return True when the target stream/locale can safely render UTF-8 symbols and box drawing."""
+    target = stream if stream is not None else sys.stdout
+    enc = (getattr(target, "encoding", None) or "").lower()
+    if enc:
+        return "utf" in enc
+    e = os.environ if env is None else env
+    lang = (e.get("LC_ALL") or e.get("LC_CTYPE") or e.get("LANG") or "").strip().lower()
+    if lang in ("c", "posix"):
+        return False
+    return True
+
+
 def _maroon_prefix(env=None) -> str:
     """Return the best maroon ANSI foreground SGR prefix supported by the terminal."""
     if supports_truecolor(env):
@@ -82,10 +95,12 @@ def use_color(mode="auto", stream=None):
 
 
 class Style:
-    """Tiny ANSI 16 semantic styler (adapts automatically to dark & light terminal themes)."""
+    """Zero-dependency semantic terminal styler with 4-tier maroon brand accent + NO_COLOR safety."""
 
-    def __init__(self, enabled=True):
+    def __init__(self, enabled=True, *, stream=None, env=None):
         self.enabled = bool(enabled)
+        self._env = env
+        self.unicode = supports_unicode(stream=stream, env=env)
 
     def _wrap(self, code, text):
         if not self.enabled:
@@ -113,14 +128,127 @@ class Style:
     def magenta(self, text):
         return self._wrap("35", text)
 
+    def accent(self, text):
+        """Style text with aniterm's 4-tier maroon brand accent (#B01C33 -> 256:124 -> ANSI 31 -> plain)."""
+        if not self.enabled:
+            return str(text)
+        prefix = _maroon_prefix(self._env)
+        return f"{prefix}{text}\x1b[0m"
+
+    def accent_bold(self, text):
+        """Bold maroon brand accent (avoids 1;31 bright-pink shift on 16-color terminals)."""
+        if not self.enabled:
+            return str(text)
+        prefix = _maroon_prefix(self._env)
+        if prefix == "\x1b[31m":
+            return f"\x1b[31m{text}\x1b[0m"
+        return f"{prefix}\x1b[1m{text}\x1b[0m"
+
     def ok(self, text="✓"):
-        return self.green(text) if self.enabled else "[OK]"
+        if not self.enabled:
+            return "[OK]"
+        sym = text if self.unicode else "OK"
+        return self.green(sym)
 
     def warn(self, text="!"):
         return self.yellow(text) if self.enabled else "[WARN]"
 
     def fail(self, text="✗"):
-        return self.red(text) if self.enabled else "[FAIL]"
+        if not self.enabled:
+            return "[FAIL]"
+        sym = text if self.unicode else "X"
+        return self.red(sym)
+
+    def dot(self, text="·"):
+        sym = text if self.unicode else "-"
+        return self.dim(sym) if self.enabled else sym
+
+    def up(self, text="↑"):
+        if not self.enabled:
+            return "^"
+        sym = text if self.unicode else "^"
+        return self.accent(sym)
+
+    def arrow(self):
+        if not self.enabled:
+            return "->"
+        return self.accent("→") if self.unicode else self.accent("->")
+
+    def sep(self):
+        return self.dim("·" if self.unicode else "-")
+
+    def bar(self):
+        if not self.enabled:
+            return ""
+        return self.accent("▎" if self.unicode else "|")
+
+
+def _resolve_style(color_mode="auto", stream=None, style=None, env=None):
+    if style is not None:
+        return style
+    target = stream if stream is not None else sys.stdout
+    return Style(use_color(color_mode, target), stream=target, env=env)
+
+
+def accent(text, *, color_mode="auto", stream=None, style=None, env=None):
+    """Apply aniterm's maroon brand accent (#B01C33 / 256 / 16 / plain) to text."""
+    return _resolve_style(color_mode, stream, style, env).accent(text)
+
+
+def bold(text, *, color_mode="auto", stream=None, style=None, env=None):
+    """Apply bold SGR styling to text (respecting NO_COLOR and color_mode)."""
+    return _resolve_style(color_mode, stream, style, env).bold(text)
+
+
+def dim(text, *, color_mode="auto", stream=None, style=None, env=None):
+    """Apply subtle dim SGR styling to text (respecting NO_COLOR and color_mode)."""
+    return _resolve_style(color_mode, stream, style, env).dim(text)
+
+
+def rule(width=56, *, color_mode="auto", stream=None, style=None, env=None):
+    """Render a subtle horizontal divider rule (Unicode '─' with ASCII '-' fallback)."""
+    st = _resolve_style(color_mode, stream, style, env)
+    ch = "─" if st.unicode else "-"
+    return st.dim(ch * max(1, int(width)))
+
+
+def section_header(title, subtitle="", *, color_mode="auto", stream=None, style=None, env=None):
+    """Render a cohesive maroon-accented section header with optional dim subtitle."""
+    st = _resolve_style(color_mode, stream, style, env)
+    sub = f"  {st.dim(subtitle)}" if subtitle else ""
+    if not st.enabled:
+        return f"{title}{sub}"
+    return f"{st.bar()} {st.bold(title)}{sub}"
+
+
+def kv_row(key, value, *, width=10, indent=2, color_mode="auto", stream=None, style=None, env=None):
+    """Render an aligned key-value metadata row with dim label and padded columns."""
+    st = _resolve_style(color_mode, stream, style, env)
+    pad = " " * max(0, int(indent))
+    label = f"{str(key):<{int(width)}}"
+    return f"{pad}{st.dim(label)}  {value}"
+
+
+def format_bytes(n):
+    """Format a byte count into human-readable B / KiB / MiB / GiB."""
+    n = int(n)
+    if n >= 1 << 30:
+        return f"{n / (1 << 30):.2f} GiB"
+    if n >= 1 << 20:
+        return f"{n / (1 << 20):.2f} MiB"
+    if n >= 1 << 10:
+        return f"{n / (1 << 10):.1f} KiB"
+    return f"{n} B"
+
+
+def format_duration(seconds):
+    """Format seconds into crisp m:ss or h:mm:ss timestamps."""
+    secs = max(0, int(round(float(seconds))))
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
 
 
 def safe_print(text="", file=None, **kwargs):
@@ -137,7 +265,7 @@ def safe_print(text="", file=None, **kwargs):
 def format_wordmark(version, color_mode="auto", stream=None):
     """Render the aniterm wordmark for interactive TTY views (degrades cleanly on <80 cols or non-color)."""
     target = stream if stream is not None else sys.stdout
-    st = Style(use_color(color_mode, target))
+    st = Style(use_color(color_mode, target), stream=target)
     if not st.enabled:
         return f"aniterm v{version} - pure UTF-8 neural terminal video renderer"
     prefix = _maroon_prefix()
@@ -148,17 +276,16 @@ def format_wordmark(version, color_mode="auto", stream=None):
 
     # Uniform deep maroon across all 5 rows (24-bit RGB -> 256-color -> ANSI 31 fallback).
     lines = [f"{prefix}{line}\x1b[0m" for line in WORDMARK_LINES]
-    lines.append(f"  {st.bold(f'v{version}')}  {st.dim('·')}  {st.dim('pure UTF-8 neural terminal video renderer (CUDA + RL)')}")
+    lines.append(f"  {st.bold(f'v{version}')}  {st.sep()}  {st.dim('pure UTF-8 neural terminal video renderer (CUDA + RL)')}")
     return "\n".join(lines)
 
 
 def format_error(what, fix=None, color_mode="auto", stream=None):
     """Format an actionable clig.dev-style error: what failed + concrete copy-paste fix."""
     target = stream if stream is not None else sys.stderr
-    st = Style(use_color(color_mode, target))
+    st = Style(use_color(color_mode, target), stream=target)
     prefix = st.fail("✗") if st.enabled else "error:"
     lines = [f"{prefix} {st.bold(what)}"]
     if fix:
-        arrow = st.cyan("→") if st.enabled else "->"
-        lines.append(f"  {arrow} {fix}")
+        lines.append(f"  {st.arrow()} {fix}")
     return "\n".join(lines)

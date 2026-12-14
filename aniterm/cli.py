@@ -53,6 +53,8 @@ def normalize_argv(argv):
     first = args[0]
     if first in TOP_FLAGS or first in SUBCOMMANDS:
         return args
+    if first == "version" and len(args) == 1:
+        return ["--version"]
     if first in SUBCOMMAND_ALIASES:
         return [SUBCOMMAND_ALIASES[first], *args[1:]]
     if first == "--":
@@ -167,42 +169,62 @@ Register-ArgumentCompleter -Native -CommandName aniterm -ScriptBlock {{
 
 
 def _print_root_help(version, color_mode="auto", interactive_welcome=False):
-    from aniterm.ui import Style, format_wordmark, safe_print, use_color
+    from aniterm.ui import Style, format_wordmark, safe_print, section_header, use_color
 
-    st = Style(use_color(color_mode, sys.stdout))
+    st = Style(use_color(color_mode, sys.stdout), stream=sys.stdout)
     if interactive_welcome:
         safe_print(format_wordmark(version, color_mode=color_mode, stream=sys.stdout))
         print()
-    print(f"{st.bold('Usage:')}")
-    print(f"  {st.cyan('aniterm')} <file|dir|url|-> [opts]  Play video, folder, YouTube URL, or stdin")
-    print(f"  {st.cyan('aniterm')} <command> [options]      Run a subcommand")
+    else:
+        if st.enabled:
+            safe_print(
+                f"{st.accent_bold('aniterm')} {st.dim(f'v{version}')}  {st.sep()}  "
+                f"{st.dim('pure UTF-8 neural terminal video renderer')}"
+            )
+        else:
+            safe_print(f"aniterm v{version} - pure UTF-8 neural terminal video renderer")
+        print()
+
+    safe_print(section_header("Usage", style=st))
+    safe_print(f"  {st.bold('aniterm')} <file|dir|url|-> [opts]   {st.dim('Play video, folder, YouTube URL, or stdin')}")
+    safe_print(f"  {st.bold('aniterm')} <command> [options]       {st.dim('Run a subcommand')}")
     print()
-    print(f"{st.bold('Commands:')}")
+
+    safe_print(section_header("Commands", style=st))
     cmds = [
         ("play", "Play files, folders, playlists, YouTube URLs, or stdin with live controls"),
         ("demo", "Stream the JJK S2 OP ('SPECIALZ') demo via YouTube (cached after 1st run)"),
-        ("export", "Export crisp shareable MP4, GIF, asciinema .cast, or PNG (--split)"),
+        ("export", "Export shareable MP4, GIF, asciinema .cast, or PNG clips (--split)"),
         ("history", "Show watch-later history (resume with `aniterm -c`)"),
         ("doctor", "Check GPU (CUDA/MPS/ROCm), C libs, ffmpeg, yt-dlp & Unicode-16 font"),
-        ("setup", "Safe Windows Terminal fragment installer & Ghostty/Kitty/WezTerm snippets"),
+        ("setup", "Install Windows Terminal fragment or print terminal font snippets"),
         ("weights", "List, download, or clean verified safetensors weights & fonts"),
         ("bench", "Run interleaved GPU + C ANSI latency benchmarks"),
         ("update", "Check for and install the latest aniterm release (alias: upgrade)"),
         ("completions", "Print static tab-completion script (bash/zsh/fish/powershell)"),
     ]
     for name, desc in cmds:
-        print(f"  {st.cyan(f'{name:<13}')} {desc}")
+        safe_print(f"  {st.bold(f'{name:<13}')} {desc}")
     print()
-    print(f"{st.bold('Quick examples:')}")
-    print(f"  {st.dim('$')} aniterm demo                              {st.dim('# play JJK S2 OP (SPECIALZ)')}")
-    print(f"  {st.dim('$')} aniterm video.mp4                         {st.dim('# audio + perceptual ON')}")
-    print(f"  {st.dim('$')} aniterm https://youtube.com/watch?v=...   {st.dim('# any URL via yt-dlp')}")
-    print(f"  {st.dim('$')} aniterm export clip.mp4 -d 8 -o out.mp4   {st.dim('# shareable clip')}")
-    print(f"  {st.dim('$')} ANI_CLI_PLAYER=aniterm-mpv ANI_CLI_NO_DETACH=1 ani-cli")
+
+    safe_print(section_header("Examples", style=st))
+    examples = [
+        ("aniterm demo", "play JJK S2 OP (SPECIALZ)"),
+        ("aniterm video.mp4", "audio + perceptual ON"),
+        ("aniterm https://youtube.com/watch?v=...", "any URL via yt-dlp"),
+        ("aniterm export clip.mp4 -d 8 -o out.mp4", "shareable clip"),
+        ("ANI_CLI_PLAYER=aniterm-mpv ANI_CLI_NO_DETACH=1 ani-cli", ""),
+    ]
+    for cmd_txt, note in examples:
+        if note:
+            safe_print(f"  {st.dim('$')} {cmd_txt:<42} {st.dim('# ' + note)}")
+        else:
+            safe_print(f"  {st.dim('$')} {cmd_txt}")
     print()
-    print(f"{st.bold('Global options:')}")
-    print("  -h, --help      Show this help message and exit")
-    print("  -V, --version   Show aniterm version and exit")
+
+    safe_print(section_header("Options", style=st))
+    safe_print(f"  {st.bold('-h, --help'.ljust(15))} Show this help message and exit")
+    safe_print(f"  {st.bold('-V, --version'.ljust(15))} Show aniterm version and exit")
 
 
 def _hub_parse_line(line):
@@ -404,10 +426,31 @@ def _interactive_launcher(version, color_mode="auto"):
     """
     from pathlib import Path
     from aniterm.config import get_resume_entry, load_config
-    from aniterm.ui import Style, format_error, format_wordmark, safe_print, use_color
+    from aniterm.ui import (
+        Style,
+        format_bytes,
+        format_duration,
+        format_error,
+        format_wordmark,
+        safe_print,
+        section_header,
+        use_color,
+    )
 
-    st = Style(use_color(color_mode, sys.stdout))
+    st = Style(use_color(color_mode, sys.stdout), stream=sys.stdout)
     vid_exts = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".ts", ".flv"}
+    hub_commands = (
+        *SUBCOMMANDS,
+        *SUBCOMMAND_ALIASES,
+        "version",
+        "cd",
+        "ls",
+        "clear",
+        "cls",
+        "help",
+        "quit",
+        "exit",
+    )
 
     # Enable arrow-key history & tab-completion of subcommands/paths when readline is available.
     try:
@@ -418,10 +461,7 @@ def _interactive_launcher(version, color_mode="auto"):
             cands = []
             buf = readline.get_line_buffer().lstrip()
             if " " not in buf:
-                cands.extend(
-                    s for s in (*SUBCOMMANDS, *SUBCOMMAND_ALIASES, "cd", "ls", "clear", "help", "quit")
-                    if s.startswith(text)
-                )
+                cands.extend(s for s in hub_commands if s.startswith(text))
             expanded = os.path.expanduser(text) if text else ""
             for match in sorted(glob.glob(glob.escape(expanded) + "*")):
                 if os.path.isdir(match):
@@ -440,14 +480,33 @@ def _interactive_launcher(version, color_mode="auto"):
     except Exception:
         pass
 
-    def _scan_cwd():
+    def _scan_dir(directory=None):
+        root = Path.cwd() if directory is None else Path(directory)
         try:
             return sorted(
-                p for p in Path.cwd().iterdir()
+                p for p in root.iterdir()
                 if p.is_file() and p.suffix.lower() in vid_exts
             )
         except OSError:
             return []
+
+    def _safe_size(path):
+        try:
+            return format_bytes(path.stat().st_size)
+        except OSError:
+            return ""
+
+    def _print_hub_shortcuts():
+        safe_print(f"\n{section_header('Hub shortcuts', style=st)}")
+        rows = [
+            ("c", "Resume last watched video", "d", "Play demo"),
+            ("1..5 / f", "Play video from folder", "ls / cd", "Browse folders"),
+            ("version", "Show aniterm version", "update", "Check/install updates"),
+            ("clear", "Redraw hub", "q / exit", "Leave aniterm"),
+        ]
+        for k1, d1, k2, d2 in rows:
+            safe_print(f"  {st.bold(f'{k1:<10}')} {d1:<27} {st.bold(f'{k2:<10}')} {d2}")
+        safe_print(f"  {st.bold('<path|url>')} Play any local file, folder, or YouTube URL directly")
 
     def _print_hub(show_banner=True):
         if show_banner:
@@ -460,21 +519,35 @@ def _interactive_launcher(version, color_mode="auto"):
         except Exception:
             upd = None
         if upd and upd.get("latest_version") and upd.get("update_available", True):
+            arrow = "→" if (st.enabled and st.unicode) else "->"
             safe_print(
-                f"  {st.cyan('↑')} Update available: v{version} -> v{upd['latest_version']}  {st.dim('(type `update` to upgrade)')}"
+                f"  {st.up()} Update available: v{version} {arrow} v{upd['latest_version']}  "
+                f"{st.dim('(type `update` to upgrade)')}"
             )
         last = get_resume_entry()
-        local_vids = _scan_cwd()
+        local_vids = _scan_dir()
         if last:
-            safe_print(f"  {st.cyan('[c]')} Resume: {last.get('title', last['source'])} ({int(last.get('pos_s', 0))}s)")
-        safe_print(f"  {st.cyan('[d]')} Stream demo (JJK S2 OP — zero files needed)")
+            pos_s = int(last.get("pos_s", 0))
+            dur_s = last.get("duration_s")
+            ts = f"{format_duration(pos_s)}/{format_duration(dur_s)}" if dur_s else format_duration(pos_s)
+            safe_print(
+                f"  {st.accent('[c]')} Resume: {st.bold(last.get('title', last['source']))}  {st.dim(f'({ts})')}"
+            )
+        safe_print(
+            f"  {st.accent('[d]')} Stream demo  {st.dim('JJK S2 OP (SPECIALZ) — zero local files needed')}"
+        )
         shown = local_vids[:5]
         for idx, vp in enumerate(shown, start=1):
-            safe_print(f"  {st.cyan(f'[{idx}]')} {vp.name}")
+            sz = _safe_size(vp)
+            sz_part = f"  {st.dim(sz)}" if sz else ""
+            safe_print(f"  {st.accent(f'[{idx}]')} {vp.name}{sz_part}")
         if len(local_vids) > len(shown):
-            safe_print(f"  {st.dim(f'... +{len(local_vids) - len(shown)} more videos in {Path.cwd().name}/ (`ls` to list, `cd <dir>` to switch)')}")
+            more = len(local_vids) - len(shown)
+            safe_print(
+                f"  {st.dot()} {st.dim(f'+{more} more in {Path.cwd().name}/ (`ls` to list, `cd <dir>` to switch)')}"
+            )
         safe_print(
-            f"\n  {st.dim('Paste a video path or YouTube URL, or type any command (`doctor`, `export`, `history`, `?`, `q`).')}"
+            f"\n  {st.dim('Paste a video path or YouTube URL, or run a command (`doctor`, `bench`, `history`, `weights`, `version`, `?`, `q`).')}"
         )
         return last, local_vids
 
@@ -497,13 +570,22 @@ def _interactive_launcher(version, color_mode="auto"):
         head = tokens[0].lower()
         if len(tokens) == 1 and head in ("q", "quit", "exit"):
             return 0
-        if len(tokens) == 1 and head in ("?", "h", "help"):
+        if len(tokens) == 1 and (head in ("version", "--version") or tokens[0] == "-V"):
+            if st.enabled:
+                safe_print(f"  {st.accent_bold('aniterm')} {st.bold(f'v{version}')}")
+            else:
+                safe_print(f"aniterm v{version}")
+            continue
+        if head in ("?", "h", "help"):
+            if len(tokens) == 2 and tokens[1].lower() in (*SUBCOMMANDS, *SUBCOMMAND_ALIASES):
+                sub = tokens[1].lower()
+                try:
+                    main([sub, "--help"])
+                except SystemExit:
+                    pass
+                continue
             _print_root_help(version, color_mode=color_mode, interactive_welcome=False)
-            safe_print(f"\n{st.bold('Hub shortcuts:')}")
-            safe_print("  c              Resume last watched video        d         Play demo")
-            safe_print("  1..5 / f       Play video from current folder   ls / cd   Browse folders")
-            safe_print("  <path | url>   Play any local file, folder, or YouTube URL directly")
-            safe_print("  clear          Redraw hub                       q / exit  Leave aniterm")
+            _print_hub_shortcuts()
             continue
         if len(tokens) == 1 and head in ("clear", "cls"):
             sys.stdout.write("\x1b[2J\x1b[H")
@@ -511,19 +593,62 @@ def _interactive_launcher(version, color_mode="auto"):
             last, local_vids = _print_hub(show_banner=True)
             continue
         if head == "ls":
-            local_vids = _scan_cwd()
+            target_dir = Path.cwd()
+            if len(tokens) > 1:
+                from aniterm.sources import normalize_local_path
+
+                raw_ls = normalize_local_path(tokens[1])
+                if len(tokens) > 2 and not Path(raw_ls).expanduser().exists():
+                    raw_ls = normalize_local_path(" ".join(tokens[1:]))
+                cand_dir = Path(raw_ls).expanduser()
+                if not cand_dir.is_dir():
+                    safe_print(
+                        format_error(
+                            f"ls: not a directory: {cand_dir}",
+                            "Pass an existing folder path or run `ls` for the current directory.",
+                            color_mode=color_mode,
+                        ),
+                        file=sys.stderr,
+                    )
+                    continue
+                target_dir = cand_dir.resolve()
+            listed_vids = _scan_dir(target_dir)
+            if target_dir == Path.cwd():
+                local_vids = listed_vids
             try:
-                dirs = sorted(p for p in Path.cwd().iterdir() if p.is_dir() and not p.name.startswith("."))
+                dirs = sorted(p for p in target_dir.iterdir() if p.is_dir() and not p.name.startswith("."))
             except OSError:
                 dirs = []
-            safe_print(f"  {st.bold(str(Path.cwd()))}")
+            parts = []
+            if listed_vids:
+                parts.append(f"{len(listed_vids)} video{'s' if len(listed_vids) != 1 else ''}")
             if dirs:
-                safe_print("  " + "  ".join(st.cyan(d.name + "/") for d in dirs[:12]))
-            if local_vids:
-                for idx, vp in enumerate(local_vids[:20], start=1):
-                    safe_print(f"  {st.cyan(f'[{idx}]')} {vp.name}")
+                parts.append(f"{len(dirs)} folder{'s' if len(dirs) != 1 else ''}")
+            sep_str = " · " if st.unicode else " - "
+            safe_print(section_header(str(target_dir), sep_str.join(parts) if parts else "empty", style=st))
+            if dirs:
+                shown_dirs = dirs[:12]
+                dir_line = "  ".join(st.cyan(d.name + "/") for d in shown_dirs)
+                extra = f"  {st.dim(f'+{len(dirs) - len(shown_dirs)} more')}" if len(dirs) > len(shown_dirs) else ""
+                safe_print(f"  {dir_line}{extra}")
+            if listed_vids:
+                shown_vids = listed_vids[:20]
+                name_w = min(56, max(len(vp.name) for vp in shown_vids))
+                badge_w = max(3, len(f"[{len(shown_vids)}]"))
+                for idx, vp in enumerate(shown_vids, start=1):
+                    raw_badge = f"[{idx}]"
+                    badge = (
+                        st.accent(f"{raw_badge:<{badge_w}}")
+                        if target_dir == Path.cwd()
+                        else f"{st.dot()}{' ' * (badge_w - 1)}"
+                    )
+                    sz = _safe_size(vp)
+                    pad_name = vp.name if len(vp.name) > name_w else f"{vp.name:<{name_w}}"
+                    safe_print(f"  {badge} {pad_name}  {st.dim(f'{sz:>9}')}")
+                if len(listed_vids) > len(shown_vids):
+                    safe_print(f"  {st.dot()} {st.dim(f'+{len(listed_vids) - len(shown_vids)} more videos')}")
             else:
-                safe_print(f"  {st.dim('(no video files in this folder)')}")
+                safe_print(f"  {st.dot()} {st.dim('No video files in this folder (`cd <dir>` to switch, or `d` for demo)')}")
             continue
         if head == "cd":
             if len(tokens) > 1:
@@ -539,22 +664,29 @@ def _interactive_launcher(version, color_mode="auto"):
                 os.chdir(target)
                 last, local_vids = _print_hub(show_banner=False)
             except OSError as exc:
-                safe_print(f"  cd: {exc}")
+                safe_print(
+                    format_error(f"cd: {exc}", "Check the folder path and try again.", color_mode=color_mode),
+                    file=sys.stderr,
+                )
             continue
 
-        # Single-token quick picks: c (resume), d (demo), f (first local video), or 1..N index
+        # Normalize case for known subcommands/aliases and handle single-token quick picks (c, d, f, 1..N).
         run_argv = tokens
-        if len(tokens) == 1:
-            if head == "c":
-                if not last:
-                    safe_print("  No watch history to resume yet — play a video or press [d] for the demo.")
-                    continue
-                run_argv = ["play", "-c"]
-            elif head == "d":
-                run_argv = ["demo"]
-            elif head == "f":
+        if head in SUBCOMMANDS or head in SUBCOMMAND_ALIASES:
+            run_argv = [head, *tokens[1:]]
+        elif head == "c" and (len(tokens) == 1 or (tokens[1].startswith("-") and not Path(tokens[0]).exists())):
+            if not last:
+                safe_print(f"  {st.dot()} No watch history to resume yet — play a video or type {st.bold('d')} for the demo.")
+                continue
+            run_argv = ["play", "-c", *tokens[1:]]
+        elif head == "d" and (len(tokens) == 1 or (tokens[1].startswith("-") and not Path(tokens[0]).exists())):
+            run_argv = ["demo", *tokens[1:]]
+        elif len(tokens) == 1:
+            if head == "f":
                 if not local_vids:
-                    safe_print("  No video files in this folder (`cd <dir>` to switch, or press [d] for the demo).")
+                    safe_print(
+                        f"  {st.dot()} No video files in this folder (`cd <dir>` to switch, or type {st.bold('d')} for the demo)."
+                    )
                     continue
                 run_argv = ["play", str(local_vids[0])]
             elif head.isdigit() and not Path(tokens[0]).exists():
@@ -562,7 +694,7 @@ def _interactive_launcher(version, color_mode="auto"):
                 if 1 <= pick <= len(local_vids):
                     run_argv = ["play", str(local_vids[pick - 1])]
                 else:
-                    safe_print(f"  No item [{pick}] in current folder (found {len(local_vids)} video(s)).")
+                    safe_print(f"  {st.warn()} No item [{pick}] in current folder (found {len(local_vids)} video(s)).")
                     continue
 
         if any(t in ("-h", "--help") for t in run_argv):
@@ -598,7 +730,7 @@ def _interactive_launcher(version, color_mode="auto"):
             last, local_vids = _print_hub(show_banner=False)
         else:
             last = get_resume_entry()
-            local_vids = _scan_cwd()
+            local_vids = _scan_dir()
 
 
 def _build_play_parser(cfg=None):
@@ -978,7 +1110,7 @@ def _cmd_demo(rest):
 def _cmd_export(rest):
     import argparse
     from pathlib import Path
-    from aniterm.ui import format_error
+    from aniterm.ui import Style, format_bytes, format_error, kv_row, safe_print, use_color
 
     p = argparse.ArgumentParser(prog="aniterm export", description="Export crisp shareable MP4, GIF, asciinema .cast, or PNG clips.")
     p.add_argument("source", type=str, help="Local video file or URL")
@@ -994,6 +1126,7 @@ def _cmd_export(rest):
     p.add_argument("--no-audio", action="store_true", help="Omit audio track from MP4/WebM export")
     p.add_argument("--preview-stream", action="store_true", help="Generate zero-install self-playing bash/ANSI preview script")
     p.add_argument("--offline", action="store_true")
+    p.add_argument("-q", "--quiet", action="store_true", help="Suppress progress output")
     p.add_argument("--color", choices=("auto", "always", "never"), default="auto")
     args = p.parse_args(rest)
     _apply_color_mode(args.color)
@@ -1005,6 +1138,8 @@ def _cmd_export(rest):
 
     from aniterm.export import build_zero_install_preview_script, export_clip
 
+    st = Style(use_color(args.color, sys.stdout), stream=sys.stdout)
+    sep = f" {st.sep()} "
     try:
         out_ext = args.output.suffix.lower()
         if args.preview_stream or out_ext == ".sh":
@@ -1015,7 +1150,10 @@ def _cmd_export(rest):
                 cols=cols_sh, rows=args.rows, net_spec=args.net,
                 glyph_tier=preview_tier, offline=args.offline,
             )
-            print(f"Exported zero-install preview: {res['output']} ({res['frames']} frames, {res['size_bytes'] / 1024:.1f} KiB)")
+            sz_s = format_bytes(res["size_bytes"])
+            n_f = int(res["frames"])
+            safe_print(f"{st.ok()} {st.bold('Exported preview')}  {res['output']}")
+            safe_print(kv_row("Details", sep.join([f"{n_f} frame{'s' if n_f != 1 else ''}", preview_tier, sz_s]), width=8, style=st))
         else:
             clip_tier = "full" if args.glyphs is None else args.glyphs
             cols_clip = (120 if out_ext == ".gif" else 240) if args.cols is None else args.cols
@@ -1024,35 +1162,77 @@ def _cmd_export(rest):
                 cols=cols_clip, rows=args.rows, net_spec=args.net,
                 glyph_tier=clip_tier, keep_bias=args.keep_bias,
                 split=args.split, include_audio=not args.no_audio, offline=args.offline,
+                quiet=args.quiet,
             )
-            print(f"Exported {res['output']} ({res['frames']} frames @ {res['grid']}, {res['glyph_tier']})")
+            n_f = int(res["frames"])
+            meta_parts = [f"{n_f} frame{'s' if n_f != 1 else ''}", res["grid"], res["glyph_tier"]]
+            if res.get("size_bytes"):
+                meta_parts.append(format_bytes(res["size_bytes"]))
+            if args.split:
+                meta_parts.append("split A/B")
+            safe_print(f"{st.ok()} {st.bold('Exported')}  {res['output']}")
+            safe_print(kv_row("Details", sep.join(meta_parts), width=8, style=st))
         return 0
     except Exception as exc:
-        print(format_error(f"Export failed: {exc}", "Verify ffmpeg is installed and the input is valid.", color_mode=args.color), file=sys.stderr)
+        safe_print(
+            format_error(f"Export failed: {exc}", "Verify ffmpeg is installed and the input is valid.", color_mode=args.color),
+            file=sys.stderr,
+        )
         return 1
 
 
 def _cmd_history(rest):
     import argparse
+    import json
     from aniterm.config import history_path, load_history
-    from aniterm.ui import safe_print
+    from aniterm.ui import Style, format_duration, safe_print, section_header, use_color
 
     p = argparse.ArgumentParser(prog="aniterm history", description="Show watch-later history.")
     p.add_argument("--clear", action="store_true", help="Clear saved watch history")
+    p.add_argument("--json", action="store_true", help="Emit machine-readable JSON watch history")
+    p.add_argument("--color", choices=("auto", "always", "never"), default="auto")
     args = p.parse_args(rest)
+    _apply_color_mode(args.color)
 
+    st = Style(use_color(args.color, sys.stdout), stream=sys.stdout)
     if args.clear:
         history_path().unlink(missing_ok=True)
-        print("Cleared aniterm watch history.")
+        if args.json:
+            safe_print(json.dumps({"cleared": True, "entries": []}, indent=2))
+        else:
+            safe_print(f"{st.ok()} Cleared watch history.")
         return 0
+
     entries = load_history()
-    if not entries:
-        print("No watch history yet. Play a video and quit mid-way to save your spot (`aniterm -c` resumes).")
+    if args.json:
+        safe_print(json.dumps({"count": len(entries), "entries": entries}, indent=2))
         return 0
-    for i, e in enumerate(entries[:15], start=1):
-        dur = f"/{int(e['duration_s'])}s" if e.get("duration_s") else ""
-        safe_print(f"  {i:2d}. {e.get('title', e['source'])}  ({int(e.get('pos_s', 0))}s{dur})  -  {e['source']}")
-    print("\nResume latest with: aniterm -c")
+
+    if not entries:
+        safe_print(section_header("Watch History", "empty", style=st))
+        safe_print(f"  {st.dot()} No watch history yet.")
+        safe_print(f"  {st.dim('Play a video and quit mid-way to save your spot (`aniterm -c` resumes).')}")
+        return 0
+
+    shown = entries[:15]
+    sub = f"{len(entries)} saved" if len(entries) <= 15 else f"showing 15 of {len(entries)}"
+    safe_print(section_header("Watch History", sub, style=st))
+    for i, e in enumerate(shown, start=1):
+        title = str(e.get("title") or e["source"])
+        pos_s = float(e.get("pos_s", 0.0) or 0.0)
+        dur_s = float(e.get("duration_s") or 0.0)
+        if dur_s > 0:
+            pct = min(100, max(0, int(round(100.0 * pos_s / dur_s))))
+            ts = f"{format_duration(pos_s)} / {format_duration(dur_s)} ({pct}%)"
+        else:
+            ts = format_duration(pos_s)
+        idx_s = st.accent(f"{i:2d}.")
+        safe_print(f"  {idx_s} {st.bold(title)}  {st.dim(ts)}")
+        src_s = str(e.get("source", ""))
+        if src_s and src_s != title:
+            safe_print(f"      {st.dim(src_s)}")
+    print()
+    safe_print(f"  {st.dim('Resume latest:')} {st.bold('aniterm -c')}  {st.sep()}  {st.dim('Clear:')} aniterm history --clear")
     return 0
 
 
@@ -1086,7 +1266,13 @@ def _cmd_setup(rest):
 
     from aniterm.setup_wt import run_setup
 
-    return run_setup(apply=args.apply, vq1024=args.vq1024, distro=args.distro, font_size=args.font_size)
+    return run_setup(
+        apply=args.apply,
+        vq1024=args.vq1024,
+        distro=args.distro,
+        font_size=args.font_size,
+        color_mode=args.color,
+    )
 
 
 def _cmd_weights(rest):

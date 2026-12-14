@@ -169,30 +169,44 @@ def terminal_config_snippets(vq1024=False, font_size=6):
     }
 
 
-def run_setup(apply=False, vq1024=False, distro=None, font_size=6, stream=None):
+def _print_snippets(snippets, st, out):
+    from aniterm.ui import safe_print
+
+    for label, snippet in snippets.items():
+        if " (" in label and label.endswith(")"):
+            name, path_part = label.split(" (", 1)
+            safe_print(f"\n  {st.bold(name)}  {st.dim('(' + path_part)}", file=out)
+        else:
+            safe_print(f"\n  {st.bold(label)}", file=out)
+        for line in snippet.splitlines():
+            safe_print(f"    {line}", file=out)
+
+
+def run_setup(apply=False, vq1024=False, distro=None, font_size=6, stream=None, color_mode="auto"):
     """Print terminal setup instructions, and optionally write the Windows Terminal JSON Fragment."""
     import sys
-    from aniterm.ui import Style, safe_print, use_color
+    from aniterm.ui import Style, kv_row, safe_print, section_header, use_color
 
     out = stream if stream is not None else sys.stdout
-    st = Style(use_color("auto", out))
+    st = Style(use_color(color_mode, out), stream=out)
     frag = build_wt_fragment(vq1024=vq1024, distro=distro, font_size=font_size)
+    prof = frag["profiles"][0]
     target = detect_wt_fragment_path()
 
-    safe_print(st.bold("Windows Terminal Profile Fragment (Cascadia Mono 6 pt, 0.6 × 1.2, #000000)"), file=out)
-    safe_print(json.dumps(frag, indent=2), file=out)
-    print(file=out)
+    sub = f"{prof['font']['face']} {font_size}pt · 0.6×1.2 · #000000" if st.unicode else f"{prof['font']['face']} {font_size}pt"
+    safe_print(section_header("Cinema Mode Terminal Setup", sub, style=st), file=out)
 
     if apply:
         if target is None:
             safe_print(
-                f"{st.warn()} Could not auto-detect Windows Terminal %LOCALAPPDATA% (not in Windows/WSL2).\n"
-                "  Copy the matching snippet below into your terminal config instead (aniterm never mutates non-WT configs).",
+                f"  {st.warn()} Windows Terminal %LOCALAPPDATA% not detected (not in Windows/WSL2).",
                 file=out,
             )
-            for label, snippet in terminal_config_snippets(vq1024=vq1024, font_size=font_size).items():
-                safe_print(f"\n{st.bold(label)}", file=out)
-                safe_print(snippet, file=out)
+            safe_print(
+                f"  {st.dim('Copy the snippet for your terminal below (aniterm never mutates non-WT configs).')}",
+                file=out,
+            )
+            _print_snippets(terminal_config_snippets(vq1024=vq1024, font_size=font_size), st, out)
             return 1
         written = install_wt_fragment(target, frag)
         try:
@@ -205,29 +219,57 @@ def run_setup(apply=False, vq1024=False, distro=None, font_size=6, stream=None):
                     pass
         except Exception:
             pass
-        safe_print(f"{st.ok()} Installed Windows Terminal fragment: {written}", file=out)
+        safe_print(f"  {st.ok()} {st.bold('Installed Windows Terminal profile fragment')}", file=out)
+        safe_print(kv_row("Path", str(written), width=9, style=st), file=out)
+        safe_print(kv_row("Profile", f"{prof['name']}  {st.dim(ANITERM_WT_GUID)}", width=9, style=st), file=out)
+        safe_print(kv_row("Font", f"{prof['font']['face']} ({font_size}pt)", width=9, style=st), file=out)
+        safe_print(kv_row("Command", prof["commandline"], width=9, style=st), file=out)
+        print(file=out)
         safe_print(
-            st.dim(
-                "  Windows Terminal hot-reloads fragments automatically (if previously deleted, remove its GUID from state.json)."
-            ),
+            st.dim("  Windows Terminal hot-reloads fragments automatically (if previously deleted, remove its GUID from state.json)."),
             file=out,
         )
         safe_print(
-            f"  Run {st.cyan('aniterm demo')} anywhere to auto-launch in Cinema Mode (profile {ANITERM_WT_GUID}).",
+            f"  {st.arrow()} Run {st.bold('aniterm demo')} anywhere to auto-launch in Cinema Mode.",
             file=out,
         )
+        if vq1024:
+            safe_print(
+                f"  {st.arrow()} Download custom font: {st.bold('aniterm weights download vq1024-font')}",
+                file=out,
+            )
         return 0
 
     if target is not None:
-        safe_print(f"Detected Windows Terminal fragment path: {st.cyan(str(target))}", file=out)
+        status_s = st.green("installed") if target.is_file() else st.dim("not installed")
+        safe_print(kv_row("Target", str(target), width=9, style=st), file=out)
+        safe_print(kv_row("Status", status_s, width=9, style=st), file=out)
+        safe_print(kv_row("Profile", f"{prof['name']}  {st.dim(ANITERM_WT_GUID)}", width=9, style=st), file=out)
+        safe_print(kv_row("Font", f"{prof['font']['face']} ({font_size}pt)", width=9, style=st), file=out)
+        safe_print(kv_row("Command", prof["commandline"], width=9, style=st), file=out)
+        print(file=out)
+        safe_print(section_header("Fragment Preview", style=st), file=out)
+        for line in json.dumps(frag, indent=2).splitlines():
+            safe_print(f"  {st.dim(line)}", file=out)
+        print(file=out)
         flag = " --vq1024" if vq1024 else ""
-        safe_print(f"Run {st.bold(f'aniterm setup --apply{flag}')} to install this profile safely (never touches settings.json).", file=out)
+        safe_print(
+            f"  {st.arrow()} Run {st.bold(f'aniterm setup --apply{flag}')} to install safely (never touches settings.json).",
+            file=out,
+        )
     else:
-        safe_print(st.bold("Linux & macOS Terminal Config Snippets (Cascadia Mono >= 2404.23 unlocks all 739 glyphs):"), file=out)
-        safe_print(st.dim("  Install Cascadia Mono: brew install --cask font-cascadia-mono   # or github.com/microsoft/cascadia-code/releases"), file=out)
-        for label, snippet in terminal_config_snippets(vq1024=vq1024, font_size=font_size).items():
-            safe_print(f"\n{st.bold(label)}", file=out)
-            safe_print(snippet, file=out)
+        safe_print(
+            f"  {st.dim('Install Cascadia Mono >= 2404.23 to unlock all 739 glyphs:')}",
+            file=out,
+        )
+        safe_print(
+            f"  {st.dim('brew install --cask font-cascadia-mono   # or github.com/microsoft/cascadia-code/releases')}",
+            file=out,
+        )
+        _print_snippets(terminal_config_snippets(vq1024=vq1024, font_size=font_size), st, out)
     if vq1024:
-        safe_print(f"\nAlso download & install the custom font: {st.cyan('aniterm weights download vq1024-font')}", file=out)
+        safe_print(
+            f"\n  {st.arrow()} Download custom font: {st.bold('aniterm weights download vq1024-font')}",
+            file=out,
+        )
     return 0

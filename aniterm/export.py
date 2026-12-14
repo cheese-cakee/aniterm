@@ -215,6 +215,15 @@ def export_clip(
     )
     dec = None
     dec_err_drain = None
+    prog_shown = False
+
+    def _clear_progress():
+        nonlocal prog_shown
+        if prog_shown:
+            sys.stderr.write("\r\x1b[2K")
+            sys.stderr.flush()
+            prog_shown = False
+
     try:
         resolved_tier = getattr(renderer, "glyph_tier", glyph_tier)
         custom_tables = tables_for_net(getattr(renderer, "net", renderer))
@@ -244,6 +253,37 @@ def export_clip(
         dec_err_drain = StderrDrain(dec.stderr)
 
         n_frames = 0
+        show_prog = (
+            (not quiet)
+            and sys.stderr.isatty()
+            and os.environ.get("ANITERM_NO_PROGRESS", "").strip().lower() in ("", "0", "false", "no")
+        )
+        est_frames = int(round(float(duration) * float(fps))) if (duration is not None and fps > 0) else 0
+        t_exp0 = None
+        last_prog_t = 0.0
+
+        def _tick_progress(done_n):
+            nonlocal t_exp0, last_prog_t, prog_shown
+            if not show_prog:
+                return
+            import time as _time
+
+            now = _time.monotonic()
+            if t_exp0 is None:
+                t_exp0 = now
+            if done_n > 1 and (now - last_prog_t) < 0.12:
+                return
+            last_prog_t = now
+            prog_shown = True
+            elapsed = max(1e-3, now - t_exp0)
+            rate = done_n / elapsed
+            if est_frames > 0:
+                pct = min(100.0, 100.0 * done_n / est_frames)
+                sys.stderr.write(f"\r  Exporting {out.name}  {done_n}/{est_frames} frames ({pct:4.0f}%)  {rate:5.1f} fps   ")
+            else:
+                sys.stderr.write(f"\r  Exporting {out.name}  {done_n} frames  {rate:5.1f} fps   ")
+            sys.stderr.flush()
+
         if ext in (".png", ".ans", ".ansi", ".txt"):
             raw = dec.stdout.read(frame_bytes)
             if len(raw) < frame_bytes:
@@ -258,7 +298,13 @@ def export_clip(
                 write_rgb_png(out, combined_mv, width=width * 2, height=height)
             else:
                 save_snapshot(cells, out, masks=masks_obj, custom_tables=custom_tables)
-            return {"output": str(out), "frames": 1, "grid": f"{cols}x{rows}", "glyph_tier": resolved_tier}
+            return {
+                "output": str(out),
+                "frames": 1,
+                "grid": f"{cols}x{rows}",
+                "glyph_tier": resolved_tier,
+                "size_bytes": out.stat().st_size if out.is_file() else 0,
+            }
 
         if ext == ".cast":
             header = {
@@ -284,11 +330,19 @@ def export_clip(
                     payload = ("\x1b[2J\x1b[H" if n_frames == 0 else "") + "\x1b[?2026h" + chunk.decode("utf-8") + "\x1b[0m\x1b[?2026l"
                     fh.write(json.dumps([round(n_frames / fps, 4), "o", payload]) + "\n")
                     n_frames += 1
+                    _tick_progress(n_frames)
+            _clear_progress()
             if n_frames == 0:
                 out.unlink(missing_ok=True)
                 err_txt = dec_err_drain.text(timeout=1.0).strip()
                 raise RuntimeError(f"Decoded 0 frames from {source_spec} (check --start / source)" + (f": {err_txt}" if err_txt else ""))
-            return {"output": str(out), "frames": n_frames, "grid": f"{cols}x{rows}", "glyph_tier": resolved_tier}
+            return {
+                "output": str(out),
+                "frames": n_frames,
+                "grid": f"{cols}x{rows}",
+                "glyph_tier": resolved_tier,
+                "size_bytes": out.stat().st_size if out.is_file() else 0,
+            }
 
         # .mp4 / .webm / .gif visual video export
         out_w = width * 2 if split else width
@@ -362,10 +416,13 @@ def export_clip(
                     broken_pipe = True
                     break
                 n_frames += 1
+                _tick_progress(n_frames)
         except BaseException:
+            _clear_progress()
             _close_proc(enc)
             out.unlink(missing_ok=True)
             raise
+        _clear_progress()
         if enc.stdin:
             try:
                 enc.stdin.close()
@@ -385,8 +442,15 @@ def export_clip(
             out.unlink(missing_ok=True)
             err_txt = dec_err_drain.text(timeout=1.0).strip()
             raise RuntimeError(f"Decoded 0 frames from {source_spec} (check --start / source)" + (f": {err_txt}" if err_txt else ""))
-        return {"output": str(out), "frames": n_frames, "grid": f"{cols}x{rows}", "glyph_tier": resolved_tier}
+        return {
+            "output": str(out),
+            "frames": n_frames,
+            "grid": f"{cols}x{rows}",
+            "glyph_tier": resolved_tier,
+            "size_bytes": out.stat().st_size if out.is_file() else 0,
+        }
     except BaseException:
+        _clear_progress()
         if ext in (".png", ".ans", ".ansi", ".txt", ".cast"):
             out.unlink(missing_ok=True)
         raise

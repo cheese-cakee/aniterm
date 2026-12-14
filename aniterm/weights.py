@@ -102,15 +102,24 @@ def _fmt_bytes(n):
 
 
 def _render_progress(label, done, total, elapsed, stream):
+    from aniterm.ui import Style, use_color
+
+    st = Style(use_color("auto", stream), stream=stream)
     rate = done / max(elapsed, 1e-3)
     if total and total > 0:
         frac = min(1.0, done / total)
-        bar_w = 22
+        bar_w = 24
         filled = int(round(frac * bar_w))
-        bar = "#" * filled + "-" * (bar_w - filled)
-        msg = f"\r  {label:<12} [{bar}] {frac * 100:5.1f}%  {_fmt_bytes(done)}/{_fmt_bytes(total)}  {_fmt_bytes(rate)}/s   "
+        if st.enabled and st.unicode:
+            bar = st.accent("━" * filled) + st.dim("─" * (bar_w - filled))
+        else:
+            bar = "#" * filled + "-" * (bar_w - filled)
+        pct = st.bold(f"{frac * 100:5.1f}%")
+        meta = st.dim(f"{_fmt_bytes(done)}/{_fmt_bytes(total)} · {_fmt_bytes(rate)}/s")
+        msg = f"\r  {st.bold(f'{label:<12}')} {bar} {pct}  {meta}   "
     else:
-        msg = f"\r  {label:<12} {_fmt_bytes(done)}  {_fmt_bytes(rate)}/s   "
+        meta = st.dim(f"{_fmt_bytes(done)} · {_fmt_bytes(rate)}/s")
+        msg = f"\r  {st.bold(f'{label:<12}')} {meta}   "
     stream.write(msg)
     stream.flush()
 
@@ -683,8 +692,21 @@ def main(argv=None):
             if any(t in ("-h", "--help") for t in tail):
                 raw = ["--help"]
             else:
-                pos_assets = [t for t in tail if not t.startswith("-")]
-                flag_tail = [t for t in tail if t.startswith("-")]
+                pos_assets = []
+                flag_tail = []
+                i = 0
+                while i < len(tail):
+                    tok = tail[i]
+                    if tok in ("--cache-dir", "--color"):
+                        flag_tail.append(tok)
+                        if i + 1 < len(tail):
+                            flag_tail.append(tail[i + 1])
+                            i += 1
+                    elif tok.startswith("-"):
+                        flag_tail.append(tok)
+                    else:
+                        pos_assets.append(tok)
+                    i += 1
                 raw = ["--download", *(pos_assets or [DEFAULT_PRESET]), *flag_tail]
 
     p = argparse.ArgumentParser(
@@ -705,38 +727,97 @@ def main(argv=None):
     p.add_argument("--dir", action="store_true", help="Print the cache directory path and exit")
     p.add_argument("--offline", action="store_true", help="Fail instead of downloading if not cached")
     p.add_argument("--cache-dir", default=None, help="Override cache directory")
+    p.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    p.add_argument("--color", choices=("auto", "always", "never"), default="auto")
     args = p.parse_args(raw)
 
+    from aniterm.ui import Style, format_error, kv_row, safe_print, section_header, use_color
+
+    st = Style(use_color(args.color, sys.stdout), stream=sys.stdout)
     cdir = cache_dir(args.cache_dir)
     if args.dir:
         print(cdir)
         return 0
     if args.clean:
         removed, freed = clean_cache(cdir)
-        if removed:
-            print(f"Removed {len(removed)} file(s) ({_fmt_bytes(freed)}) from {cdir}")
+        if args.json:
+            safe_print(json.dumps({"cache_dir": str(cdir), "removed": removed, "freed_bytes": freed}, indent=2))
+        elif removed:
+            safe_print(f"{st.ok()} Removed {st.bold(str(len(removed)))} file(s) ({_fmt_bytes(freed)}) from {st.dim(str(cdir))}")
         else:
-            print(f"Cache already clean ({cdir})")
+            safe_print(f"  {st.dot()} Cache already clean {st.dim(f'({cdir})')}")
         return 0
     if args.download:
+        downloaded = []
         for name in args.download:
             try:
                 path = fetch_asset(name, cache_root=cdir, offline=args.offline)
             except (KeyError, RuntimeError, OSError) as exc:
                 msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
-                print(f"error: {msg}", file=sys.stderr)
+                fix = f"Available presets: {', '.join(sorted(ASSETS))}"
+                if args.json:
+                    safe_print(json.dumps({"ok": False, "error": msg}, indent=2))
+                else:
+                    safe_print(format_error(msg, fix=fix, color_mode=args.color), file=sys.stderr)
                 return 1
-            print(f"{name}: {path} (sha256={sha256_file(path)[:16]}...)")
+            digest = sha256_file(path)
+            sz = path.stat().st_size if path.is_file() else 0
+            downloaded.append({"name": name, "path": str(path), "size_bytes": sz, "sha256": digest})
+            if not args.json:
+                safe_print(
+                    f"{st.ok()} {st.bold(name)}  {st.arrow()}  {path}  "
+                    f"{st.dim(f'({_fmt_bytes(sz)} · sha256 {digest[:12]})')}"
+                )
+        if args.json and not args.list:
+            safe_print(json.dumps({"ok": True, "cache_dir": str(cdir), "downloaded": downloaded}, indent=2))
+            return 0
     if args.list or not args.download:
         info = cache_summary(cdir)
-        print(f"Release: {RELEASE_TAG} ({RELEASE_BASE})")
-        print(f"Mirror:  {HF_MIRROR_BASE}")
-        print(f"Cache:   {cdir} ({_fmt_bytes(info['total_bytes'])})")
+        if args.json:
+            safe_print(
+                json.dumps(
+                    {
+                        "release": RELEASE_TAG,
+                        "release_base": RELEASE_BASE,
+                        "mirror": HF_MIRROR_BASE,
+                        **info,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
+        total_sz = _fmt_bytes(info["total_bytes"])
+        safe_print(section_header("Weights & Assets", f"release {RELEASE_TAG}", style=st))
+        safe_print(kv_row("Cache", f"{cdir}  {st.dim(f'({total_sz})')}", width=8, style=st))
+        safe_print(kv_row("Sources", f"GitHub Releases  {st.sep()}  Hugging Face mirror", width=8, style=st))
+        print()
+
+        name_w = max(11, max(len(r["name"]) for r in info["assets"]))
+        fname_w = max(24, max(len(r["filename"]) for r in info["assets"]))
+        dash = "—" if st.unicode else "-"
         for row in info["assets"]:
-            tag = "[cached]" if row["cached"] else "[remote]"
+            if row["cached"]:
+                icon = st.ok() if st.enabled else "[OK]"
+                badge = st.green("cached".ljust(7))
+                sz = _fmt_bytes(row["size_bytes"])
+            else:
+                icon = st.dot() if st.enabled else "[--]"
+                badge = st.dim("remote".ljust(7))
+                sz = dash
             sha_s = row["sha256_pinned"][:12] if row["sha256_pinned"] else "unpinned"
-            sz = _fmt_bytes(row["size_bytes"]) if row["cached"] else "-"
-            print(f"  {row['name']:<12} {tag:<9} {row['filename']:<28} {sz:>9}  sha={sha_s}  {row['description']}")
+            safe_print(
+                f"  {icon}  {st.bold(row['name'].ljust(name_w))}  {badge}  "
+                f"{sz:>9}   {row['filename'].ljust(fname_w)}  {st.dim(f'sha {sha_s}')}"
+            )
+            desc_pad = "     " if st.enabled else "        "
+            safe_print(f"{desc_pad}{st.dim(row['description'])}")
+
+        print()
+        safe_print(
+            f"  {st.dim('Download:')} {st.bold('aniterm weights download <name>')}  {st.sep()}  "
+            f"{st.dim('Clean:')} aniterm weights clean"
+        )
     return 0
 
 

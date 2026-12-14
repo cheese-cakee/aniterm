@@ -450,29 +450,41 @@ def _wt_font_from_settings(settings_path: Path, profile_guid: str | None = None)
 
 
 def _detect_wt_glyph_tier(env) -> tuple[str, str]:
-    """Choose the highest zero-tofu glyph tier for the active Windows Terminal font."""
+    """Choose the highest zero-tofu glyph tier for the active Windows Terminal font.
+
+    Follows Windows Terminal's true layering precedence (`SettingsLoader::FinalizeLayering`):
+    `settings.json profiles.list[*]` > `settings.json profiles.defaults` > JSON fragments.
+    """
     profile_guid = (env.get("WT_PROFILE_ID") or "").strip().lower()
+    is_aniterm_profile = False
     if profile_guid:
         try:
             from aniterm.setup_wt import ANITERM_WT_GUID
-            if profile_guid == ANITERM_WT_GUID.lower():
-                return "full", "Windows Terminal (aniterm profile / Cascadia Mono)"
+            is_aniterm_profile = profile_guid == ANITERM_WT_GUID.lower()
         except Exception:
             pass
 
     settings_path = _find_wt_settings_path(env)
     if settings_path is None:
+        if is_aniterm_profile:
+            return "full", "Windows Terminal (aniterm profile / Cascadia Mono)"
         return "full", "Windows Terminal (Cascadia Mono)"
 
     info = _wt_font_from_settings(settings_path, profile_guid=profile_guid or None)
     if info is None:
+        if is_aniterm_profile:
+            return "full", "Windows Terminal (aniterm profile / Cascadia Mono)"
         return "full", "Windows Terminal (Cascadia Mono)"
 
     face, builtin = info
     if not face:
+        if is_aniterm_profile:
+            return "full", "Windows Terminal (aniterm profile / Cascadia Mono)"
         return "full", "Windows Terminal (default Cascadia Mono)"
     face_l = face.lower()
     if any(kw in face_l for kw in _U16_FONT_KEYWORDS):
+        if is_aniterm_profile:
+            return "full", f"Windows Terminal (aniterm profile / {face})"
         return "full", f"Windows Terminal ({face})"
     if builtin:
         return (

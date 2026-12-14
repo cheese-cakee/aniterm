@@ -1,19 +1,22 @@
 """Interleaved per-frame latency benchmark of the native C/CUDA (and optional PyTorch) playback path.
 
-Usage: aniterm bench [CHECKPOINT] [--net v3.2] [--out runs/NAME] [--frames N] [--warmup N] [--rounds R] [--grid COLSxROWS]
+Usage: aniterm bench [CHECKPOINT] [--net v3.2] [--out runs/NAME] [--frames N] [--warmup N] [--rounds R] [--grid COLSxROWS] [--json]
 """
 
 import argparse
 import importlib.util
 import inspect
 import json
+import locale
+import os
 import platform
+import re
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from aniterm._constants import DEFAULT_PRESET
+from aniterm._constants import ASSETS, DEFAULT_PRESET
 
 GPU_FIELDS = (
     "name",
@@ -186,7 +189,7 @@ def _generate_procedural_frames(height, width, count):
     return _FrameBatch([generate_demo_frame(i, height, width) for i in range(count)], height, width)
 
 
-def load_bench_frames(cols, rows, count, *, allow_torch=True):
+def load_bench_frames(cols, rows, count, *, allow_torch=True, quiet=False):
     """Load held-out Sol Levante frames (or zero-NumPy procedural frames when dataset/torch/cv2 is absent)."""
     from aniterm.glyphs import CELL_H, CELL_W
 
@@ -195,20 +198,22 @@ def load_bench_frames(cols, rows, count, *, allow_torch=True):
         allow_torch and _has_module("torch") and _has_module("numpy")
     )
     if not can_try_dataset:
-        print(
-            "[aniterm] benchmarking on procedural anime frames (zero PyTorch/NumPy path).",
-            file=sys.stderr,
-        )
+        if not quiet:
+            print(
+                "[aniterm] benchmarking on procedural anime frames (zero PyTorch/NumPy path).",
+                file=sys.stderr,
+            )
         return _generate_procedural_frames(height, width, count)
 
     try:
         raw = load_frames()
         _, held_out = split(raw)
     except (FileNotFoundError, ImportError):
-        print(
-            "[aniterm] local Sol Levante dataset not found; benchmarking on procedural anime frames.",
-            file=sys.stderr,
-        )
+        if not quiet:
+            print(
+                "[aniterm] local Sol Levante dataset not found; benchmarking on procedural anime frames.",
+                file=sys.stderr,
+            )
         return _generate_procedural_frames(height, width, count)
 
     import numpy as np
@@ -427,6 +432,433 @@ def _to_numpy_frames(frames, height, width):
     return np.stack(arrs)
 
 
+_STAGE_SPECS = (
+    ("native_cuda", "Native CUDA", "renderer"),
+    ("native_cpu", "Native CPU", "renderer"),
+    ("graph_fp16", "Graph fp16", "renderer"),
+    ("graph_fp16_compile", "Graph fp16 (cmp)", "renderer"),
+    ("net_fp32", "Net fp32", "renderer"),
+    ("exact_frame", "Exact frame", "renderer"),
+    ("c_diff_writer", "C diff writer", "diff"),
+    ("c_diff_bytes", "C diff bytes", "diff"),
+    ("py_diff_oracle", "Python oracle", "oracle"),
+)
+
+_NUM_RE = re.compile(r"[-+]?\d+(?:\.\d+)?")
+_FRAMES_RE = re.compile(
+    r"(\d+)\s+timed\s+across\s+(\d+)\s+interleaved\s+rounds\s+after\s+(\d+)\s+warmup"
+)
+_FILENAME_TO_PRESET = {entry[0]: name for name, entry in ASSETS.items()}
+
+
+def _supports_unicode(stream=None, env=None) -> bool:
+    """Return True if locale and stream encoding can render Unicode box/status characters cleanly."""
+    e = os.environ if env is None else env
+    lc_all = e.get("LC_ALL", "").strip()
+    if lc_all:
+        if lc_all.upper() in ("C", "POSIX"):
+            return False
+    else:
+        for var in ("LC_CTYPE", "LANG"):
+            val = e.get(var, "").strip()
+            if val:
+                if val.upper() in ("C", "POSIX"):
+                    return False
+                break
+    target = sys.stdout if stream is None else stream
+    enc = getattr(target, "encoding", None) or locale.getpreferredencoding(False) or "ascii"
+    try:
+        "─·×–→°✓✗".encode(enc)
+        return True
+    except (UnicodeEncodeError, LookupError):
+        return False
+
+
+def _maroon_prefix_safe(env=None) -> str:
+    """Resolve aniterm maroon SGR prefix using ui.py helpers (24-bit -> 256-color -> ANSI 31)."""
+    from aniterm import ui
+
+    fn = getattr(ui, "_maroon_prefix", None)
+    if callable(fn):
+        return fn(env)
+    if ui.supports_truecolor(env):
+        r, g, b = ui.WORDMARK_MAROON_RGB
+        return f"\x1b[38;2;{r};{g};{b}m"
+    if ui.supports_256color(env):
+        return "\x1b[38;5;124m"
+    return "\x1b[31m"
+
+
+def _parse_metric_number(raw):
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s or "n/a" in s.lower() or "not supported" in s.lower():
+        return None
+    m = _NUM_RE.search(s)
+    return float(m.group(0)) if m else None
+
+
+def _model_label(results):
+    ckpt = results.get("checkpoint")
+    if ckpt:
+        fname = Path(str(ckpt)).name
+        if fname in _FILENAME_TO_PRESET:
+            return _FILENAME_TO_PRESET[fname]
+    ver = results.get("net_version")
+    return f"v{ver}" if ver is not None else "unknown"
+
+
+def _fmt_ms(val):
+    return f"{float(val):.2f} ms"
+
+
+def _fmt_iqr(iqr, dash):
+    if isinstance(iqr, (list, tuple)) and len(iqr) == 2:
+        return f"{float(iqr[0]):.2f}{dash}{float(iqr[1]):.2f} ms"
+    return "-"
+
+
+def _fmt_fps(med_ms, empty):
+    if med_ms is None or med_ms <= 0:
+        return empty
+    fps = 1000.0 / float(med_ms)
+    if fps >= 100.0:
+        return f"{fps:,.0f} fps"
+    if fps >= 10.0:
+        return f"{fps:.1f} fps"
+    return f"{fps:.2f} fps"
+
+
+def _fmt_rate(kind, med_ms, oracle_med_ms, mul, empty):
+    if med_ms is None or med_ms <= 0:
+        return empty
+    if kind == "diff" and oracle_med_ms is not None and oracle_med_ms > 0:
+        ratio = float(oracle_med_ms) / float(med_ms)
+        if ratio >= 10.0:
+            return f"{ratio:.0f}{mul} vs Py"
+        return f"{ratio:.1f}{mul} vs Py"
+    return _fmt_fps(med_ms, empty)
+
+
+def _format_telemetry_delta(env_before, env_after, sep, arrow, deg):
+    tb = (env_before or {}).get("gpu_telemetry") or {}
+    ta = (env_after or {}).get("gpu_telemetry") or {}
+    parts = []
+
+    t0 = _parse_metric_number(tb.get("temperature.gpu"))
+    t1 = _parse_metric_number(ta.get("temperature.gpu"))
+    if t0 is not None and t1 is not None:
+        parts.append(f"{t0:.0f}{deg}C {arrow} {t1:.0f}{deg}C")
+    elif t1 is not None or t0 is not None:
+        t = t1 if t1 is not None else t0
+        parts.append(f"{t:.0f}{deg}C")
+
+    p0 = _parse_metric_number(tb.get("power.draw"))
+    p1 = _parse_metric_number(ta.get("power.draw"))
+    if p0 is not None and p1 is not None:
+        parts.append(f"{p0:.1f}W {arrow} {p1:.1f}W")
+    elif p1 is not None or p0 is not None:
+        p = p1 if p1 is not None else p0
+        parts.append(f"{p:.1f}W")
+
+    c0 = _parse_metric_number(tb.get("clocks.current.sm"))
+    c1 = _parse_metric_number(ta.get("clocks.current.sm"))
+    if c0 is not None and c1 is not None:
+        if int(round(c0)) == int(round(c1)):
+            parts.append(f"{c1:.0f} MHz")
+        else:
+            parts.append(f"{c0:.0f} {arrow} {c1:.0f} MHz")
+    elif c1 is not None or c0 is not None:
+        c = c1 if c1 is not None else c0
+        parts.append(f"{c:.0f} MHz")
+
+    if not parts:
+        return ""
+    return f"GPU {sep.join(parts)}"
+
+
+def format_bench_report(
+    results,
+    *,
+    color_mode="auto",
+    stream=None,
+    env=None,
+    out_path=None,
+    profile_path=None,
+    frame_source=None,
+):
+    """Render a compact, maroon-accented human benchmark report (TTY/NO_COLOR/LC_ALL=C safe)."""
+    from aniterm.ui import Style, use_color
+
+    target = sys.stdout if stream is None else stream
+    color_on = use_color(color_mode, target)
+    st = Style(color_on)
+    unicode_ok = _supports_unicode(target, env=env)
+
+    rule_ch = "─" if unicode_ok else "-"
+    sep = " · " if unicode_ok else " | "
+    title_sep = " · " if unicode_ok else " - "
+    mul = "×" if unicode_ok else "x"
+    dash = "–" if unicode_ok else "-"
+    arrow = "→" if unicode_ok else "->"
+    deg = "°" if unicode_ok else ""
+    empty = "—" if unicode_ok else "-"
+
+    maroon_pfx = _maroon_prefix_safe(env) if color_on else ""
+
+    def maroon_bold(text):
+        if not color_on:
+            return str(text)
+        if maroon_pfx == "\x1b[31m":
+            return f"\x1b[31m{text}\x1b[0m"
+        return f"{maroon_pfx}\x1b[1m{text}\x1b[0m"
+
+    def pad_right(raw, width, styler=None):
+        pad = " " * max(0, width - len(raw))
+        return pad + (styler(raw) if styler else raw)
+
+    def pad_left(raw, width, styler=None):
+        pad = " " * max(0, width - len(raw))
+        return (styler(raw) if styler else raw) + pad
+
+    env_before = results.get("environment") or {}
+    env_after = results.get("environment_after") or {}
+    native_cuda = env_before.get("native_cuda") or {}
+    native_backends = list(results.get("native_backends") or [])
+    model_lbl = _model_label(results)
+
+    # Gather stage rows in canonical order (plus any unexpected extra stages containing median/iqr/p99).
+    seen_keys = set()
+    rows_data = []
+    oracle_stats = results.get("py_diff_oracle")
+    oracle_med = oracle_stats.get("median") if isinstance(oracle_stats, dict) else None
+
+    for key, label, kind in _STAGE_SPECS:
+        val = results.get(key)
+        if isinstance(val, dict) and "median" in val:
+            seen_keys.add(key)
+            med = val.get("median")
+            rows_data.append((
+                key,
+                label,
+                kind,
+                _fmt_ms(med),
+                _fmt_iqr(val.get("iqr"), dash),
+                _fmt_ms(val.get("p99", med)),
+                _fmt_rate(kind, med, oracle_med, mul, empty),
+                med,
+            ))
+
+    for key, val in results.items():
+        if key in seen_keys or not isinstance(val, dict):
+            continue
+        if "median" in val and "iqr" in val and "p99" in val:
+            med = val.get("median")
+            rows_data.append((
+                key,
+                key.replace("_", " "),
+                "renderer",
+                _fmt_ms(med),
+                _fmt_iqr(val.get("iqr"), dash),
+                _fmt_ms(val.get("p99", med)),
+                _fmt_fps(med, empty),
+                med,
+            ))
+
+    # Compute crisp aligned column widths and align right edge flush with the rule.
+    stage_w = max([16] + [len(r[1]) for r in rows_data])
+    med_w = max([9] + [len(r[3]) for r in rows_data])
+    iqr_w = max([14] + [len(r[4]) for r in rows_data])
+    p99_w = max([9] + [len(r[5]) for r in rows_data])
+    rate_w = max([11] + [len(r[6]) for r in rows_data])
+    min_rule_w = 72
+    table_w = stage_w + 2 + med_w + 2 + iqr_w + 2 + p99_w + 2 + rate_w
+    if table_w < min_rule_w:
+        extra = min_rule_w - table_w
+        add_stage = extra // 2
+        add_rate = extra - add_stage
+        stage_w += add_stage
+        rate_w += add_rate
+        table_w = min_rule_w
+    rule_w = table_w
+    rule = st.dim(rule_ch * rule_w)
+
+    lines = []
+
+    # 1. Header block
+    lines.append(f"  {maroon_bold('aniterm bench')}{st.dim(title_sep)}{st.bold(model_lbl)}")
+    lines.append(f"  {rule}")
+
+    gpu_name = env_before.get("gpu") or native_cuda.get("name") or ""
+    if gpu_name:
+        gpu_meta = []
+        sm = native_cuda.get("sm") or ""
+        if sm:
+            gpu_meta.append(f"{sm} Tensor Cores" if native_cuda.get("has_tc") else sm)
+        vram_bytes = int(native_cuda.get("vram_bytes") or 0)
+        if vram_bytes > 0:
+            gpu_meta.append(f"{vram_bytes / (1024 ** 3):.1f} GiB")
+        gpu_detail = f" ({sep.join(gpu_meta)})" if gpu_meta else ""
+        lines.append(f"  {st.dim('GPU     ')} {st.bold(gpu_name)}{st.dim(gpu_detail)}")
+    else:
+        cpu_str = env_before.get("cpu") or platform.machine() or "CPU"
+        py_str = env_before.get("python") or platform.python_version()
+        lines.append(f"  {st.dim('Hardware')} {st.bold(cpu_str)} {st.dim(f'(Python {py_str})')}")
+
+    # Engine status line
+    torch_ver = env_before.get("torch")
+    cuda_ver = env_before.get("cuda")
+    driver_ver = env_before.get("driver")
+    engine_parts = []
+    if "native_cuda" in native_backends and "native_cpu" in native_backends:
+        engine_parts.append("Native CUDA + CPU (zero PyTorch)" if not torch_ver else f"Native CUDA + CPU + PyTorch {torch_ver}")
+    elif "native_cuda" in native_backends:
+        engine_parts.append("Native CUDA (zero PyTorch)" if not torch_ver else f"Native CUDA + PyTorch {torch_ver}")
+    elif "native_cpu" in native_backends:
+        engine_parts.append("Native CPU (zero PyTorch)" if not torch_ver else f"Native CPU + PyTorch {torch_ver}")
+    elif torch_ver:
+        engine_parts.append(f"PyTorch {torch_ver}")
+    else:
+        engine_parts.append("Native")
+    if cuda_ver:
+        engine_parts.append(f"CUDA {cuda_ver}")
+    if driver_ver:
+        engine_parts.append(f"driver {driver_ver}")
+    lines.append(f"  {st.dim('Engine  ')} {engine_parts[0]}" + (st.dim(sep + sep.join(engine_parts[1:])) if len(engine_parts) > 1 else ""))
+
+    # Model line
+    n_glyphs = results.get("n_glyphs")
+    net_w = results.get("net_width")
+    net_d = results.get("net_depth")
+    model_meta = []
+    if n_glyphs:
+        model_meta.append(f"{n_glyphs} glyphs")
+    if net_w and net_d:
+        model_meta.append(f"w{net_w} d{net_d}")
+    ckpt = results.get("checkpoint")
+    if ckpt and Path(str(ckpt)).name not in _FILENAME_TO_PRESET:
+        model_meta.append(Path(str(ckpt)).name)
+    model_str = f"{model_lbl} ({sep.join(model_meta)})" if model_meta else model_lbl
+    lines.append(f"  {st.dim('Model   ')} {model_str}")
+
+    # Grid & frame sample line
+    grid_raw = str(results.get("grid") or "")
+    grid_disp = grid_raw.replace("x", mul) if grid_raw else "?"
+    px_raw = str(results.get("pixels") or "")
+    px_disp = px_raw.replace("x", mul) if px_raw else ""
+    grid_parts = [f"{grid_disp} ({px_disp} px)" if px_disp else grid_disp]
+    frames_raw = str(results.get("frames") or "")
+    fm = _FRAMES_RE.match(frames_raw)
+    if fm:
+        n_f, n_r, n_w = fm.groups()
+        grid_parts.append(f"{n_f} frames")
+        grid_parts.append(f"{n_r} rounds")
+        grid_parts.append(f"{n_w} warmup")
+    elif frames_raw:
+        grid_parts.append(frames_raw)
+    if frame_source:
+        grid_parts.append(frame_source)
+    lines.append(f"  {st.dim('Grid    ')} {grid_parts[0]}" + (st.dim(sep + sep.join(grid_parts[1:])) if len(grid_parts) > 1 else ""))
+
+    # Non-default diff options line (only when customized)
+    diff_opts = []
+    if results.get("tolerance", 0):
+        diff_opts.append(f"tolerance={results['tolerance']}")
+    if results.get("perceptual"):
+        diff_opts.append("perceptual")
+    if results.get("use_rep") is False:
+        diff_opts.append("no-rep")
+    if diff_opts:
+        lines.append(f"  {st.dim('Diff    ')} {sep.join(diff_opts)}")
+
+    # 2. Timing table
+    lines.append("")
+    hdr = (
+        f"  {pad_left('Stage', stage_w, st.bold)}"
+        f"  {pad_right('median', med_w, st.bold)}"
+        f"  {pad_right('IQR', iqr_w, st.bold)}"
+        f"  {pad_right('p99', p99_w, st.bold)}"
+        f"  {pad_right('rate', rate_w, st.bold)}"
+    )
+    lines.append(hdr)
+    lines.append(f"  {rule}")
+
+    primary_key = rows_data[0][0] if rows_data else None
+    for key, label, kind, med_s, iqr_s, p99_s, rate_s, med_val in rows_data:
+        if kind == "oracle":
+            row = (
+                f"  {pad_left(label, stage_w, st.dim)}"
+                f"  {pad_right(med_s, med_w, st.dim)}"
+                f"  {pad_right(iqr_s, iqr_w, st.dim)}"
+                f"  {pad_right(p99_s, p99_w, st.dim)}"
+                f"  {pad_right(rate_s, rate_w, st.dim)}"
+            )
+        elif key == primary_key and kind == "renderer":
+            rate_style = st.green if (med_val and (1000.0 / med_val) >= 60.0) else st.bold
+            row = (
+                f"  {pad_left(label, stage_w, st.bold)}"
+                f"  {pad_right(med_s, med_w, st.bold)}"
+                f"  {pad_right(iqr_s, iqr_w, st.dim)}"
+                f"  {pad_right(p99_s, p99_w, st.dim)}"
+                f"  {pad_right(rate_s, rate_w, rate_style)}"
+            )
+        elif kind == "diff":
+            row = (
+                f"  {pad_left(label, stage_w)}"
+                f"  {pad_right(med_s, med_w)}"
+                f"  {pad_right(iqr_s, iqr_w, st.dim)}"
+                f"  {pad_right(p99_s, p99_w, st.dim)}"
+                f"  {pad_right(rate_s, rate_w, st.cyan)}"
+            )
+        else:
+            rate_style = st.green if (med_val and (1000.0 / med_val) >= 60.0) else None
+            row = (
+                f"  {pad_left(label, stage_w)}"
+                f"  {pad_right(med_s, med_w)}"
+                f"  {pad_right(iqr_s, iqr_w, st.dim)}"
+                f"  {pad_right(p99_s, p99_w, st.dim)}"
+                f"  {pad_right(rate_s, rate_w, rate_style)}"
+            )
+        lines.append(row)
+
+    lines.append(f"  {rule}")
+
+    # 3. Summary footer (parity + GPU telemetry delta + saved path)
+    footer_parts = []
+    parity = results.get("parity") or {}
+    if "c_vs_py_diff_exact" in parity:
+        if parity["c_vs_py_diff_exact"]:
+            ok_icon = st.green("✓") if (color_on and unicode_ok) else ("✓" if unicode_ok else "[OK]")
+            footer_parts.append(f"{ok_icon} C vs Python diff exact")
+        else:
+            fail_icon = st.red("✗") if (color_on and unicode_ok) else ("✗" if unicode_ok else "[FAIL]")
+            footer_parts.append(f"{fail_icon} C vs Python diff MISMATCH")
+    elif "skipped" in parity:
+        warn_icon = st.yellow("!") if color_on else "[!]"
+        footer_parts.append(f"{warn_icon} Parity skipped ({parity['skipped']})")
+
+    if "graph_fp16_vs_net_fp32_mae" in parity:
+        mae = parity["graph_fp16_vs_net_fp32_mae"]
+        mx = parity.get("graph_fp16_vs_net_fp32_max", 0)
+        footer_parts.append(st.dim(f"fp16 vs fp32 MAE {mae:.4f} (max {mx})"))
+
+    telemetry_str = _format_telemetry_delta(env_before, env_after, sep, arrow, deg)
+    if telemetry_str:
+        footer_parts.append(st.dim(telemetry_str))
+
+    if footer_parts:
+        lines.append("  " + st.dim(sep).join(footer_parts))
+
+    if out_path is not None:
+        saved = str(out_path)
+        if profile_path is not None:
+            saved = f"{saved} (+ {Path(profile_path).name})"
+        lines.append(f"  {st.dim('Saved   ')} {saved}")
+
+    return "\n".join(lines)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="aniterm bench", description=__doc__)
     parser.add_argument("checkpoint", nargs="?", default=None, help="Optional checkpoint path or preset")
@@ -446,6 +878,10 @@ def main(argv=None):
     parser.add_argument("--compile", action="store_true",
                         help="(legacy PyTorch option) also benchmark torch.compile GraphRenderer")
     parser.add_argument("--oracle-frames", type=int, default=30, help="max timed frames for Python to_ansi_diff oracle")
+    parser.add_argument("--json", dest="as_json", action="store_true",
+                        help="print raw machine-readable JSON to stdout")
+    parser.add_argument("--color", choices=("auto", "always", "never"), default="auto",
+                        help="CLI colour mode (default: auto)")
     args = parser.parse_args(argv)
 
     from aniterm.ansi import DiffWriter, c_encoder_available, tables_for_net, to_ansi_diff, to_ansi_diff_bytes
@@ -505,7 +941,8 @@ def main(argv=None):
         if callable(getattr(r_nat, "staging_buffer", None)):
             r_nat.staging_buffer((height, width, 3))
 
-    frames = load_bench_frames(cols, rows, args.frames + args.warmup, allow_torch=use_torch)
+    frames = load_bench_frames(cols, rows, args.frames + args.warmup, allow_torch=use_torch, quiet=True)
+    frame_source = "procedural" if isinstance(frames, _FrameBatch) else "Sol Levante"
     warmup_frames, timed_frames = frames[:args.warmup], frames[args.warmup:]
 
     primary_native = native_renderers.get("native_cuda") or native_renderers.get("native_cpu")
@@ -718,14 +1155,32 @@ def main(argv=None):
                     prof_renderer(frame)
             table = prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=15)
 
+        saved_json = None
+        saved_profile = None
         if args.out is not None:
             args.out.mkdir(parents=True, exist_ok=True)
-            (args.out / "bench.json").write_text(json.dumps(results, indent=2))
+            saved_json = args.out / "bench.json"
+            saved_json.write_text(json.dumps(results, indent=2))
             if table:
-                (args.out / "profile.txt").write_text(table)
-        print(json.dumps(results, indent=2))
-        if table:
-            print(table)
+                saved_profile = args.out / "profile.txt"
+                saved_profile.write_text(table)
+        if args.as_json:
+            print(json.dumps(results, indent=2))
+        else:
+            from aniterm.ui import safe_print
+
+            report = format_bench_report(
+                results,
+                color_mode=args.color,
+                stream=sys.stdout,
+                out_path=saved_json,
+                profile_path=saved_profile,
+                frame_source=frame_source,
+            )
+            safe_print(report)
+            if table:
+                print()
+                safe_print(table)
     finally:
         for r_nat in native_renderers.values():
             close_fn = getattr(r_nat, "close", None)

@@ -178,14 +178,22 @@ def test_exec_payload_roundtrip_env_forwarding_and_cleanup(tmp_path):
 
 
 def test_verify_spawned_cinema_window_catches_wt_profile_fallback(monkeypatch):
-    monkeypatch.setattr("shutil.get_terminal_size", lambda fb=(80, 24): os.terminal_size((110, 30)))
+    monkeypatch.setattr("shutil.get_terminal_size", lambda fallback=(80, 24): os.terminal_size((110, 30)))
     monkeypatch.setattr("aniterm.glyphs.detect_glyph_tier", lambda env=None: ("sextants", "SF Mono"))
     monkeypatch.setenv("WT_PROFILE_ID", "{11111111-1111-1111-1111-111111111111}")
 
     msg = cinema._verify_spawned_cinema_window("wt", expect_u16=True)
     assert msg is not None and ANITERM_WT_GUID in msg and "state.json" in msg
 
-    monkeypatch.setattr("shutil.get_terminal_size", lambda fb=(80, 24): os.terminal_size((288, 81)))
+    # Even when cols/rows/tier look acceptable (e.g. 190x48 default PowerShell profile),
+    # a mismatched WT_PROFILE_ID MUST still be caught so WT never silently plays in PowerShell.
+    monkeypatch.setattr("shutil.get_terminal_size", lambda fallback=(80, 24): os.terminal_size((190, 48)))
+    monkeypatch.setattr("aniterm.glyphs.detect_glyph_tier", lambda env=None: ("full", "Cascadia Mono"))
+    monkeypatch.setenv("WT_PROFILE_ID", "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}")
+    msg_ps = cinema._verify_spawned_cinema_window("wt", expect_u16=True)
+    assert msg_ps is not None and ANITERM_WT_GUID in msg_ps
+
+    monkeypatch.setattr("shutil.get_terminal_size", lambda fallback=(80, 24): os.terminal_size((288, 81)))
     monkeypatch.setattr("aniterm.glyphs.detect_glyph_tier", lambda env=None: ("full", "Cascadia Mono"))
     monkeypatch.setenv("WT_PROFILE_ID", ANITERM_WT_GUID)
     assert cinema._verify_spawned_cinema_window("wt", expect_u16=True) is None
@@ -283,3 +291,159 @@ def test_launch_in_cinema_window_forwards_env_and_scrubs_parent_term(monkeypatch
     assert "TERM_PROGRAM" not in captured["env"]
     assert "ANITERM_GLYPHS" not in captured["env"]
     assert "COLUMNS" not in captured["env"]
+
+
+def test_ensure_wt_cinema_profile_overrides_profiles_defaults_safely(monkeypatch, tmp_path):
+    """When WT `profiles.defaults` sets font/size/opacity/acrylic/padding, upsert explicit `profiles.list` overrides."""
+    from aniterm.glyphs import detect_glyph_tier
+
+    frag_path = tmp_path / "Fragments" / "aniterm" / "profile.json"
+    settings_path = (
+        tmp_path
+        / "Packages"
+        / "Microsoft.WindowsTerminal_8wekyb3d8bbwe"
+        / "LocalState"
+        / "settings.json"
+    )
+    settings_path.parent.mkdir(parents=True)
+    orig_settings = {
+        "defaultProfile": "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}",
+        "profiles": {
+            "defaults": {
+                "colorScheme": "Catppuccin Mocha",
+                "font": {
+                    "builtinGlyphs": True,
+                    "cellHeight": "1.2",
+                    "face": "SF Mono, JetBrainsMono Nerd Font Mono",
+                    "size": 10,
+                    "weight": "bold",
+                },
+                "opacity": 50,
+                "padding": "8",
+                "useAcrylic": True,
+                "backgroundImage": "C:\\wall.png",
+            },
+            "list": [
+                {
+                    "guid": "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}",
+                    "name": "Windows PowerShell",
+                    "commandline": "powershell.exe",
+                },
+                {
+                    "guid": ANITERM_WT_GUID,
+                    "hidden": False,
+                    "name": "aniterm",
+                    "source": "aniterm",
+                },
+            ],
+        },
+        "schemes": [{"name": "Catppuccin Mocha", "background": "#1E1E2E"}],
+    }
+    orig_bytes = (json.dumps(orig_settings, indent=4) + "\n").encode("utf-8")
+    settings_path.write_bytes(orig_bytes)
+
+    # Pre-install an already matching fragment to prove settings.json STILL gets synced!
+    frag_path.parent.mkdir(parents=True)
+    frag_path.write_text(json.dumps(build_wt_fragment(vq1024=False, distro="Ubuntu", font_size=6)), encoding="utf-8")
+
+    monkeypatch.setattr("aniterm.setup_wt.detect_wt_fragment_path", lambda: frag_path)
+    monkeypatch.setattr("aniterm.glyphs._find_all_wt_settings_paths", lambda env: [settings_path])
+
+    # Before sync: WT defaults clobber the fragment stub -> sextants (zero tofu)
+    wt_env = {"WT_SESSION": "sess-1", "WT_PROFILE_ID": ANITERM_WT_GUID, "LOCALAPPDATA": str(tmp_path)}
+    tier_before, _ = detect_glyph_tier(wt_env)
+    assert tier_before == "sextants"
+
+    wrote, p = cinema._ensure_wt_cinema_profile({"WSL_DISTRO_NAME": "Ubuntu"}, vq1024=False)
+    assert wrote is True and p == frag_path
+
+    # One-time backup preserves exact pre-edit bytes
+    bak = settings_path.with_name("settings.json.aniterm.bak")
+    assert bak.is_file() and bak.read_bytes() == orig_bytes
+
+    # Other settings and profiles are untouched; ONLY our GUID entry gained explicit Cinema overrides
+    updated = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert updated["defaultProfile"] == orig_settings["defaultProfile"]
+    assert updated["profiles"]["defaults"] == orig_settings["profiles"]["defaults"]
+    assert updated["schemes"] == orig_settings["schemes"]
+    assert updated["profiles"]["list"][0] == orig_settings["profiles"]["list"][0]
+
+    prof = updated["profiles"]["list"][1]
+    assert prof["guid"] == ANITERM_WT_GUID
+    assert prof["source"] == "aniterm"
+    assert prof["hidden"] is False
+    assert prof["commandline"] == "wsl.exe -d Ubuntu"
+    assert prof["font"]["face"] == "Cascadia Mono"
+    assert prof["font"]["size"] == 6
+    assert prof["font"]["cellWidth"] == "0.6"
+    assert prof["font"]["cellHeight"] == "1.2"
+    assert prof["font"]["builtinGlyphs"] is True
+    assert prof["font"]["weight"] == "normal"
+    assert prof["background"] == "#000000"
+    assert prof["opacity"] == 100
+    assert prof["useAcrylic"] is False
+    assert prof["padding"] == "0"
+    assert prof["scrollbarState"] == "hidden"
+    assert prof["backgroundImage"] is None
+
+    # After sync: detect_glyph_tier sees explicit Cascadia Mono in profiles.list -> full (739)
+    tier_after, _ = detect_glyph_tier(wt_env)
+    assert tier_after == "full"
+
+    # Second call is a strict no-op (idempotent)
+    wrote_again, _ = cinema._ensure_wt_cinema_profile({"WSL_DISTRO_NAME": "Ubuntu"}, vq1024=False)
+    assert wrote_again is False
+    assert bak.read_bytes() == orig_bytes
+
+
+def test_sync_wt_settings_handles_jsonc_legacy_keys_and_malformed_safely(monkeypatch, tmp_path):
+    """JSONC settings upsert our GUID cleanly, strip legacy flat keys, and never corrupt invalid JSON."""
+    frag_path = tmp_path / "Fragments" / "aniterm" / "profile.json"
+    s_jsonc = tmp_path / "jsonc" / "settings.json"
+    s_bad = tmp_path / "bad" / "settings.json"
+    s_jsonc.parent.mkdir(parents=True)
+    s_bad.parent.mkdir(parents=True)
+
+    s_jsonc.write_text(
+        """{
+            // User JSONC comment
+            "profiles": {
+                "defaults": {
+                    "fontFace": "Consolas",
+                    "fontSize": 12,
+                },
+                "list": [
+                    {
+                        "guid": "%s",
+                        "name": "aniterm",
+                        "fontFace": "Cascadia Mono, Aniterm VQ1024",
+                        "fontSize": 11,
+                        "acrylicOpacity": 0.5,
+                        "hidden": true,
+                    },
+                ],
+            },
+        }""" % ANITERM_WT_GUID,
+        encoding="utf-8",
+    )
+    bad_raw = b"{ this is not valid json at all !!!"
+    s_bad.write_bytes(bad_raw)
+
+    monkeypatch.setattr("aniterm.setup_wt.detect_wt_fragment_path", lambda: frag_path)
+    monkeypatch.setattr("aniterm.glyphs._find_all_wt_settings_paths", lambda env: [s_jsonc, s_bad])
+
+    wrote, _ = cinema._ensure_wt_cinema_profile({"WSL_DISTRO_NAME": "Ubuntu"}, vq1024=False)
+    assert wrote is True
+
+    # Malformed file untouched (0 bytes changed, no backup created)
+    assert s_bad.read_bytes() == bad_raw
+    assert not s_bad.with_name("settings.json.aniterm.bak").exists()
+
+    # JSONC file synced cleanly, preserving VQ1024 fallback and removing legacy flat keys
+    synced = json.loads(s_jsonc.read_text(encoding="utf-8"))
+    prof = synced["profiles"]["list"][0]
+    assert prof["hidden"] is False
+    assert prof["font"]["face"] == "Cascadia Mono, Aniterm VQ1024"
+    assert prof["font"]["size"] == 6
+    for legacy in ("fontFace", "fontSize", "fontWeight", "acrylicOpacity"):
+        assert legacy not in prof

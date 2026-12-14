@@ -435,6 +435,45 @@ def _find_ytdlp_cmd():
     return None
 
 
+def _build_ytdlp_format_selector(max_height=1080, *, live=False):
+    """Build a valid yt-dlp format selector capped at `max_height` on the short edge.
+
+    Uses yt-dlp's numeric `aspect_ratio` field because `YoutubeDL._build_format_filter`
+    rejects field-to-field comparisons like `width>=height` with `SyntaxError`.
+    """
+    mh = max(1, int(max_height))
+    if live:
+        return f"b[height<={mh}][aspect_ratio>=1]/b[width<={mh}][aspect_ratio<1]/b[height<={mh}]/b"
+    return (
+        f"bv*[height<={mh}][aspect_ratio>=1]+ba/"
+        f"bv*[width<={mh}][aspect_ratio<1]+ba/"
+        f"bv*[height<={mh}]+ba/b[height<={mh}]/b"
+    )
+
+
+def _summarize_ytdlp_error(stderr, stdout="", max_chars=400):
+    """Extract a readable yt-dlp error summary while preserving the final error/exception lines."""
+    raw = (stderr or stdout or "").strip()
+    if not raw:
+        return "no error output"
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if "Traceback (most recent call last):" in raw and len(lines) > 1:
+        exc_line = lines[-1]
+        if len(raw) <= max_chars:
+            return f"{exc_line}\n{raw}"
+        tail = raw[-max_chars:].lstrip()
+        return f"{exc_line}\n... {tail}"
+    error_lines = [ln for ln in lines if ln.startswith("ERROR:")]
+    if error_lines:
+        joined = "\n".join(error_lines)
+        if len(joined) <= max_chars:
+            return joined
+        return f"... {joined[-max_chars:].lstrip()}"
+    if len(raw) <= max_chars:
+        return raw
+    return f"... {raw[-max_chars:].lstrip()}"
+
+
 def _resolve_ytdlp_live(url, *, max_height=1080, cookies_from_browser=None, headers=None, quiet=False):
     """Resolve a live webpage URL (YouTube Live / Twitch) to a direct stream URL via `yt-dlp -g`."""
     ytdlp_cmd = _find_ytdlp_cmd()
@@ -443,10 +482,10 @@ def _resolve_ytdlp_live(url, *, max_height=1080, cookies_from_browser=None, head
             "Live URL playback requires `yt-dlp`.\n"
             "  Install with: pip install yt-dlp   (or: uv tool install yt-dlp)"
         )
+    mh = max(1, int(max_height))
     if not quiet:
-        print(f"[aniterm] resolving <= {int(max_height)}p live stream via yt-dlp ...", file=sys.stderr)
-    mh = int(max_height)
-    fmt = f"b[height<={mh}][width>=height]/b[width<={mh}][height>width]/b[height<={mh}]/b"
+        print(f"[aniterm] resolving <= {mh}p live stream via yt-dlp ...", file=sys.stderr)
+    fmt = _build_ytdlp_format_selector(mh, live=True)
     cmd = [*ytdlp_cmd, "--no-playlist", "--no-warnings", "-f", fmt, "--print", "title", "--get-url"]
     if cookies_from_browser:
         cmd += ["--cookies-from-browser", str(cookies_from_browser)]
@@ -458,8 +497,8 @@ def _resolve_ytdlp_live(url, *, max_height=1080, cookies_from_browser=None, head
     cmd.append(str(url))
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()
-        raise RuntimeError(f"yt-dlp live resolve failed for {url}: {err[:400]}")
+        summary = _summarize_ytdlp_error(proc.stderr, proc.stdout)
+        raise RuntimeError(f"yt-dlp live resolve failed for {url}: {summary}")
     lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
     if not lines:
         raise RuntimeError(f"yt-dlp returned no live stream URL for {url}")
@@ -524,12 +563,8 @@ def _resolve_ytdlp_cached(
         note = "" if js_rt else " (tip: install deno/node if YouTube rejects formats)"
         print(f"[aniterm] fetching <= {int(max_height)}p media via yt-dlp{note} ...", file=sys.stderr)
 
-    mh = int(max_height)
-    fmt = (
-        f"bv*[height<={mh}][width>=height]+ba/"
-        f"bv*[width<={mh}][height>width]+ba/"
-        f"bv*[height<={mh}]+ba/b[height<={mh}]/b"
-    )
+    mh = max(1, int(max_height))
+    fmt = _build_ytdlp_format_selector(mh, live=False)
     with tempfile.TemporaryDirectory(dir=cdir, prefix=".dl-") as tmpdir:
         tmp_root = Path(tmpdir)
         out_tpl = str(tmp_root / f"{key}.%(ext)s")
@@ -554,13 +589,14 @@ def _resolve_ytdlp_cached(
 
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "").strip()
+            raw_err = (proc.stderr or proc.stdout or "").strip()
+            summary = _summarize_ytdlp_error(proc.stderr, proc.stdout)
             hint = ""
-            if "403" in err or "Sign in" in err or "bot" in err.lower():
+            if "403" in raw_err or "Sign in" in raw_err or "bot" in raw_err.lower():
                 hint = "\n  Try passing: --cookies-from-browser chrome   (or firefox/edge)"
             elif not js_rt:
                 hint = "\n  YouTube requires a JS runtime in 2026: install deno (https://deno.land) or Node 20+"
-            raise RuntimeError(f"yt-dlp failed for {url}: {err[:400]}{hint}")
+            raise RuntimeError(f"yt-dlp failed for {url}: {summary}{hint}")
 
         lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
         title = lines[0] if len(lines) >= 2 else ""
