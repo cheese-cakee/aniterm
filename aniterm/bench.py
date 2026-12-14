@@ -607,6 +607,11 @@ def format_bench_report(
 
     maroon_pfx = _maroon_prefix_safe(env) if color_on else ""
 
+    def maroon(text):
+        if not color_on:
+            return str(text)
+        return f"{maroon_pfx}{text}\x1b[0m"
+
     def maroon_bold(text):
         if not color_on:
             return str(text)
@@ -687,7 +692,8 @@ def format_bench_report(
     lines = []
 
     # 1. Header block
-    lines.append(f"  {maroon_bold('aniterm bench')}{st.dim(title_sep)}{st.bold(model_lbl)}")
+    jp_bench = f"  {maroon('ベンチマーク')}" if unicode_ok else ""
+    lines.append(f"  {maroon_bold('aniterm bench')}{st.dim(title_sep)}{st.bold(model_lbl)}{jp_bench}")
     lines.append(f"  {rule}")
 
     gpu_name = env_before.get("gpu") or native_cuda.get("name") or ""

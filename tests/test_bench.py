@@ -162,6 +162,7 @@ def test_format_bench_report_color_tiers_and_no_color(monkeypatch):
     monkeypatch.delenv("NO_COLOR", raising=False)
     rep_tc = bench.format_bench_report(_sample_results(), color_mode="always", stream=tty_stream, env=tc_env)
     assert "\x1b[38;2;176;28;51m" in rep_tc
+    assert "\x1b[38;2;176;28;51mベンチマーク\x1b[0m" in rep_tc
 
     # Visible alignment stays identical after stripping ANSI escapes
     plain_lines = [_strip_ansi(ln) for ln in rep_tc.splitlines()]

@@ -1110,3 +1110,57 @@ def test_pre_cinema_validation_unquoted_posix_spaces_video_exts_and_export_split
     cap_png = capsys.readouterr()
     assert rc_png == 0 and "split A/B" in cap_png.out and cap_png.err == ""
     assert seen_splits == [(".cast", False), (".png", True)]
+
+
+def test_section_header_japanese_maroon_and_ascii_fallback(monkeypatch):
+    """Medium section headers show non-bold maroon Japanese on UTF-8, omit on ASCII, and skip dynamic paths."""
+    from aniterm.ui import SECTION_JP, section_header
+
+    class _FakeStream:
+        def __init__(self, tty=True, encoding="utf-8"):
+            self._tty = tty
+            self.encoding = encoding
+
+        def isatty(self):
+            return self._tty
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("COLORTERM", "truecolor")
+
+    # 1. Color + UTF-8: maroon-red non-bold Japanese beside bold English heading + optional dim subtitle.
+    utf8_tty = _FakeStream(tty=True, encoding="utf-8")
+    hdr = section_header("Watch History", "3 saved", stream=utf8_tty)
+    assert "\x1b[1mWatch History\x1b[0m" in hdr
+    assert "\x1b[38;2;176;28;51m視聴履歴\x1b[0m" in hdr
+    assert "\x1b[90m3 saved\x1b[0m" in hdr
+
+    # 2. All 15 mapped medium headers produce their Japanese label on UTF-8.
+    assert len(SECTION_JP) == 15
+    for eng, jp in SECTION_JP.items():
+        out = section_header(eng, stream=utf8_tty)
+        assert f"\x1b[38;2;176;28;51m{jp}\x1b[0m" in out
+
+    # 3. ASCII stream / LC_ALL=C omits Japanese cleanly (zero mojibake, pure ASCII).
+    ascii_tty = _FakeStream(tty=True, encoding="ascii")
+    hdr_ascii = section_header("Commands", "10", stream=ascii_tty)
+    assert "コマンド" not in hdr_ascii
+    assert hdr_ascii.isascii()
+
+    no_enc_tty = _FakeStream(tty=True, encoding=None)
+    hdr_c = section_header("Usage", stream=no_enc_tty, env={"LC_ALL": "C"})
+    assert "使い方" not in hdr_c and hdr_c.isascii()
+
+    # 4. NO_COLOR + UTF-8 has zero ANSI escapes.
+    monkeypatch.setenv("NO_COLOR", "1")
+    hdr_plain = section_header("Commands", stream=utf8_tty)
+    assert "\x1b[" not in hdr_plain and "Commands" in hdr_plain and "コマンド" in hdr_plain
+
+    # 5. Dynamic path titles not in SECTION_JP stay untouched; explicit jp override works.
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    dyn = section_header("/mnt/c/Videos", "2 videos", stream=utf8_tty)
+    assert "/mnt/c/Videos" in dyn and "2 videos" in dyn
+    assert dyn.count("\x1b[38;2;176;28;51m") == 1  # only the leading ▎ bar
+    assert "コマンド" not in section_header("Commands", jp="", stream=utf8_tty)
+    assert "\x1b[38;2;176;28;51mテスト\x1b[0m" in section_header("Custom", jp="テスト", stream=utf8_tty)

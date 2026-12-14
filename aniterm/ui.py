@@ -212,13 +212,34 @@ def rule(width=56, *, color_mode="auto", stream=None, style=None, env=None):
     return st.dim(ch * max(1, int(width)))
 
 
-def section_header(title, subtitle="", *, color_mode="auto", stream=None, style=None, env=None):
-    """Render a cohesive maroon-accented section header with optional dim subtitle."""
+SECTION_JP: dict[str, str] = {
+    "Usage": "使い方",
+    "Commands": "コマンド",
+    "Examples": "例",
+    "Options": "オプション",
+    "Hub shortcuts": "ショートカット",
+    "Watch History": "視聴履歴",
+    "Runtime & Acceleration": "ランタイム",
+    "Media & Streaming": "メディア",
+    "Terminal & Display": "ターミナル",
+    "Assets & Updates": "アセット",
+    "Other": "その他",
+    "Visual Font & Color Self-Test": "表示テスト",
+    "Cinema Mode Terminal Setup": "シネマ設定",
+    "Fragment Preview": "プレビュー",
+    "Weights & Assets": "モデル",
+}
+
+
+def section_header(title, subtitle="", *, jp=None, color_mode="auto", stream=None, style=None, env=None):
+    """Render a cohesive maroon-accented section header with optional Japanese translation and dim subtitle."""
     st = _resolve_style(color_mode, stream, style, env)
+    jp_text = SECTION_JP.get(title, "") if jp is None else str(jp)
+    jp_part = f"  {st.accent(jp_text)}" if (jp_text and st.unicode) else ""
     sub = f"  {st.dim(subtitle)}" if subtitle else ""
     if not st.enabled:
-        return f"{title}{sub}"
-    return f"{st.bar()} {st.bold(title)}{sub}"
+        return f"{title}{jp_part}{sub}"
+    return f"{st.bar()} {st.bold(title)}{jp_part}{sub}"
 
 
 def kv_row(key, value, *, width=10, indent=2, color_mode="auto", stream=None, style=None, env=None):
