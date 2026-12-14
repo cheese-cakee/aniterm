@@ -3,12 +3,21 @@
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import time
 import tomllib
 from urllib.parse import parse_qs, urlparse
 
 from aniterm._constants import GLYPH_TIER_NAMES, PRESETS
+
+_CACHE_HASH_TITLE_RE = re.compile(r"^[0-9a-f]{16}$", re.IGNORECASE)
+
+
+def _is_placeholder_title(title) -> bool:
+    """Return True if a title is blank or a 16-hex media cache filename hash."""
+    t = str(title or "").strip()
+    return (not t) or bool(_CACHE_HASH_TITLE_RE.fullmatch(t))
 
 
 def config_path(override=None):
@@ -118,19 +127,27 @@ def save_watch_position(source, pos_s, duration_s=None, title="", cache_root=Non
     if not src or src in ("-", "pipe:0") or src.startswith("live:"):
         return
     src_key = _history_match_key(src)
-    entries = [
-        e for e in load_history(cache_root)
-        if e.get("source") != src and _history_match_key(e.get("source", "")) != src_key
-    ]
+    prev_title = ""
+    entries = []
+    for e in load_history(cache_root):
+        if e.get("source") == src or _history_match_key(e.get("source", "")) == src_key:
+            if not prev_title and not _is_placeholder_title(e.get("title")):
+                prev_title = str(e.get("title")).strip()
+        else:
+            entries.append(e)
     eof_margin = min(8.0, max(1.0, 0.15 * float(duration_s))) if duration_s else 0.0
     finished = bool(duration_s and duration_s > 0.0 and pos_s >= float(duration_s) - eof_margin)
     if not finished and pos_s >= 2.0:
-        default_title = src if _is_http_url(src) else Path(src).stem
+        resolved_title = str(title or "").strip()
+        if _is_placeholder_title(resolved_title) and prev_title:
+            resolved_title = prev_title
+        if not resolved_title:
+            resolved_title = src if _is_http_url(src) else Path(src).stem
         entries.insert(
             0,
             {
                 "source": src,
-                "title": title or default_title,
+                "title": resolved_title,
                 "pos_s": round(float(pos_s), 2),
                 "duration_s": round(float(duration_s), 2) if duration_s else None,
                 "updated_at": int(time.time()),

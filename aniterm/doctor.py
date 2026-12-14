@@ -262,18 +262,28 @@ def collect_checks(version=None):
         add("ffmpeg", "ok", f"ffmpeg & ffprobe found ({ffmpeg})")
     else:
         missing = [b for b, p in (("ffmpeg", ffmpeg), ("ffprobe", ffprobe)) if not p]
+        ffmpeg_fix = (
+            "winget install Gyan.FFmpeg"
+            if sys.platform == "win32"
+            else "sudo apt install ffmpeg   # or: brew install ffmpeg / winget install Gyan.FFmpeg"
+        )
         add(
             "ffmpeg",
             "fail",
             f"Missing media binary: {', '.join(missing)}",
-            fix="sudo apt install ffmpeg   # or: brew install ffmpeg",
+            fix=ffmpeg_fix,
         )
     if audio_c_ok:
         add("audio", "ok", f"Native C audio engine built ({audio_c_name}) — closed-loop volume/mute/sync ready")
     elif ffplay:
         add("ffplay", "ok", f"ffplay found ({ffplay}) — audio ready")
     else:
-        add("ffplay", "warn", f"Neither {audio_c_name} nor ffplay found (video works; audio will auto-mute)", fix="Install ffmpeg with ffplay or build C audio")
+        ffplay_fix = (
+            "winget install Gyan.FFmpeg (includes ffplay) or reinstall aniterm-cli wheel"
+            if sys.platform == "win32"
+            else "Install ffmpeg with ffplay (apt/brew/winget install Gyan.FFmpeg) or build C audio"
+        )
+        add("ffplay", "warn", f"Neither {audio_c_name} nor ffplay found (video works; audio will auto-mute)", fix=ffplay_fix)
     if ytdlp:
         if js_rt:
             add("yt_dlp", "ok", f"yt-dlp + JS runtime ready ({Path(js_rt).name}) — YouTube/URL playback supported")
@@ -317,7 +327,14 @@ def collect_checks(version=None):
         )
 
     tier, tier_reason = detect_glyph_tier()
-    from aniterm.cinema import _has_gui_display, _is_interactive_tty, _is_ssh, detect_cinema_launcher, is_cinema_ready
+    from aniterm.cinema import (
+        _has_gui_display,
+        _is_interactive_tty,
+        _is_ssh,
+        _local_u16_font_family,
+        detect_cinema_launcher,
+        is_cinema_ready,
+    )
 
     cinema_launcher = detect_cinema_launcher()
     cols, rows = shutil.get_terminal_size((80, 24))
@@ -327,11 +344,34 @@ def collect_checks(version=None):
     if tier == "full" or (tier == "octants" and (cinema_ready or cinema_launcher is not None or not local_gui_tty)):
         add("glyphs", "ok", f"Auto glyph tier: {tier} ({tier_reason})")
     elif cinema_launcher is not None:
-        add(
-            "glyphs",
-            "ok",
-            f"Current tab tier: {tier} — Cinema Window ({cinema_launcher[0]}) auto-upgrades to full 739 glyphs on play/demo",
-        )
+        launcher = cinema_launcher[0]
+        u16_fam = _local_u16_font_family()
+        if launcher == "wt" or u16_fam is not None:
+            add(
+                "glyphs",
+                "ok",
+                f"Current tab tier: {tier} — Cinema Window ({launcher}) auto-upgrades to full 739 glyphs on play/demo",
+            )
+        elif launcher in ("ghostty", "kitty"):
+            add(
+                "glyphs",
+                "ok",
+                f"Current tab tier: {tier} — Cinema Window ({launcher}) auto-upgrades to octants (306 glyphs); install Cascadia Mono for full 739",
+            )
+        elif launcher == "wezterm":
+            add(
+                "glyphs",
+                "ok",
+                f"Current tab tier: {tier} — Cinema Window (wezterm) renders sextants (no Unicode-16 font found); install Cascadia Mono for full 739",
+                fix="Install Cascadia Mono >= 2404.23 for full 739 glyphs",
+            )
+        else:
+            add(
+                "glyphs",
+                "ok",
+                f"Current tab tier: {tier} — Cinema Window ({launcher}) renders blocks (no Unicode-16 font found); install Cascadia Mono for full 739",
+                fix="Install Cascadia Mono >= 2404.23 for full 739 glyphs",
+            )
     else:
         add(
             "glyphs",
@@ -344,7 +384,33 @@ def collect_checks(version=None):
         add("vte", "warn", f"VTE terminal detected (VTE_VERSION={vte}) — lacks ?2026 sync output (minor tearing possible)")
 
     enc = locale.getpreferredencoding(False)
-    if "utf" in enc.lower():
+    io_override = (os.environ.get("PYTHONIOENCODING") or "").strip()
+    io_enc = io_override.split(":", 1)[0].strip()
+    if io_enc and "utf" not in io_enc.lower():
+        io_fix = "Remove-Item Env:PYTHONIOENCODING" if sys.platform == "win32" else "unset PYTHONIOENCODING"
+        add("utf8", "warn", f"Non-UTF-8 PYTHONIOENCODING ({io_override})", fix=io_fix)
+    elif sys.platform == "win32":
+        stdout_enc = getattr(sys.stdout, "encoding", None) or ""
+        legacy_stdio = bool(os.environ.get("PYTHONLEGACYWINDOWSSTDIO"))
+        if "utf" in enc.lower() and (not legacy_stdio or "utf" in stdout_enc.lower()):
+            add("utf8", "ok", f"UTF-8 locale ({enc})")
+        elif "utf" in stdout_enc.lower():
+            add("utf8", "ok", "UTF-8 (Win32 console)")
+        else:
+            try:
+                stdout_is_tty = bool(sys.stdout.isatty())
+            except Exception:
+                stdout_is_tty = False
+            if not stdout_is_tty and not legacy_stdio:
+                add("utf8", "ok", f"UTF-8 (Win32 console; piped output {stdout_enc or enc})")
+            else:
+                win_fix = (
+                    "Remove-Item Env:PYTHONLEGACYWINDOWSSTDIO; $env:PYTHONUTF8=1"
+                    if legacy_stdio
+                    else "$env:PYTHONUTF8=1"
+                )
+                add("utf8", "warn", f"Non-UTF-8 Windows console ({stdout_enc or enc})", fix=win_fix)
+    elif "utf" in enc.lower():
         add("utf8", "ok", f"UTF-8 locale ({enc})")
     else:
         add("utf8", "warn", f"Non-UTF-8 locale ({enc})", fix="export LANG=C.UTF-8")

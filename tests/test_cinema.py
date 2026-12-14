@@ -210,6 +210,7 @@ def test_ensure_wt_cinema_profile_preserves_vq1024_and_touches_all_settings(monk
 
     monkeypatch.setattr("aniterm.setup_wt.detect_wt_fragment_path", lambda: frag_path)
     monkeypatch.setattr("aniterm.glyphs._find_all_wt_settings_paths", lambda env: [s1, s2])
+    monkeypatch.setattr(cinema, "_has_native_cuda", lambda: True)
 
     # Pre-install a --vq1024 fragment, then run _ensure_wt_cinema_profile(vq1024=False)
     vq_frag = build_wt_fragment(vq1024=True, distro="Ubuntu", font_size=6)
@@ -348,6 +349,7 @@ def test_ensure_wt_cinema_profile_overrides_profiles_defaults_safely(monkeypatch
 
     monkeypatch.setattr("aniterm.setup_wt.detect_wt_fragment_path", lambda: frag_path)
     monkeypatch.setattr("aniterm.glyphs._find_all_wt_settings_paths", lambda env: [settings_path])
+    monkeypatch.setattr(cinema, "_has_native_cuda", lambda: True)
 
     # Before sync: WT defaults clobber the fragment stub -> sextants (zero tofu)
     wt_env = {"WT_SESSION": "sess-1", "WT_PROFILE_ID": ANITERM_WT_GUID, "LOCALAPPDATA": str(tmp_path)}
@@ -431,6 +433,7 @@ def test_sync_wt_settings_handles_jsonc_legacy_keys_and_malformed_safely(monkeyp
 
     monkeypatch.setattr("aniterm.setup_wt.detect_wt_fragment_path", lambda: frag_path)
     monkeypatch.setattr("aniterm.glyphs._find_all_wt_settings_paths", lambda env: [s_jsonc, s_bad])
+    monkeypatch.setattr(cinema, "_has_native_cuda", lambda: True)
 
     wrote, _ = cinema._ensure_wt_cinema_profile({"WSL_DISTRO_NAME": "Ubuntu"}, vq1024=False)
     assert wrote is True
@@ -518,3 +521,225 @@ def test_ensure_wt_cinema_profile_upgrades_zero_padding_and_beats_default_paddin
     # Second run is strictly idempotent
     wrote2, _ = cinema._ensure_wt_cinema_profile({"WSL_DISTRO_NAME": "Ubuntu"}, vq1024=False)
     assert wrote2 is False
+
+
+def test_macos_ghostty_uses_open_na_and_detached_wait_mode(monkeypatch, tmp_path):
+    """On macOS, Ghostty launches via `open -na <app> --args ...` and waits detached after `open` exits 0."""
+    payload = tmp_path / "launch_ghostty.json"
+
+    # 1. Bundle path extraction from /Applications/Ghostty.app/Contents/MacOS/ghostty
+    cmd_bundle = cinema._build_launcher_cmd(
+        "ghostty",
+        {"bin": "/Applications/Ghostty.app/Contents/MacOS/ghostty", "is_macos": True},
+        payload,
+        font_family="Cascadia Mono",
+        font_size=9,
+    )
+    assert cmd_bundle[:4] == ["open", "-na", "/Applications/Ghostty.app", "--args"]
+    assert "--font-size=9" in cmd_bundle
+    assert "--window-width=192" in cmd_bundle and "--window-height=54" in cmd_bundle
+    assert "--quit-after-last-window-closed=true" in cmd_bundle
+    assert "--font-family=Cascadia Mono" in cmd_bundle
+    assert "-e" in cmd_bundle and "--exec-payload" in cmd_bundle
+
+    # 2. Non-.app path (e.g. Homebrew shim) falls back to app name "Ghostty"
+    cmd_shim = cinema._build_launcher_cmd(
+        "ghostty",
+        {"bin": "/opt/homebrew/bin/ghostty", "is_macos": True},
+        payload,
+        font_family=None,
+        font_size=9,
+    )
+    assert cmd_shim[:4] == ["open", "-na", "Ghostty", "--args"]
+
+    # 3. Direct sys.platform == "darwin" detection when meta omits is_macos
+    monkeypatch.setattr(sys, "platform", "darwin")
+    cmd_darwin = cinema._build_launcher_cmd(
+        "ghostty",
+        {"bin": "/Users/alice/Applications/Ghostty.app/Contents/MacOS/ghostty"},
+        payload,
+        font_family="",
+        font_size=9,
+    )
+    assert cmd_darwin[:4] == ["open", "-na", "/Users/alice/Applications/Ghostty.app", "--args"]
+
+    # 4. Linux keeps direct [meta["bin"], ...] execution
+    monkeypatch.setattr(sys, "platform", "linux")
+    cmd_linux = cinema._build_launcher_cmd(
+        "ghostty",
+        {"bin": "/usr/bin/ghostty", "is_macos": False},
+        payload,
+        font_family="Cascadia Mono",
+        font_size=6,
+    )
+    assert cmd_linux[0] == "/usr/bin/ghostty"
+    assert "open" not in cmd_linux[:2]
+    assert "--window-width=288" in cmd_linux and "--window-height=81" in cmd_linux
+    assert "--quit-after-last-window-closed=true" not in cmd_linux
+
+    # 5. Detached wait mode: `open -na` exits 0 immediately BEFORE Ghostty writes started/done files
+    import threading
+
+    state = {"terminated": False, "cmd": None}
+
+    class DetachedOpenProc:
+        returncode = 0
+
+        def __init__(self, cmd, **_kw):
+            state["cmd"] = cmd
+            payload_idx = cmd.index("--exec-payload") + 1
+            payload_obj = json.loads(Path(cmd[payload_idx]).read_text(encoding="utf-8"))
+
+            def _async_child():
+                cinema._atomic_write_text(Path(payload_obj["started_file"]), f"{os.getpid()}\n")
+                cinema._atomic_write_text(Path(payload_obj["done_file"]), "0\n")
+
+            threading.Timer(0.08, _async_child).start()
+
+        def poll(self):
+            return 0
+
+        def terminate(self):
+            state["terminated"] = True
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(
+        cinema,
+        "detect_cinema_launchers",
+        lambda env=None: [("ghostty", {"bin": "/Applications/Ghostty.app/Contents/MacOS/ghostty", "is_macos": True})],
+    )
+    monkeypatch.setattr(cinema, "_local_u16_font_family", lambda: None)
+    monkeypatch.setattr(cinema, "_has_native_cuda", lambda: False)
+    monkeypatch.setattr(subprocess, "Popen", DetachedOpenProc)
+
+    rc = cinema.launch_in_cinema_window(["demo"], env={"TERM_PROGRAM": "Apple_Terminal"}, startup_timeout_s=2.0)
+    assert rc == 0
+    assert state["terminated"] is False
+    assert state["cmd"][:4] == ["open", "-na", "/Applications/Ghostty.app", "--args"]
+    assert "--font-size=9" in state["cmd"]
+    assert "--window-width=192" in state["cmd"] and "--window-height=54" in state["cmd"]
+    assert "--quit-after-last-window-closed=true" in state["cmd"]
+
+
+def test_cinema_font_size_gpu_vs_cpu_and_env_override(monkeypatch, tmp_path, capsys):
+    """CUDA uses 6pt, macOS 72-DPI CPU uses 9pt, Win/Linux 96-DPI CPU uses 7pt, and env clamps 4..16."""
+    from aniterm.setup_wt import terminal_config_snippets
+
+    monkeypatch.setattr(cinema, "_has_native_cuda", lambda: True)
+    assert cinema._cinema_font_size({}) == 6
+
+    monkeypatch.setattr(cinema, "_has_native_cuda", lambda: False)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert cinema._cinema_font_size({}) == 9
+    assert cinema._cinema_font_size({"ANITERM_CINEMA_FONT_SIZE": "not-an-int"}) == 9
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert cinema._cinema_font_size({}) == 7
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert cinema._cinema_font_size({}) == 7
+    assert cinema._cinema_font_size({"ANITERM_CINEMA_FONT_SIZE": "8"}) == 8
+    assert cinema._cinema_font_size({"ANITERM_CINEMA_FONT_SIZE": "2"}) == 4
+    assert cinema._cinema_font_size({"ANITERM_CINEMA_FONT_SIZE": "99"}) == 16
+    assert cinema._cinema_font_size({"ANITERM_CINEMA_FONT_SIZE": "not-an-int"}) == 7
+
+    # CPU >6pt sets 192x54 initial grid on Kitty, WezTerm, & Ghostty (vs 288x81 at 6pt)
+    payload = tmp_path / "p.json"
+    kitty_cpu = cinema._build_launcher_cmd("kitty", {"bin": "/usr/bin/kitty"}, payload, font_family="Cascadia Mono", font_size=7)
+    assert "font_size=7" in kitty_cpu
+    assert "initial_window_width=192c" in kitty_cpu and "initial_window_height=54c" in kitty_cpu
+
+    wez_cpu = cinema._build_launcher_cmd("wezterm", {"bin": "/usr/bin/wezterm"}, payload, font_family="Cascadia Mono", font_size=7)
+    assert "font_size=7" in wez_cpu
+    assert "initial_cols=192" in wez_cpu and "initial_rows=54" in wez_cpu
+
+    ghost_cpu = cinema._build_launcher_cmd("ghostty", {"bin": "/usr/bin/ghostty", "is_macos": False}, payload, font_family="Cascadia Mono", font_size=7)
+    assert "--font-size=7" in ghost_cpu and "--window-width=192" in ghost_cpu and "--window-height=54" in ghost_cpu
+
+    alac_cpu = cinema._build_launcher_cmd("alacritty", {"bin": "/usr/bin/alacritty"}, payload, font_family="Cascadia Mono", font_size=7)
+    assert "font.size=7" in alac_cpu
+
+    # setup_wt preserves default font_size=6 while supporting font_size=None auto-resolve (7pt on Linux CPU)
+    assert build_wt_fragment()["profiles"][0]["font"]["size"] == 6
+    assert build_wt_fragment(font_size=None)["profiles"][0]["font"]["size"] == 7
+    assert "font-size = 7" in terminal_config_snippets(font_size=None)["Ghostty (~/.config/ghostty/config)"]
+
+    # _ensure_wt_cinema_profile uses 7pt on non-darwin CPU-only host
+    frag_path = tmp_path / "Fragments" / "aniterm" / "profile.json"
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(json.dumps({"profiles": {"defaults": {"font": {"size": 12}}, "list": []}}), encoding="utf-8")
+    monkeypatch.setattr("aniterm.setup_wt.detect_wt_fragment_path", lambda: frag_path)
+    monkeypatch.setattr("aniterm.glyphs._find_all_wt_settings_paths", lambda env: [settings_path])
+
+    wrote, _ = cinema._ensure_wt_cinema_profile({"WSL_DISTRO_NAME": "Ubuntu"})
+    assert wrote is True
+    assert json.loads(frag_path.read_text(encoding="utf-8"))["profiles"][0]["font"]["size"] == 7
+    assert json.loads(settings_path.read_text(encoding="utf-8"))["profiles"]["list"][0]["font"]["size"] == 7
+
+    # _verify_spawned_cinema_window below-min error mentions ANITERM_CINEMA_FONT_SIZE=6 override
+    monkeypatch.setattr("shutil.get_terminal_size", lambda fallback=(80, 24): os.terminal_size((140, 42)))
+    monkeypatch.setattr("aniterm.glyphs.detect_glyph_tier", lambda env=None: ("full", "Cascadia Mono"))
+    monkeypatch.setenv("WT_PROFILE_ID", ANITERM_WT_GUID)
+    err_small = cinema._verify_spawned_cinema_window("wt", expect_u16=True)
+    assert err_small is not None and "ANITERM_CINEMA_FONT_SIZE=6" in err_small
+
+    # Opening status line prints dynamic 7pt (Linux CPU) + accurate per-terminal tier label
+    class InstantProc:
+        returncode = 0
+
+        def __init__(self, cmd, **_kw):
+            payload_idx = cmd.index("--exec-payload") + 1
+            p = json.loads(Path(cmd[payload_idx]).read_text(encoding="utf-8"))
+            cinema._atomic_write_text(Path(p["started_file"]), f"{os.getpid()}\n")
+            cinema._atomic_write_text(Path(p["done_file"]), "0\n")
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(cinema, "_local_u16_font_family", lambda: None)
+    monkeypatch.setattr(subprocess, "Popen", InstantProc)
+    for kind, expected_label in (("wezterm", "sextants"), ("alacritty", "blocks"), ("kitty", "built-in octants")):
+        monkeypatch.setattr(cinema, "detect_cinema_launchers", lambda env=None, k=kind: [(k, {"bin": f"/usr/bin/{k}"})])
+        assert cinema.launch_in_cinema_window(["demo"], env={}) == 0
+        err = capsys.readouterr().err
+        assert f"({kind}: {expected_label} 7pt, maximized)" in err
+
+
+def test_apple_terminal_hint_and_wezterm_alacritty_no_relaunch_loop(monkeypatch, capsys):
+    """Apple Terminal gets an accurate install hint, and WezTerm/Alacritty at >=160x45 avoid duplicate spawns."""
+    # 1. macOS Terminal.app error message never tells user to zoom out with Cascadia Mono
+    monkeypatch.setattr(cinema, "should_manage_cinema", lambda argv, env=None: True)
+    monkeypatch.setattr(cinema, "is_cinema_ready", lambda env=None, size=None: (False, 120, 36, "blocks"))
+    monkeypatch.setattr(cinema, "launch_in_cinema_window", lambda argv, env=None: None)
+
+    rc = cinema.enforce_cinema_quality(["demo"], color_mode="never", env={"TERM_PROGRAM": "Apple_Terminal"})
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "macOS Terminal.app lacks 24-bit truecolor and mosaic glyphs" in err
+    assert "brew install --cask ghostty" in err
+    assert "Zoom out" not in err and "Cascadia Mono" not in err
+
+    # 2. WezTerm / Alacritty already >=160x45 without a local U16 font & no higher-tier launcher -> ready
+    monkeypatch.undo()
+    monkeypatch.setattr(cinema, "_local_u16_font_family", lambda: None)
+
+    monkeypatch.setattr("aniterm.glyphs.detect_glyph_tier", lambda env=None: ("sextants", "WezTerm"))
+    monkeypatch.setattr(cinema, "detect_cinema_launchers", lambda env=None: [("wezterm", {"bin": "/usr/bin/wezterm"})])
+    assert cinema.is_cinema_ready(env={"TERM_PROGRAM": "WezTerm"}, size=(192, 54))[0] is True
+    assert cinema.is_cinema_ready(env={"TERM_PROGRAM": "WezTerm"}, size=(110, 30))[0] is False
+
+    monkeypatch.setattr("aniterm.glyphs.detect_glyph_tier", lambda env=None: ("blocks", "Alacritty"))
+    monkeypatch.setattr(cinema, "detect_cinema_launchers", lambda env=None: [("alacritty", {"bin": "/usr/bin/alacritty"})])
+    assert cinema.is_cinema_ready(env={"ALACRITTY_WINDOW_ID": "1"}, size=(192, 54))[0] is True
+    assert cinema.is_cinema_ready(env={"ALACRITTY_WINDOW_ID": "1"}, size=(110, 30))[0] is False
+
+    # With a local U16 font installed, WezTerm still relaunches to unlock full 739 glyphs
+    monkeypatch.setattr(cinema, "_local_u16_font_family", lambda: "Cascadia Mono")
+    monkeypatch.setattr("aniterm.glyphs.detect_glyph_tier", lambda env=None: ("sextants", "WezTerm"))
+    assert cinema.is_cinema_ready(env={"TERM_PROGRAM": "WezTerm"}, size=(192, 54))[0] is False

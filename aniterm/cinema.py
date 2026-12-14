@@ -27,6 +27,10 @@ import time
 CINEMA_MIN_COLS = 160
 CINEMA_MIN_ROWS = 45
 CINEMA_FONT_SIZE = 6
+# DPI-matched CPU Cinema font sizes: 7pt @ 96-DPI Win/Linux (9.33 DIPs -> ~52-56 rows at 1080p@150%)
+# matches 9pt @ 72-DPI macOS (9.0 logical px -> ~64 rows), keeping CPU real-time and >= 45 rows.
+CINEMA_CPU_FONT_SIZE = 7
+CINEMA_MACOS_CPU_FONT_SIZE = 9
 CINEMA_FONT_FACE = "Cascadia Mono"
 # Safe Windows Terminal padding (`left, top, right, bottom` in px): avoids Windows 11 maximized
 # DWM left-edge clipping of cols 0-1 while keeping ~314x81 cells (full 288x81 16:9 cinema fit).
@@ -78,17 +82,66 @@ def _local_u16_font_family() -> str | None:
     return _detect_u16_font_family()
 
 
-def _is_already_octant_cinema_terminal(env) -> bool:
-    """Return True if already inside Ghostty/Kitty where built-in octants (306) are best when no U16 font exists."""
+def _has_native_cuda() -> bool:
+    """Return True when native CUDA inference is available on this host."""
+    try:
+        from aniterm._native import probe_cuda
+
+        return bool(probe_cuda().get("available", False))
+    except Exception:
+        return False
+
+
+def _cinema_font_size(env=None) -> int:
+    """Pick Cinema font size: `ANITERM_CINEMA_FONT_SIZE` (4..16), else 6pt CUDA / 9pt macOS CPU / 7pt Win+Linux CPU."""
+    e = os.environ if env is None else env
+    raw = (e.get("ANITERM_CINEMA_FONT_SIZE") or "").strip()
+    if raw:
+        try:
+            return max(4, min(16, int(raw)))
+        except ValueError:
+            pass
+    if _has_native_cuda():
+        return CINEMA_FONT_SIZE
+    return CINEMA_MACOS_CPU_FONT_SIZE if sys.platform == "darwin" else CINEMA_CPU_FONT_SIZE
+
+
+def _cinema_target_grid(font_size: int) -> tuple[int, int]:
+    """Return initial `(cols, rows)` hint for Kitty/WezTerm/Ghostty (`288x81` on GPU 6pt, `192x54` on CPU)."""
+    if int(font_size) <= CINEMA_FONT_SIZE:
+        return 288, 81
+    return 192, 54
+
+
+def _active_cinema_terminal_kind(env) -> str | None:
+    """Identify the currently active cinema-capable terminal, or `None`."""
     term_prog = (env.get("TERM_PROGRAM") or "").lower()
     term = (env.get("TERM") or "").lower()
-    return bool(
-        env.get("GHOSTTY_RESOURCES_DIR")
-        or term_prog == "ghostty"
-        or "ghostty" in term
-        or env.get("KITTY_WINDOW_ID")
-        or "kitty" in term
-    )
+    if env.get("KITTY_WINDOW_ID") or "kitty" in term:
+        return "kitty"
+    if env.get("GHOSTTY_RESOURCES_DIR") or term_prog == "ghostty" or "ghostty" in term:
+        return "ghostty"
+    if env.get("WEZTERM_EXECUTABLE") or term_prog == "wezterm":
+        return "wezterm"
+    if env.get("ALACRITTY_SOCKET") or env.get("ALACRITTY_WINDOW_ID") or "alacritty" in term:
+        return "alacritty"
+    return None
+
+
+def _launcher_best_tier_rank(kind: str, has_u16: bool) -> int:
+    """Rank best achievable glyph tier (`blocks=1 < sextants=2 < octants=3 < full=4`) for a launcher."""
+    if kind == "wt" or has_u16:
+        return 4
+    if kind in ("ghostty", "kitty"):
+        return 3
+    if kind == "wezterm":
+        return 2
+    return 1
+
+
+def _is_already_octant_cinema_terminal(env) -> bool:
+    """Return True if already inside Ghostty/Kitty where built-in octants (306) are best when no U16 font exists."""
+    return _active_cinema_terminal_kind(env) in ("ghostty", "kitty")
 
 
 def is_cinema_ready(env=None, size=None) -> tuple[bool, int, int, str]:
@@ -105,10 +158,22 @@ def is_cinema_ready(env=None, size=None) -> tuple[bool, int, int, str]:
     grid_ok = cols >= CINEMA_MIN_COLS and rows >= CINEMA_MIN_ROWS
     if tier == "full":
         return grid_ok, cols, rows, tier
-    # In Ghostty/Kitty without a local U16 font, spawning another window cannot unlock `full`;
-    # treat an already >=160x45 built-in octant (306-glyph) window as ready to prevent duplicate spawns.
-    if grid_ok and tier == "octants" and _is_already_octant_cinema_terminal(e) and _local_u16_font_family() is None:
-        return True, cols, rows, tier
+    # Without a local U16 font, spawning another window of the same terminal cannot unlock `full`:
+    # treat an already >=160x45 Ghostty/Kitty (octants) or WezTerm/Alacritty (when no strictly
+    # higher-tier launcher would be spawned instead) as ready to prevent duplicate-window loops.
+    if grid_ok and _local_u16_font_family() is None:
+        if tier == "octants" and _is_already_octant_cinema_terminal(e):
+            return True, cols, rows, tier
+        active_kind = _active_cinema_terminal_kind(e)
+        if active_kind in ("wezterm", "alacritty") and not (e.get("ANITERM_GLYPHS") or "").strip():
+            launchers = detect_cinema_launchers(env=e)
+            active_rank = _launcher_best_tier_rank(active_kind, False)
+            if (
+                not launchers
+                or launchers[0][0] == active_kind
+                or not any(_launcher_best_tier_rank(k, False) > active_rank for k, _ in launchers)
+            ):
+                return True, cols, rows, tier
     return False, cols, rows, tier
 
 
@@ -348,12 +413,12 @@ def _sync_wt_settings_cinema_profile(settings_path: Path, desired_profile: dict)
         return False
 
 
-def _ensure_wt_cinema_profile(env=None, *, vq1024: bool = False) -> tuple[bool, Path | None]:
-    """Ensure the `aniterm` Windows Terminal Cinema profile enforces solid-black 6pt Cascadia Mono.
+def _ensure_wt_cinema_profile(env=None, *, vq1024: bool = False, font_size: int | None = None) -> tuple[bool, Path | None]:
+    """Ensure the `aniterm` Windows Terminal Cinema profile enforces solid-black Cascadia Mono.
 
     Maintains `Fragments/aniterm/profile.json` and, whenever a WT `settings.json` has `profiles.defaults`
     (or an existing entry for our GUID) that would override the fragment, safely upserts explicit
-    Cinema overrides on `{ANITERM_WT_GUID}` in `profiles.list` so WT never clobbers 6pt Cascadia Mono
+    Cinema overrides on `{ANITERM_WT_GUID}` in `profiles.list` so WT never clobbers Cascadia Mono
     with `profiles.defaults`.
 
     Preserves any existing `Aniterm VQ1024` font fallback installed by `aniterm setup --vq1024 --apply`.
@@ -388,8 +453,9 @@ def _ensure_wt_cinema_profile(env=None, *, vq1024: bool = False) -> tuple[bool, 
                 keep_vq = True
                 break
 
+    fs = _cinema_font_size(e) if font_size is None else int(font_size)
     distro = None if sys.platform == "win32" else (e.get("WSL_DISTRO_NAME") or "Ubuntu")
-    desired = build_wt_fragment(vq1024=keep_vq, distro=distro, font_size=CINEMA_FONT_SIZE)
+    desired = build_wt_fragment(vq1024=keep_vq, distro=distro, font_size=fs)
     desired_prof = desired["profiles"][0]
     desired_prof["padding"] = CINEMA_WT_PADDING
 
@@ -478,7 +544,10 @@ def detect_cinema_launchers(env=None) -> list[tuple[str, dict]]:
             else _find_macos_or_path_bin(bin_name, app_rel)
         )
         if exe:
-            found.append((kind, {"bin": exe}))
+            meta: dict = {"bin": exe}
+            if kind == "ghostty" and sys.platform == "darwin":
+                meta["is_macos"] = True
+            found.append((kind, meta))
     return found
 
 
@@ -488,7 +557,34 @@ def detect_cinema_launcher(env=None) -> tuple[str, dict] | None:
     return launchers[0] if launchers else None
 
 
-def _build_launcher_cmd(kind: str, meta: dict, payload_path: Path, *, font_family: str | None = None, cwd: str | None = None) -> list[str]:
+def _uses_macos_open(kind: str, meta: dict) -> bool:
+    """Return True when launching Ghostty on macOS (must go through `open -na` instead of direct Mach-O exec)."""
+    if kind != "ghostty":
+        return False
+    if "is_macos" in meta:
+        return bool(meta["is_macos"])
+    return sys.platform == "darwin"
+
+
+def _macos_ghostty_app_target(bin_path: str) -> str:
+    """Extract `/.../Ghostty.app` bundle path from a macOS executable path, else `'Ghostty'`."""
+    if bin_path:
+        p = Path(bin_path)
+        for cand in (p, *p.parents):
+            if cand.name.lower().endswith(".app"):
+                return str(cand)
+    return "Ghostty"
+
+
+def _build_launcher_cmd(
+    kind: str,
+    meta: dict,
+    payload_path: Path,
+    *,
+    font_family: str | None = None,
+    cwd: str | None = None,
+    font_size: int = CINEMA_FONT_SIZE,
+) -> list[str]:
     """Build the argv list to launch `python -m aniterm.cinema --exec-payload <payload>` in cinema mode."""
     inner = [sys.executable, "-m", "aniterm.cinema", "--exec-payload", str(payload_path)]
     if kind == "wt":
@@ -511,16 +607,18 @@ def _build_launcher_cmd(kind: str, meta: dict, payload_path: Path, *, font_famil
             cmd += inner
         return cmd
 
+    fs = int(font_size)
+    init_cols, init_rows = _cinema_target_grid(fs)
     fam = _local_u16_font_family() if font_family is None else font_family
     if kind == "kitty":
         cmd = [
             meta["bin"],
-            "-o", f"font_size={CINEMA_FONT_SIZE}",
+            "-o", f"font_size={fs}",
             "-o", "window_padding_width=0",
             "-o", "background=#000000",
             "-o", "remember_window_size=no",
-            "-o", "initial_window_width=288c",
-            "-o", "initial_window_height=81c",
+            "-o", f"initial_window_width={init_cols}c",
+            "-o", f"initial_window_height={init_rows}c",
             "--start-as=maximized",
         ]
         if fam:
@@ -528,25 +626,32 @@ def _build_launcher_cmd(kind: str, meta: dict, payload_path: Path, *, font_famil
         return [*cmd, "--", *inner]
 
     if kind == "ghostty":
-        cmd = [
-            meta["bin"],
-            f"--font-size={CINEMA_FONT_SIZE}",
+        uses_open = _uses_macos_open(kind, meta)
+        g_args = [
+            f"--font-size={fs}",
             "--window-padding-x=0",
             "--window-padding-y=0",
             "--background=#000000",
+            f"--window-width={init_cols}",
+            f"--window-height={init_rows}",
             "--maximize=true",
         ]
+        if uses_open:
+            g_args.append("--quit-after-last-window-closed=true")
         if fam:
-            cmd += [f"--font-family={fam}"]
-        return [*cmd, "-e", *inner]
+            g_args += [f"--font-family={fam}"]
+        g_args += ["-e", *inner]
+        if uses_open:
+            return ["open", "-na", _macos_ghostty_app_target(str(meta.get("bin") or "")), "--args", *g_args]
+        return [meta["bin"], *g_args]
 
     if kind == "wezterm":
         # Upstream WezTerm requires top-level `--config` BEFORE `start` subcommand.
         cmd = [
             meta["bin"],
-            "--config", f"font_size={CINEMA_FONT_SIZE}",
-            "--config", "initial_cols=288",
-            "--config", "initial_rows=81",
+            "--config", f"font_size={fs}",
+            "--config", f"initial_cols={init_cols}",
+            "--config", f"initial_rows={init_rows}",
             "--config", "window_padding={left=0,right=0,top=0,bottom=0}",
             "--config", 'colors={background="#000000"}',
         ]
@@ -558,7 +663,7 @@ def _build_launcher_cmd(kind: str, meta: dict, payload_path: Path, *, font_famil
     if kind == "alacritty":
         cmd = [
             meta["bin"],
-            "-o", f"font.size={CINEMA_FONT_SIZE}",
+            "-o", f"font.size={fs}",
             "-o", "window.padding.x=0",
             "-o", "window.padding.y=0",
             "-o", 'window.startup_mode="Maximized"',
@@ -657,8 +762,15 @@ def _collect_forwarded_env(env) -> dict[str, str]:
 
 
 def _try_launch_one(kind: str, meta: dict, argv, env, *, startup_timeout_s: float) -> int | None:
+    font_size = _cinema_font_size(env)
+    detached_launcher = (kind == "wt") or _uses_macos_open(kind, meta)
+
     if kind == "wt":
-        wrote, frag_path = _ensure_wt_cinema_profile(env=env, vq1024=_argv_requests_vq1024(argv))
+        wrote, frag_path = _ensure_wt_cinema_profile(
+            env=env,
+            vq1024=_argv_requests_vq1024(argv),
+            font_size=font_size,
+        )
         if frag_path is None:
             return None
         if wrote:
@@ -691,18 +803,29 @@ def _try_launch_one(kind: str, meta: dict, argv, env, *, startup_timeout_s: floa
         "expect_u16": bool(kind == "wt" or u16_fam),
     }
     _write_secure_json(payload_path, payload)
-    cmd = _build_launcher_cmd(kind, meta, payload_path, font_family=u16_fam, cwd=caller_cwd)
+    cmd = _build_launcher_cmd(kind, meta, payload_path, font_family=u16_fam, cwd=caller_cwd, font_size=font_size)
 
-    font_label = CINEMA_FONT_FACE if kind == "wt" else (u16_fam or "built-in octants")
+    if kind == "wt":
+        font_label = CINEMA_FONT_FACE
+    elif u16_fam:
+        font_label = u16_fam
+    elif kind in ("ghostty", "kitty"):
+        font_label = "built-in octants"
+    elif kind == "wezterm":
+        font_label = "sextants"
+    elif kind == "alacritty":
+        font_label = "blocks"
+    else:
+        font_label = "default font"
     print(
-        f"[aniterm] Opening Cinema Window ({kind}: {font_label} {CINEMA_FONT_SIZE}pt, maximized) ...",
+        f"[aniterm] Opening Cinema Window ({kind}: {font_label} {font_size}pt, maximized) ...",
         file=sys.stderr,
         flush=True,
     )
     popen_cwd = "/mnt/c" if (kind == "wt" and meta.get("is_wsl") and Path("/mnt/c").is_dir()) else None
     popen_env = None
     if kind != "wt":
-        # Scrub parent terminal identity vars so e.g. Kitty spawned from VS Code / Terminal.app
+        # Scrub parent terminal identity vars so e.g. Kitty/Ghostty spawned from VS Code / Terminal.app
         # does not inherit TERM_PROGRAM=vscode or Apple_Terminal.
         popen_env = {k: v for k, v in env.items() if k not in _SCRUB_PARENT_TERM_ENV}
 
@@ -736,12 +859,12 @@ def _try_launch_one(kind: str, meta: dict, argv, env, *, startup_timeout_s: floa
                     pass
             if done_path.is_file():
                 break
-            if kind != "wt" and proc.poll() not in (None, 0):
+            if not detached_launcher and proc.poll() not in (None, 0):
                 break
             time.sleep(0.05)
 
         if child_pid == 0 and not done_path.is_file():
-            if proc.poll() is None and kind != "wt":
+            if proc.poll() is None and not detached_launcher:
                 try:
                     proc.terminate()
                 except OSError:
@@ -766,7 +889,7 @@ def _try_launch_one(kind: str, meta: dict, argv, env, *, startup_timeout_s: floa
                             return int(rc_txt)
                     except (OSError, ValueError):
                         pass
-                if kind != "wt" and proc.poll() not in (None, 0):
+                if not detached_launcher and proc.poll() not in (None, 0):
                     return int(proc.returncode)
                 return 0
             time.sleep(0.12)
@@ -819,20 +942,28 @@ def enforce_cinema_quality(argv, *, color_mode="auto", env=None) -> int | None:
     # terminal, AND the current terminal is below cinema resolution/glyph quality. Refuse blurry mode!
     from aniterm.ui import format_error, safe_print
 
-    reasons = []
-    if cols < CINEMA_MIN_COLS or rows < CINEMA_MIN_ROWS:
-        reasons.append(f"grid is {cols}x{rows} (minimum cinema grid is {CINEMA_MIN_COLS}x{CINEMA_MIN_ROWS})")
-    if tier != "full":
-        env_override = (e.get("ANITERM_GLYPHS") or "").strip().lower()
-        if env_override and env_override != "full":
-            reasons.append(f"ANITERM_GLYPHS={env_override!r} overrides full 739-glyph mode (unset ANITERM_GLYPHS)")
-        else:
-            reasons.append(f"glyph tier is '{tier}' (needs Unicode 16.0 font such as Cascadia Mono >= 2404)")
-    detail = "; ".join(reasons) or "terminal below cinema quality"
-    hint = (
-        "Zoom out (Cmd/Ctrl + -) to at least 160x45 with Cascadia Mono, "
-        "or install Windows Terminal / Ghostty / Kitty / WezTerm for automatic 288x81 cinema mode."
-    )
+    is_apple_terminal = (e.get("TERM_PROGRAM") or "").strip().lower() == "apple_terminal"
+    if is_apple_terminal:
+        detail = "macOS Terminal.app lacks 24-bit truecolor and mosaic glyphs"
+        hint = (
+            "Install Ghostty (brew install --cask ghostty), Kitty, or WezTerm "
+            "for automatic Cinema Mode."
+        )
+    else:
+        reasons = []
+        if cols < CINEMA_MIN_COLS or rows < CINEMA_MIN_ROWS:
+            reasons.append(f"grid is {cols}x{rows} (minimum cinema grid is {CINEMA_MIN_COLS}x{CINEMA_MIN_ROWS})")
+        if tier != "full":
+            env_override = (e.get("ANITERM_GLYPHS") or "").strip().lower()
+            if env_override and env_override != "full":
+                reasons.append(f"ANITERM_GLYPHS={env_override!r} overrides full 739-glyph mode (unset ANITERM_GLYPHS)")
+            else:
+                reasons.append(f"glyph tier is '{tier}' (needs Unicode 16.0 font such as Cascadia Mono >= 2404)")
+        detail = "; ".join(reasons) or "terminal below cinema quality"
+        hint = (
+            "Zoom out (Cmd/Ctrl + -) to at least 160x45 with Cascadia Mono, "
+            "or install Windows Terminal / Ghostty / Kitty / WezTerm for automatic 288x81 cinema mode."
+        )
     safe_print(
         format_error(f"Refusing low-quality playback: {detail}.", hint, color_mode=color_mode),
         file=sys.stderr,
@@ -880,7 +1011,7 @@ def _verify_spawned_cinema_window(launcher: str, expect_u16: bool) -> str | None
     if cols < CINEMA_MIN_COLS or rows < CINEMA_MIN_ROWS:
         return (
             f"Cinema Window settled at {cols}x{rows} (below minimum {CINEMA_MIN_COLS}x{CINEMA_MIN_ROWS}).\n"
-            "  Maximize this window or zoom out (Ctrl+-) to 6pt for crisp 288x81 playback."
+            "  Maximize this window, zoom out (Cmd/Ctrl+-), or set ANITERM_CINEMA_FONT_SIZE=6 for crisp playback."
         )
     if expect_u16 and tier != "full":
         return (

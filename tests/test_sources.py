@@ -21,6 +21,8 @@ from aniterm.sources import (
     _resolve_ytdlp_stream,
     _summarize_ytdlp_error,
     _youtube_js_args,
+    expand_inputs,
+    is_capture,
     media_cache_dir,
     resolve_source,
 )
@@ -706,3 +708,30 @@ def test_media_source_from_ytdlp_info_rejects_non_direct_protocol():
             {"url": "https://cdn.example/seg", "protocol": "http_dash_segments"},
             "https://example.com/watch",
         )
+
+
+def test_bare_dev_video_capture_recognition_and_resolve():
+    """Bare Linux V4L2 paths like `/dev/video0` must be recognized as capture sources, not missing files."""
+    for valid in ("/dev/video0", "/dev/video12", " /dev/video2 ", "webcam", "v4l2:///dev/video0", "avfoundation://0", "dshow://video=Cam", "x11grab://:0.0"):
+        assert is_capture(valid), f"expected capture: {valid!r}"
+
+    for invalid in ("/dev/video", "/dev/video0.mp4", "/dev/video0/extra", "/tmp/dev/video0", "video0", "clip.mp4"):
+        assert not is_capture(invalid), f"unexpected capture: {invalid!r}"
+
+    assert expand_inputs(["/dev/video0"]) == ["/dev/video0"]
+
+    src0 = resolve_source("/dev/video0")
+    assert src0.is_capture is True
+    assert src0.is_live is True
+    assert src0.seekable is False
+    assert src0.video_url == "/dev/video0"
+    assert src0.input_args[:2] == ["-f", "v4l2"]
+    assert src0.title == "live:/dev/video0"
+
+    src2 = resolve_source("/dev/video2", title="Capture Card", fps_override=60.0)
+    assert src2.is_capture is True
+    assert src2.video_url == "/dev/video2"
+    assert src2.input_args[:2] == ["-f", "v4l2"]
+    assert src2.title == "Capture Card"
+    assert src2.fps_override == 60.0
+

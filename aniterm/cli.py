@@ -55,6 +55,8 @@ def normalize_argv(argv):
         return args
     if first == "version" and len(args) == 1:
         return ["--version"]
+    if first == "resume" and not os.path.isfile("resume"):
+        return ["play", "-c", *args[1:]]
     if first in SUBCOMMAND_ALIASES:
         return [SUBCOMMAND_ALIASES[first], *args[1:]]
     if first == "--":
@@ -283,6 +285,23 @@ def _hub_parse_line(line):
     use_win_mode = (os.name == "nt") or bool(m_ps) or bool(win_shape_re.search(s))
 
     if not use_win_mode:
+        # Preserve unquoted POSIX paths containing spaces when they match an existing local file/dir
+        # (either the whole line or the prefix before the first CLI flag, e.g. `/dir/My Vid.mp4 --no-audio`).
+        cand_s = s
+        if cand_s.startswith(("aniterm ", "aniterm\t")):
+            cand_s = cand_s[len("aniterm") :].lstrip(" \t")
+        if cand_s and cand_s[0] not in ("'", '"') and (" " in cand_s or "\t" in cand_s):
+            if os.path.exists(os.path.expanduser(cand_s)):
+                return [cand_s]
+            for m_flag in re.finditer(r"[ \t]+(?=--?[A-Za-z])", cand_s):
+                prefix = cand_s[: m_flag.start()]
+                if (" " in prefix or "\t" in prefix) and os.path.exists(os.path.expanduser(prefix)):
+                    tail_s = cand_s[m_flag.end() :]
+                    try:
+                        tail_toks = shlex.split(tail_s, posix=True)
+                    except ValueError:
+                        tail_toks = tail_s.split()
+                    return [prefix, *tail_toks]
         try:
             tokens = shlex.split(s, posix=True)
         except ValueError:
@@ -417,6 +436,22 @@ def _hub_parse_line(line):
     return tokens
 
 
+def _installed_disk_version():
+    """Read the installed `aniterm-cli` version fresh from disk after an in-hub upgrade."""
+    import importlib
+    import importlib.metadata
+
+    importlib.invalidate_caches()
+    for pkg_name in ("aniterm-cli", "aniterm"):
+        try:
+            ver = importlib.metadata.version(pkg_name)
+            if ver:
+                return ver
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    return None
+
+
 def _interactive_launcher(version, color_mode="auto"):
     """Persistent interactive aniterm hub when a user runs bare `aniterm` in a TTY.
 
@@ -425,7 +460,8 @@ def _interactive_launcher(version, color_mode="auto"):
     Returns to the hub after playback finishes until `q` / `exit` / Ctrl-D.
     """
     from pathlib import Path
-    from aniterm.config import get_resume_entry, load_config
+    from aniterm.config import _is_placeholder_title, get_resume_entry, load_config
+    from aniterm.sources import VIDEO_EXTENSIONS
     from aniterm.ui import (
         Style,
         format_bytes,
@@ -438,10 +474,12 @@ def _interactive_launcher(version, color_mode="auto"):
     )
 
     st = Style(use_color(color_mode, sys.stdout), stream=sys.stdout)
-    vid_exts = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".ts", ".flv"}
+    vid_exts = VIDEO_EXTENSIONS
+    hub_upgraded = False
     hub_commands = (
         *SUBCOMMANDS,
         *SUBCOMMAND_ALIASES,
+        "resume",
         "version",
         "cd",
         "ls",
@@ -499,7 +537,7 @@ def _interactive_launcher(version, color_mode="auto"):
     def _print_hub_shortcuts():
         safe_print(f"\n{section_header('Hub shortcuts', style=st)}")
         rows = [
-            ("c", "Resume last watched video", "d", "Play demo"),
+            ("c / resume", "Resume last watched video", "d", "Play demo"),
             ("1..5 / f", "Play video from folder", "ls / cd", "Browse folders"),
             ("version", "Show aniterm version", "update", "Check/install updates"),
             ("clear", "Redraw hub", "q / exit", "Leave aniterm"),
@@ -512,12 +550,14 @@ def _interactive_launcher(version, color_mode="auto"):
         if show_banner:
             safe_print(format_wordmark(version, color_mode=color_mode, stream=sys.stdout))
             print()
-        try:
-            from aniterm.update import get_update_notice
+        upd = None
+        if not hub_upgraded:
+            try:
+                from aniterm.update import get_update_notice
 
-            upd = get_update_notice(current_version=version, start_refresh=show_banner, cfg=load_config())
-        except Exception:
-            upd = None
+                upd = get_update_notice(current_version=version, start_refresh=show_banner, cfg=load_config())
+            except Exception:
+                upd = None
         if upd and upd.get("latest_version") and upd.get("update_available", True):
             arrow = "→" if (st.enabled and st.unicode) else "->"
             safe_print(
@@ -670,15 +710,20 @@ def _interactive_launcher(version, color_mode="auto"):
                 )
             continue
 
-        # Normalize case for known subcommands/aliases and handle single-token quick picks (c, d, f, 1..N).
+        # Normalize case for known subcommands/aliases and handle single-token quick picks (c, resume, d, f, 1..N).
         run_argv = tokens
         if head in SUBCOMMANDS or head in SUBCOMMAND_ALIASES:
             run_argv = [head, *tokens[1:]]
-        elif head == "c" and (len(tokens) == 1 or (tokens[1].startswith("-") and not Path(tokens[0]).exists())):
-            last = get_resume_entry()
-            if not last:
-                safe_print(f"  {st.dot()} No watch history to resume yet — play a video or type {st.bold('d')} for the demo.")
-                continue
+        elif (
+            (head == "c" and (len(tokens) == 1 or (tokens[1].startswith("-") and not Path(tokens[0]).exists())))
+            or (head == "resume" and not (len(tokens) == 1 and Path(tokens[0]).is_file()))
+        ):
+            has_explicit_target = any(not t.startswith("-") for t in tokens[1:])
+            if not has_explicit_target:
+                last = get_resume_entry()
+                if not last:
+                    safe_print(f"  {st.dot()} No watch history to resume yet — play a video or type {st.bold('d')} for the demo.")
+                    continue
             run_argv = ["play", "-c", *tokens[1:]]
         elif head == "d" and (len(tokens) == 1 or (tokens[1].startswith("-") and not Path(tokens[0]).exists())):
             run_argv = ["demo", *tokens[1:]]
@@ -709,11 +754,19 @@ def _interactive_launcher(version, color_mode="auto"):
                     and any(t not in TOP_FLAGS for t in run_argv)
                 )
             )
+        is_update_cmd = (
+            run_argv[0] in ("update", "upgrade")
+            and not any(t in ("--check", "--dry-run", "--json", "-h", "--help") for t in run_argv[1:])
+        )
+        pre_disk_ver = _installed_disk_version() if is_update_cmd else None
+        cmd_rc = None
         try:
-            main(run_argv)
+            cmd_rc = main(run_argv)
         except SystemExit as exc:
             # Subcommands like `--help` or bad flags call sys.exit(); keep the interactive hub alive!
-            if isinstance(exc.code, str) and exc.code.strip():
+            if isinstance(exc.code, int):
+                cmd_rc = exc.code
+            elif isinstance(exc.code, str) and exc.code.strip():
                 safe_print(
                     format_error(exc.code.strip(), "Type `?` for help or `doctor` to diagnose.", color_mode=color_mode),
                     file=sys.stderr,
@@ -725,6 +778,32 @@ def _interactive_launcher(version, color_mode="auto"):
                 format_error(str(exc), "Type `?` for help or `doctor` to diagnose.", color_mode=color_mode),
                 file=sys.stderr,
             )
+
+        if is_update_cmd and cmd_rc == 0:
+            disk_ver = _installed_disk_version()
+            upgraded_on_disk = bool(
+                disk_ver
+                and (disk_ver != pre_disk_ver if pre_disk_ver else disk_ver != version)
+            )
+            if upgraded_on_disk:
+                if os.name != "nt" and sys.platform != "win32":
+                    safe_print(f"  {st.ok()} [aniterm] Reloading {st.bold(f'v{disk_ver}')} ...", flush=True)
+                    sibling = Path(sys.executable).parent / "aniterm"
+                    try:
+                        if sibling.is_file() and os.access(sibling, os.X_OK):
+                            os.execv(str(sibling), [str(sibling)])
+                        else:
+                            os.execv(sys.executable, [sys.executable, "-m", "aniterm.cli"])
+                    except OSError:
+                        hub_upgraded = True
+                        safe_print(
+                            f"  {st.ok()} Upgraded to {st.bold(f'v{disk_ver}')} — restart `aniterm` to load the new version."
+                        )
+                else:
+                    hub_upgraded = True
+                    safe_print(
+                        f"  {st.ok()} Upgraded to {st.bold(f'v{disk_ver}')} — restart `aniterm` to load the new version."
+                    )
 
         if is_playback:
             print()
@@ -817,7 +896,7 @@ def _cmd_play(rest):
     from pathlib import Path
     import random
     import threading
-    from aniterm.config import get_resume_entry, load_config
+    from aniterm.config import _is_placeholder_title, get_resume_entry, load_config
     from aniterm.ui import format_error
 
     cfg = load_config()
@@ -846,6 +925,8 @@ def _cmd_play(rest):
         raw_inputs = [entry["source"]]
         if args.start is None:
             args.start = float(entry.get("pos_s", 0.0))
+        if not args.title and not _is_placeholder_title(entry.get("title")):
+            args.title = str(entry["title"])
 
     if not raw_inputs:
         print(format_error("Missing video input.", "Pass a file, folder, URL, `-`, or run `aniterm demo`.", color_mode=args.color), file=sys.stderr)
@@ -869,20 +950,29 @@ def _cmd_play(rest):
     if args.stats:
         args.stats = Path(normalize_local_path(args.stats))
 
-    if len(raw_inputs) == 1:
-        tok = raw_inputs[0]
-        if tok not in ("-", "pipe:0") and not is_url(tok) and not is_capture(tok) and not Path(tok).expanduser().exists() and not any(c in tok for c in "*?["):
-            guess = difflib.get_close_matches(tok, (*SUBCOMMANDS, *SUBCOMMAND_ALIASES), n=1, cutoff=0.6)
-            if guess:
-                print(
-                    format_error(
-                        f"Unknown command or missing file: {tok}",
-                        f"Did you mean `aniterm {guess[0]}`? (Or pass `./{tok}` for a local file.)",
-                        color_mode=args.color,
-                    ),
-                    file=sys.stderr,
+    # Validate ALL inputs BEFORE opening Cinema Mode so typos (`delete aniterm`) or bad paths fail immediately.
+    for idx_tok, tok in enumerate(raw_inputs):
+        if (
+            tok not in ("-", "pipe:0")
+            and not is_url(tok)
+            and not is_capture(tok)
+            and not Path(tok).expanduser().exists()
+            and not any(c in tok for c in "*?[")
+        ):
+            if idx_tok == 0:
+                guess = difflib.get_close_matches(
+                    tok, (*SUBCOMMANDS, *SUBCOMMAND_ALIASES, "resume", "version"), n=1, cutoff=0.6
                 )
-                return 2
+                if guess:
+                    print(
+                        format_error(
+                            f"Unknown command or missing file: {tok}",
+                            f"Did you mean `aniterm {guess[0]}`? (Or pass `./{tok}` for a local file.)",
+                            color_mode=args.color,
+                        ),
+                        file=sys.stderr,
+                    )
+                    return 2
             print(
                 format_error(
                     f"Video file not found: {tok}",
@@ -994,7 +1084,7 @@ def _cmd_play(rest):
                 print(
                     format_error(
                         "ffprobe not found on PATH",
-                        "Install ffmpeg (`sudo apt install ffmpeg` or `brew install ffmpeg`) and re-run `aniterm doctor`.",
+                        "Install ffmpeg (`sudo apt install ffmpeg`, `brew install ffmpeg`, or `winget install Gyan.FFmpeg`) and re-run `aniterm doctor`.",
                         color_mode=args.color,
                     ),
                     file=sys.stderr,
@@ -1021,13 +1111,15 @@ def _cmd_play(rest):
 
         # Optional per-file / per-URL resume when `-c` is combined with an explicit input
         start_s = args.start
-        if start_s is None:
-            if args.resume:
-                canonical_src = getattr(src, "original_url", None) or spec
-                ent = get_resume_entry(canonical_src) or get_resume_entry(src.video_url)
+        if args.resume:
+            canonical_src = getattr(src, "original_url", None) or spec
+            ent = get_resume_entry(canonical_src) or get_resume_entry(src.video_url)
+            if start_s is None:
                 start_s = float(ent["pos_s"]) if ent else 0.0
-            else:
-                start_s = 0.0
+            if ent and not _is_placeholder_title(ent.get("title")) and not args.title:
+                src.title = str(ent["title"])
+        elif start_s is None:
+            start_s = 0.0
 
         size = shutil.get_terminal_size((120, 36))
         rows, cols, top, left = play_mod.fit_grid(size.columns, size.lines, aspect)
@@ -1158,8 +1250,16 @@ def _cmd_export(rest):
 
     st = Style(use_color(args.color, sys.stdout), stream=sys.stdout)
     sep = f" {st.sep()} "
+    split_supported_exts = (".png", ".mp4", ".webm", ".gif")
     try:
         out_ext = args.output.suffix.lower()
+        split_effective = bool(args.split and not args.preview_stream and out_ext in split_supported_exts)
+        if args.split and not split_effective:
+            st_err = Style(use_color(args.color, sys.stderr), stream=sys.stderr)
+            safe_print(
+                f"{st_err.warn()} `--split` is only supported for {', '.join(split_supported_exts)}; exporting single view.",
+                file=sys.stderr,
+            )
         if args.preview_stream or out_ext == ".sh":
             preview_tier = "octants" if args.glyphs in (None, "auto") else args.glyphs
             cols_sh = 120 if args.cols is None else args.cols
@@ -1179,14 +1279,14 @@ def _cmd_export(rest):
                 args.source, args.output, start=args.start, duration=args.duration,
                 cols=cols_clip, rows=args.rows, net_spec=args.net,
                 glyph_tier=clip_tier, keep_bias=args.keep_bias,
-                split=args.split, include_audio=not args.no_audio, offline=args.offline,
+                split=split_effective, include_audio=not args.no_audio, offline=args.offline,
                 quiet=args.quiet,
             )
             n_f = int(res["frames"])
             meta_parts = [f"{n_f} frame{'s' if n_f != 1 else ''}", res["grid"], res["glyph_tier"]]
             if res.get("size_bytes"):
                 meta_parts.append(format_bytes(res["size_bytes"]))
-            if args.split:
+            if split_effective:
                 meta_parts.append("split A/B")
             safe_print(f"{st.ok()} {st.bold('Exported')}  {res['output']}")
             safe_print(kv_row("Details", sep.join(meta_parts), width=8, style=st))

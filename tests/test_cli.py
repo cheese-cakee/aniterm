@@ -824,3 +824,289 @@ def test_cmd_play_youtube_resume_fullscreen_fast_stream_and_no_default_loop(monk
     finally:
         monkeypatch.setattr(cli_mod, "main", orig_main)
     assert dispatched == [["play", "-c"]]
+
+
+def test_hub_auto_reload_after_update_posix_and_windows(monkeypatch, tmp_path, capsys):
+    """Hub auto-reloads via os.execv on POSIX and suppresses stale update banner on Windows after `update`."""
+    import builtins
+    import importlib
+    import importlib.metadata
+    import time
+    from aniterm import cli as cli_mod
+    from aniterm import update as update_mod
+
+    monkeypatch.chdir(tmp_path)
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+    monkeypatch.setenv("ANITERM_CACHE_DIR", str(cache_root))
+    monkeypatch.setenv("ANITERM_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.setenv("ANITERM_NO_UPDATE_CHECK", "1")
+
+    # 1. _installed_disk_version invalidates caches and reads importlib.metadata.version("aniterm-cli").
+    inv_calls = []
+    monkeypatch.setattr(importlib, "invalidate_caches", lambda: inv_calls.append(True))
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "0.6.4" if name == "aniterm-cli" else "0.0.0")
+    assert cli_mod._installed_disk_version() == "0.6.4"
+    assert len(inv_calls) == 1
+
+    # 2. POSIX hub: no spurious reload on --check, --json, editable lag (pre==post != version),
+    #    or Ctrl-C (cmd_rc is None); real upgrade execs into sibling `Path(sys.executable).parent / "aniterm"`
+    #    (ignoring unrelated `aniterm` on PATH) or falls back to `[sys.executable, "-m", "aniterm.cli"]`.
+    exec_calls = []
+    env_bin_dir = tmp_path / "venv" / "bin"
+    env_bin_dir.mkdir(parents=True)
+    fake_py = env_bin_dir / "python"
+    fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_py.chmod(0o755)
+    sibling_bin = env_bin_dir / "aniterm"
+    sibling_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    sibling_bin.chmod(0o755)
+    unrelated_path_bin = tmp_path / "other_bin" / "aniterm"
+    unrelated_path_bin.parent.mkdir()
+    unrelated_path_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    unrelated_path_bin.chmod(0o755)
+
+    class _ExecCalled(BaseException):
+        pass
+
+    def _fake_execv(exe, argv):
+        exec_calls.append((exe, list(argv)))
+        raise _ExecCalled()
+
+    disk_state = {"ver": "0.6.3"}
+    monkeypatch.setattr("os.name", "posix")
+    monkeypatch.setattr(sys, "executable", str(fake_py))
+    monkeypatch.setenv("PATH", str(unrelated_path_bin.parent))
+    monkeypatch.setattr("os.execv", _fake_execv)
+    monkeypatch.setattr(cli_mod, "_installed_disk_version", lambda: disk_state["ver"])
+
+    orig_main = cli_mod.main
+
+    # 2a. Editable lag (`pre == post == "0.6.2"` != running `"0.6.3"`), `--check`, `--json`, and Ctrl-C never reload.
+    disk_state["ver"] = "0.6.2"
+
+    def _no_upgrade_main(argv=None):
+        if argv == ["update", "--ctrlc"]:
+            raise KeyboardInterrupt()
+        return 0
+
+    monkeypatch.setattr(cli_mod, "main", _no_upgrade_main)
+    no_reload_inputs = iter(["update --check", "update --json", "update --ctrlc", "update", "q"])
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(no_reload_inputs))
+    try:
+        assert cli_mod._interactive_launcher("0.6.3", color_mode="never") == 0
+    finally:
+        monkeypatch.setattr(cli_mod, "main", orig_main)
+    assert exec_calls == []
+
+    # 2b. Real upgrade transitions disk version 0.6.3 -> 0.6.4 and execs sibling `aniterm` (NOT PATH hijack).
+    disk_state["ver"] = "0.6.3"
+
+    def _upgrading_main(argv=None):
+        if argv == ["update", "--yes"]:
+            disk_state["ver"] = "0.6.4"
+        return 0
+
+    monkeypatch.setattr(cli_mod, "main", _upgrading_main)
+    inputs = iter(["update --yes"])
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(inputs))
+    try:
+        try:
+            cli_mod._interactive_launcher("0.6.3", color_mode="never")
+        except _ExecCalled:
+            pass
+    finally:
+        monkeypatch.setattr(cli_mod, "main", orig_main)
+
+    assert exec_calls == [(str(sibling_bin), [str(sibling_bin)])]
+    assert "Reloading" in capsys.readouterr().out
+
+    # 2c. Without sibling `aniterm`, falls back to `[sys.executable, "-m", "aniterm.cli"]` (still ignoring PATH).
+    sibling_bin.unlink()
+    exec_calls.clear()
+    disk_state["ver"] = "0.6.3"
+    monkeypatch.setattr(cli_mod, "main", _upgrading_main)
+    inputs2 = iter(["update --yes"])
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(inputs2))
+    try:
+        try:
+            cli_mod._interactive_launcher("0.6.3", color_mode="never")
+        except _ExecCalled:
+            pass
+    finally:
+        monkeypatch.setattr(cli_mod, "main", orig_main)
+    assert exec_calls == [(str(fake_py), [str(fake_py), "-m", "aniterm.cli"])]
+
+    # 3. Windows hub: sets hub_upgraded=True, prints restart note, suppresses stale update notice on redraw.
+    monkeypatch.delenv("ANITERM_NO_UPDATE_CHECK", raising=False)
+    for key in ("ANITERM_OFFLINE", "NO_UPDATE_NOTIFIER", "CI", "GITHUB_ACTIONS"):
+        monkeypatch.delenv(key, raising=False)
+    update_mod.write_update_cache(
+        {
+            "checked_at": time.time(),
+            "latest_version": "0.6.4",
+            "source": "pypi",
+            "release_url": "https://pypi.org/project/aniterm-cli/0.6.4/",
+            "ttl_seconds": 86400,
+        },
+        cache_root=cache_root,
+    )
+    monkeypatch.setattr(update_mod, "_is_tty", lambda _s: True)
+    monkeypatch.setattr(update_mod, "_spawn_background_refresh", lambda *a, **k: None)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    disk_state["ver"] = "0.6.3"
+
+    def _win_upgrading_main(argv=None):
+        if argv == ["upgrade"]:
+            disk_state["ver"] = "0.6.4"
+        return 0
+
+    win_inputs = iter(["upgrade", "clear", "q"])
+    monkeypatch.setattr(cli_mod, "main", _win_upgrading_main)
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(win_inputs))
+    try:
+        rc_win = cli_mod._interactive_launcher("0.6.3", color_mode="never")
+    finally:
+        monkeypatch.setattr(cli_mod, "main", orig_main)
+    out_win = capsys.readouterr().out
+    assert rc_win == 0
+    assert "restart `aniterm`" in out_win
+    # First banner showed Update available once; after `upgrade` + `clear`, it must NOT appear a second time!
+    assert out_win.count("Update available") == 1
+
+
+def test_resume_alias_cli_and_hub_and_title_preservation(monkeypatch, tmp_path):
+    """`resume` works in CLI & hub, and resuming cached/hash-named files preserves the real title."""
+    import builtins
+    import os
+    from aniterm import cli as cli_mod
+    from aniterm import play as play_mod
+    from aniterm.config import get_resume_entry, save_watch_position
+    from aniterm.sources import MediaSource
+
+    monkeypatch.chdir(tmp_path)
+    cache_root = tmp_path / "cache"
+    monkeypatch.setenv("ANITERM_CACHE_DIR", str(cache_root))
+    monkeypatch.setenv("ANITERM_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.setenv("ANITERM_NO_UPDATE_CHECK", "1")
+
+    # 1. Top-level normalize_argv maps `resume` -> `play -c`, unless literal file `./resume` exists.
+    assert normalize_argv(["resume"]) == ["play", "-c"]
+    assert normalize_argv(["resume", "--no-audio"]) == ["play", "-c", "--no-audio"]
+    (tmp_path / "resume").write_bytes(b"fake")
+    assert normalize_argv(["resume"]) == ["play", "resume"]
+    (tmp_path / "resume").unlink()
+
+    # 2. config.save_watch_position preserves richer previous title when incoming title is blank or 16-hex hash.
+    cached_mkv = tmp_path / "8218dba83081f950.mkv"
+    cached_mkv.write_bytes(b"fake")
+    save_watch_position(str(cached_mkv), 20.0, duration_s=120.0, title="JJK S2 OP (SPECIALZ)", cache_root=cache_root)
+    save_watch_position(str(cached_mkv), 35.0, duration_s=120.0, title="8218dba83081f950", cache_root=cache_root)
+    ent = get_resume_entry(str(cached_mkv), cache_root=cache_root)
+    assert ent is not None and ent["title"] == "JJK S2 OP (SPECIALZ)" and ent["pos_s"] == 35.0
+    save_watch_position(str(cached_mkv), 45.0, duration_s=120.0, title="", cache_root=cache_root)
+    ent2 = get_resume_entry(str(cached_mkv), cache_root=cache_root)
+    assert ent2 is not None and ent2["title"] == "JJK S2 OP (SPECIALZ)" and ent2["pos_s"] == 45.0
+
+    # 3. `aniterm resume` forwards saved title into resolve_source & play so cached hash stem never overwrites it.
+    seen_titles = []
+    monkeypatch.setattr("aniterm.cinema.enforce_cinema_quality", lambda *a, **k: None)
+    monkeypatch.setattr("shutil.get_terminal_size", lambda fallback=(120, 36): os.terminal_size((200, 60)))
+    monkeypatch.setattr(
+        "aniterm.sources.resolve_source",
+        lambda spec, **kw: MediaSource(video_url=spec, title=kw.get("title") or Path(spec).stem),
+    )
+    monkeypatch.setattr(
+        "aniterm.subtitles.probe_media_info",
+        lambda *a, **k: {"fps": 24.0, "aspect": 16.0 / 9.0, "duration": 120.0, "audio_tracks": [], "subtitle_tracks": []},
+    )
+    monkeypatch.setattr(
+        play_mod,
+        "play",
+        lambda ns, rows, cols, top, left, fps, aspect=None, source=None, media_info=None: (
+            seen_titles.append(source.title),
+            {"user_quit": True, "nav": None},
+        )[1],
+    )
+    assert cli_main(["resume"]) == 0
+    assert seen_titles == ["JJK S2 OP (SPECIALZ)"]
+
+    # 4. Hub recognizes `resume` and `aniterm resume`.
+    dispatched = []
+    orig_main = cli_mod.main
+    monkeypatch.setattr(cli_mod, "main", lambda argv=None: (dispatched.append(list(argv or [])), 0)[1])
+    hub_inputs = iter(["resume", "aniterm resume --no-audio", "q"])
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": next(hub_inputs))
+    try:
+        assert cli_mod._interactive_launcher("0.6.3", color_mode="never") == 0
+    finally:
+        monkeypatch.setattr(cli_mod, "main", orig_main)
+    assert dispatched == [["play", "-c"], ["play", "-c", "--no-audio"]]
+
+
+def test_pre_cinema_validation_unquoted_posix_spaces_video_exts_and_export_split(monkeypatch, tmp_path, capsys):
+    """Multi-word typos never launch Cinema; existing unquoted POSIX space paths stay intact; export --split warns on text formats."""
+    import builtins
+    from aniterm import cli as cli_mod
+    from aniterm.cli import _hub_parse_line
+
+    # 1. Existing unquoted POSIX path with spaces stays a single token (with or without flags / leading `aniterm`).
+    spaced_dir = tmp_path / "My Anime Folder"
+    spaced_dir.mkdir()
+    spaced_file = spaced_dir / "Episode 01 Final.mp4"
+    spaced_file.write_bytes(b"fake")
+    assert _hub_parse_line(str(spaced_file)) == [str(spaced_file)]
+    assert _hub_parse_line(f"{spaced_file} --no-audio --loop") == [str(spaced_file), "--no-audio", "--loop"]
+    assert _hub_parse_line(f"aniterm {spaced_file} --no-audio") == [str(spaced_file), "--no-audio"]
+
+    # 2. Multi-word typo (`delete aniterm`) or missing second file fails BEFORE enforce_cinema_quality!
+    cinema_called = []
+    monkeypatch.setattr(
+        "aniterm.cinema.enforce_cinema_quality",
+        lambda *a, **k: (cinema_called.append(True), 0)[1],
+    )
+    rc_typo = cli_main(["delete", "aniterm"])
+    err_typo = capsys.readouterr().err
+    assert rc_typo == 1 and "Video file not found: delete" in err_typo and cinema_called == []
+
+    rc_second = cli_main([str(spaced_file), str(tmp_path / "nope.mp4")])
+    err_second = capsys.readouterr().err
+    assert rc_second == 1 and "Video file not found" in err_second and cinema_called == []
+
+    # 3. Missing ffprobe error hint includes `winget install Gyan.FFmpeg`.
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    monkeypatch.setattr(
+        "aniterm.subtitles.probe_media_info",
+        lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError(2, "No such file", "ffprobe")),
+    )
+    monkeypatch.setattr("aniterm.cinema.enforce_cinema_quality", lambda *a, **k: None)
+    rc_ff = cli_main([str(spaced_file)])
+    err_ff = capsys.readouterr().err
+    assert rc_ff == 1 and "winget install Gyan.FFmpeg" in err_ff
+
+    # 4. Hub directory scan uses VIDEO_EXTENSIONS (includes .mts / .wmv / .ogv).
+    mts_file = tmp_path / "clip.mts"
+    mts_file.write_bytes(b"fake")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ANITERM_NO_UPDATE_CHECK", "1")
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": "q")
+    assert cli_mod._interactive_launcher("0.6.3", color_mode="never") == 0
+    assert "clip.mts" in capsys.readouterr().out
+
+    # 5. `_cmd_export --split` warns & omits `split A/B` on `.cast`, keeps `split A/B` on `.png`.
+    seen_splits = []
+
+    def _fake_export(src, out, **kw):
+        seen_splits.append((Path(out).suffix, kw.get("split")))
+        return {"output": str(out), "frames": 1, "grid": "80x24", "glyph_tier": "full", "size_bytes": 100}
+
+    monkeypatch.setattr("aniterm.export.export_clip", _fake_export)
+    rc_cast = cli_main(["export", str(spaced_file), "-o", str(tmp_path / "a.cast"), "--split", "--color=never"])
+    cap_cast = capsys.readouterr()
+    assert rc_cast == 0 and "split A/B" not in cap_cast.out and "--split" in cap_cast.err
+
+    rc_png = cli_main(["export", str(spaced_file), "-o", str(tmp_path / "a.png"), "--split", "--color=never"])
+    cap_png = capsys.readouterr()
+    assert rc_png == 0 and "split A/B" in cap_png.out and cap_png.err == ""
+    assert seen_splits == [(".cast", False), (".png", True)]

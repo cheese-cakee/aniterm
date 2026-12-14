@@ -1,4 +1,4 @@
-"""Train GlyphNetV3 (stock 743 Cascadia Mono or custom VQ-1024 PUA masks):
+"""Train GlyphNetV3 (stock 739 Cascadia Mono or custom VQ-1024 PUA masks):
   Stage 1: Structured Top-16 Gumbel-STE + uint8 QAT-STE + real TBPTT (T=8) + anti-Goodhart multi-scale Oklab/ink/VGG.
   Stage 2: Strided (3,5) lattice RLOO + exact C v3 ANSI wire-cost (ansi_diff_batch) + snapped prev_shown feedback + FiLM lambda.
 

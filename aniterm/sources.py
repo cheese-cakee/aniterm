@@ -25,6 +25,7 @@ DIRECT_MEDIA_EXTS = VIDEO_EXTENSIONS | {".m3u8", ".mpd"}
 PLAYLIST_EXTENSIONS = {".m3u", ".m3u8"}
 URL_SCHEMES = ("http://", "https://", "rtmp://", "rtmps://", "rtsp://", "rtp://", "udp://")
 CAPTURE_SCHEMES = ("v4l2://", "avfoundation://", "dshow://", "x11grab://")
+_V4L2_DEVICE_RE = re.compile(r"^/dev/video\d+$")
 
 MEDIA_CACHE_MAX_BYTES = 512 * 1024 * 1024  # 512 MiB LRU media cache for yt-dlp downloads
 
@@ -69,8 +70,9 @@ def is_url(spec):
 
 
 def is_capture(spec):
-    low = str(spec).strip().lower()
-    return low == "webcam" or low.startswith(CAPTURE_SCHEMES)
+    raw = str(spec).strip()
+    low = raw.lower()
+    return low == "webcam" or low.startswith(CAPTURE_SCHEMES) or bool(_V4L2_DEVICE_RE.match(raw))
 
 
 def _is_wsl(env=None) -> bool:
@@ -1110,7 +1112,8 @@ def _resolve_ytdlp_cached(
 
 
 def _capture_source(spec, fps_override=None):
-    low = str(spec).strip().lower()
+    raw = str(spec).strip()
+    low = raw.lower()
     if low == "webcam":
         if sys.platform == "darwin":
             fmt, inp = "avfoundation", "0"
@@ -1118,12 +1121,14 @@ def _capture_source(spec, fps_override=None):
             fmt, inp = "dshow", "video=Integrated Camera"
         else:
             fmt, inp = "v4l2", "/dev/video0"
+    elif _V4L2_DEVICE_RE.match(raw):
+        fmt, inp = "v4l2", raw
     else:
-        fmt, _, inp = str(spec).partition("://")
+        fmt, _, inp = raw.partition("://")
     in_args = ["-f", fmt, "-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "32768", "-analyzeduration", "250000"]
     return MediaSource(
         video_url=inp,
-        title=f"live:{spec}",
+        title=f"live:{raw}",
         seekable=False,
         is_live=True,
         is_capture=True,

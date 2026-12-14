@@ -55,6 +55,7 @@ MOUSE_ON = b"\x1b[?1000h\x1b[?1006h"
 MOUSE_OFF = b"\x1b[?1000l\x1b[?1006l"
 DEFAULT_NET = DEFAULT_PRESET
 STDERR_MAX_BYTES = 8192
+HISTORY_SAVE_INTERVAL_S = 5.0
 
 
 _CTYPES_DATA = ctypes.Array.__base__
@@ -1533,6 +1534,34 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
     too_small = False
     last_cells = None
 
+    orig_url = getattr(source, "original_url", None) or None
+    if not orig_url:
+        raw_arg_video = getattr(args, "video", None)
+        if raw_arg_video is not None and is_url(str(raw_arg_video)) and str(raw_arg_video) != str(source.video_url):
+            orig_url = str(raw_arg_video)
+    has_user_auth_headers = bool(
+        getattr(args, "header", None)
+        or getattr(args, "referrer", None)
+        or getattr(args, "user_agent", None)
+    )
+    resolved_from_canonical = bool(orig_url) and str(orig_url) != str(source.video_url)
+    history_src = orig_url or source.video_url
+    # Persist canonical yt-dlp URLs even when yt-dlp attached CDN HTTP headers for direct streaming,
+    # while still skipping header-gated direct URLs (--direct / ani-cli --referrer) that cannot resume bare.
+    can_save_history = (resolved_from_canonical and not has_user_auth_headers) or (not source.headers)
+    last_history_save_t = time.monotonic()
+
+    def _persist_watch_position(pos_s, *, ignore_errors=False):
+        if not (save_history and source.seekable and rendered > 0 and can_save_history):
+            return False
+        try:
+            save_watch_position(history_src, pos_s, duration_s=duration_s, title=source.title)
+            return True
+        except Exception:
+            if not ignore_errors:
+                raise
+            return False
+
     def _current_sub_label():
         cues = sub_cues
         if not subs_enabled or (not cues and sub_burn_idx is None):
@@ -2263,6 +2292,12 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                         renderer.sync_shown(shown)
             else:
                 output.submit(cells)
+
+            if can_save_history and save_history and source.seekable and not paused and media_pos_s >= 2.0:
+                now_m = time.monotonic()
+                if (now_m - last_history_save_t) >= HISTORY_SAVE_INTERVAL_S:
+                    last_history_save_t = now_m
+                    _persist_watch_position(media_pos_s, ignore_errors=True)
     except KeyboardInterrupt:
         user_quit = True
     finally:
@@ -2324,23 +2359,7 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
         elif hasattr(_torch, "mps") and hasattr(_torch.mps, "empty_cache") and _torch.backends.mps.is_available():
             _torch.mps.empty_cache()
 
-    orig_url = getattr(source, "original_url", None) or None
-    if not orig_url:
-        raw_arg_video = getattr(args, "video", None)
-        if raw_arg_video is not None and is_url(str(raw_arg_video)) and str(raw_arg_video) != str(source.video_url):
-            orig_url = str(raw_arg_video)
-    has_user_auth_headers = bool(
-        getattr(args, "header", None)
-        or getattr(args, "referrer", None)
-        or getattr(args, "user_agent", None)
-    )
-    resolved_from_canonical = bool(orig_url) and str(orig_url) != str(source.video_url)
-    history_src = orig_url or source.video_url
-    # Persist canonical yt-dlp URLs even when yt-dlp attached CDN HTTP headers for direct streaming,
-    # while still skipping header-gated direct URLs (--direct / ani-cli --referrer) that cannot resume bare.
-    can_save_history = (resolved_from_canonical and not has_user_auth_headers) or (not source.headers)
-    if save_history and source.seekable and rendered > 0 and can_save_history:
-        save_watch_position(history_src, media_pos_s, duration_s=duration_s, title=source.title)
+    _persist_watch_position(media_pos_s)
 
     if play_chunk_start is not None:
         active_play_s += time.perf_counter() - play_chunk_start

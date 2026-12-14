@@ -20,10 +20,19 @@ from pathlib import Path
 ANITERM_WT_GUID = "{" + str(uuid.uuid5(uuid.NAMESPACE_URL, "https://github.com/cheese-cakee/aniterm#wt-profile")) + "}"
 
 
+def _resolve_setup_font_size(font_size) -> int:
+    if font_size is not None:
+        return int(font_size)
+    from aniterm.cinema import _cinema_font_size
+
+    return _cinema_font_size()
+
+
 def build_wt_fragment(vq1024=False, distro=None, font_size=6):
-    """Build a schema-valid Windows Terminal JSON Fragment dictionary for pitch-black 6pt Cinema Mode."""
+    """Build a schema-valid Windows Terminal JSON Fragment dictionary for pitch-black Cinema Mode."""
     import sys
 
+    fs = _resolve_setup_font_size(font_size)
     face = "Cascadia Mono, Aniterm VQ1024" if vq1024 else "Cascadia Mono"
     if distro is None:
         if sys.platform == "win32":
@@ -40,7 +49,7 @@ def build_wt_fragment(vq1024=False, distro=None, font_size=6):
                 "commandline": cmdline,
                 "font": {
                     "face": face,
-                    "size": int(font_size),
+                    "size": fs,
                     "cellWidth": "0.6",
                     "cellHeight": "1.2",
                     "builtinGlyphs": True,
@@ -118,6 +127,7 @@ def install_wt_fragment(target_path, fragment_dict):
 
 def terminal_config_snippets(vq1024=False, font_size=6):
     """Return safe copy-pasteable config snippets for major macOS/Linux terminals (never mutating user configs)."""
+    font_size = _resolve_setup_font_size(font_size)
     if vq1024:
         return {
             "Ghostty (~/.config/ghostty/config)": (
@@ -186,6 +196,8 @@ def run_setup(apply=False, vq1024=False, distro=None, font_size=6, stream=None, 
     """Print terminal setup instructions, and optionally write the Windows Terminal JSON Fragment."""
     import sys
     from aniterm.ui import Style, kv_row, safe_print, section_header, use_color
+
+    font_size = _resolve_setup_font_size(font_size)
 
     out = stream if stream is not None else sys.stdout
     st = Style(use_color(color_mode, out), stream=out)
