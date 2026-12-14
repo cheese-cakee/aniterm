@@ -149,3 +149,41 @@ def test_demo_synthetic_mode_runs_offline_and_prints_summary(monkeypatch, capsys
     assert "120x36" not in err or "frames @" in err
     assert "frames @" in err
     assert "aniterm video.mp4" in err
+
+
+def test_demo_skips_remote_ffprobe_when_direct_stream_provides_metadata(monkeypatch):
+    """Fast direct stream MediaSource with fps/aspect/duration must skip redundant network `probe_media_info`."""
+    from aniterm import play as play_mod
+    from aniterm.sources import MediaSource
+
+    played = []
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(shutil, "get_terminal_size", lambda fallback=(120, 36): os.terminal_size((120, 36)))
+    monkeypatch.setattr(
+        "aniterm.sources.resolve_source",
+        lambda spec, **kw: MediaSource(
+            video_url="https://rr1.googlevideo.com/v",
+            audio_url="https://rr1.googlevideo.com/a",
+            title=kw.get("title", "demo"),
+            fps_override=24.0,
+            aspect_override=16.0 / 9.0,
+            duration=90.0,
+            original_url=spec,
+        ),
+    )
+    monkeypatch.setattr(
+        "aniterm.subtitles.probe_media_info",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("probe_media_info should be skipped when metadata is populated")),
+    )
+    monkeypatch.setattr(
+        play_mod,
+        "play",
+        lambda ns, rows, cols, top, left, fps, aspect=None, source=None, media_info=None: played.append((fps, aspect, source, media_info)),
+    )
+
+    rc = demo_mod.run_demo(net_spec="v3.2", duration=5.0)
+    assert rc == 0
+    assert len(played) == 1
+    assert played[0][0] == 24.0 and abs(played[0][1] - (16.0 / 9.0)) < 1e-6
+    assert played[0][3]["duration"] == 90.0
+    assert played[0][2].original_url == demo_mod.DEMO_URL

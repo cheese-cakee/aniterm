@@ -675,6 +675,7 @@ def _interactive_launcher(version, color_mode="auto"):
         if head in SUBCOMMANDS or head in SUBCOMMAND_ALIASES:
             run_argv = [head, *tokens[1:]]
         elif head == "c" and (len(tokens) == 1 or (tokens[1].startswith("-") and not Path(tokens[0]).exists())):
+            last = get_resume_entry()
             if not last:
                 safe_print(f"  {st.dot()} No watch history to resume yet — play a video or type {st.bold('d')} for the demo.")
                 continue
@@ -922,7 +923,7 @@ def _cmd_play(rest):
     # Overlap source resolution + ffprobe for item 0 with importing PyTorch/CUDA player (~120 ms+ saved).
     import shutil
     import subprocess
-    from aniterm.subtitles import probe_media_info
+    from aniterm.subtitles import StreamTrack, probe_media_info
 
     def _prepare_item(spec):
         src = resolve_source(
@@ -939,10 +940,26 @@ def _cmd_play(rest):
             aspect_override=args.aspect,
             quiet=args.quiet,
         )
+        if is_url(spec) and not getattr(src, "original_url", None):
+            try:
+                src.original_url = spec
+            except AttributeError:
+                pass
         info = {}
+        src_dur = getattr(src, "duration", None)
         if src.is_stdin or src.is_live:
             fps = src.fps_override or 24.0
             aspect = src.aspect_override or (16.0 / 9.0)
+        elif is_url(src.video_url) and src.fps_override and src.aspect_override and src_dur is not None:
+            fps = float(src.fps_override)
+            aspect = float(src.aspect_override)
+            info = {
+                "fps": fps,
+                "aspect": aspect,
+                "duration": float(src_dur),
+                "audio_tracks": [] if src.audio_url else [StreamTrack("audio", 0, "auto")],
+                "subtitle_tracks": [],
+            }
         else:
             info = probe_media_info(src.video_url, headers=src.headers, input_args=src.input_args)
             fps, aspect = info["fps"], info["aspect"]
@@ -1002,11 +1019,12 @@ def _cmd_play(rest):
             print(format_error(str(exc), "Check URL/path or run `aniterm doctor`.", color_mode=args.color), file=sys.stderr)
             return 1
 
-        # Optional per-file resume when `-c` is combined with an explicit file
+        # Optional per-file / per-URL resume when `-c` is combined with an explicit input
         start_s = args.start
         if start_s is None:
             if args.resume:
-                ent = get_resume_entry(src.video_url)
+                canonical_src = getattr(src, "original_url", None) or spec
+                ent = get_resume_entry(canonical_src) or get_resume_entry(src.video_url)
                 start_s = float(ent["pos_s"]) if ent else 0.0
             else:
                 start_s = 0.0

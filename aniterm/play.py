@@ -848,6 +848,16 @@ def fit_grid(term_cols, term_rows, aspect):
     return rows, cols, (term_rows - rows) // 2, (term_cols - cols) // 2
 
 
+def _fit_clamped_grid(term_cols, term_rows, aspect):
+    """Fit grid to terminal dimensions while clamping coordinates safely below ANSI 3-digit limits."""
+    rows, cols, top, left = fit_grid(term_cols, term_rows, aspect)
+    if top + rows >= 1000:
+        rows = max(0, 999 - top)
+    if left + cols >= 1000:
+        cols = max(0, 999 - left)
+    return rows, cols, top, left
+
+
 def decoder(
     path, start, duration, width, height, fps=None, *,
     input_args=None, headers=None, seekable=True, sub_burn_index=None, is_capture=False,
@@ -1279,6 +1289,10 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
 
     info = media_info or {}
     duration_s = info.get("duration")
+    if duration_s is None:
+        src_dur = getattr(source, "duration", None)
+        if isinstance(src_dur, (int, float)) and src_dur > 0:
+            duration_s = float(src_dur)
     audio_tracks = list(info.get("audio_tracks") or [])
     sub_tracks = list(info.get("subtitle_tracks") or [])
     audio_track_idx = 0
@@ -1361,10 +1375,11 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
 
     # Decide if audio is actually available (never crash without ffplay, never blast SSH speakers)
     want_audio = bool(getattr(args, "audio", False)) and (not source.is_stdin or bool(source.audio_url))
+    probed_audio = "audio_tracks" in info and info.get("audio_tracks") is not None
     has_audio_stream = (
         bool(source.audio_url)
         or bool(audio_tracks)
-        or (not info and not source.is_stdin and (not source.is_live or is_url(source.video_url)))
+        or (not probed_audio and not source.is_stdin and (not source.is_live or is_url(source.video_url)))
     )
     audio_enabled = want_audio and has_audio_stream and can_play_audio_auto()
     audio_src = source.audio_url or source.video_url
@@ -1385,7 +1400,15 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
         toast_text = msg
         toast_until = time.perf_counter() + secs
 
+    try:
+        stdout_is_tty = bool(sys.stdout.isatty())
+    except Exception:
+        stdout_is_tty = False
     init_term_size = shutil.get_terminal_size((cols, rows))
+    if stdout_is_tty and source.seekable and init_term_size.columns > 0 and init_term_size.lines > 0:
+        fit_r, fit_c, fit_t, fit_l = _fit_clamped_grid(init_term_size.columns, init_term_size.lines, aspect)
+        if fit_r >= MIN_ROWS and fit_c >= 1 and (fit_r, fit_c, fit_t, fit_l) != (rows, cols, top, left):
+            rows, cols, top, left = fit_r, fit_c, fit_t, fit_l
     width, height = cols * CELL_W, rows * CELL_H
     renderer_kw = {}
     if compile_net:
@@ -1472,11 +1495,17 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
     term_rows, term_cols = term_size.lines, term_size.columns
 
     audio_is_same_or_net = (audio_src == source.video_url) or is_url(audio_src)
+    if audio_src == source.video_url and source.input_args:
+        audio_input_args = list(source.input_args)
+    elif is_url(audio_src):
+        audio_input_args = build_ffmpeg_header_args(source.headers, is_network=True, url=audio_src)
+    else:
+        audio_input_args = []
     audio_player = (
         AudioPlayer(
             audio_src,
             headers=source.headers if audio_is_same_or_net else {},
-            input_args=source.input_args if audio_is_same_or_net else [],
+            input_args=audio_input_args,
             volume=volume,
             muted=muted,
             track_index=audio_track_idx,
@@ -1484,6 +1513,7 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
         if audio_enabled
         else None
     )
+    audio_preroll = False
     decode_error = None
     render_ms = collections.deque(maxlen=4096)
     late, rendered, seg_frames = 0, 0, 0
@@ -1602,8 +1632,25 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                 except OSError:
                     pass
 
+    def _start_audio_preroll(pos_s, rem_dur):
+        """Pre-connect network miniaudio stream paused so video+audio start in sync on frame 0."""
+        nonlocal audio_preroll
+        audio_preroll = False
+        if audio_player is None or muted or not is_url(audio_src):
+            return False
+        if not getattr(audio_player, "_use_c", False):
+            return False
+        if audio_player.start(pos_s, rem_dur):
+            if audio_player.backend == "miniaudio":
+                audio_player.set_paused(True)
+                audio_preroll = True
+                return True
+            # Fell back to ffplay: stop now and start on frame 0 so audio never races ahead of video.
+            audio_player.stop()
+        return False
+
     def _stop_media(stop_audio=True):
-        nonlocal total_reader_dropped, reader, video, stderr_drain
+        nonlocal total_reader_dropped, reader, video, stderr_drain, audio_preroll
         # Kill ffmpeg BEFORE closing pure-Python fallback reader (no wake_pipe -> avoids 1 s join stall & UAF).
         py_reader = reader is not None and getattr(reader, "_py", None) is not None
         if py_reader and video is not None:
@@ -1632,11 +1679,12 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
             stderr_drain.text(timeout=0.1)
             stderr_drain = None
         if stop_audio and audio_player is not None:
+            audio_preroll = False
             audio_player.stop()
 
     def _respawn_media(target_pos_s, with_audio=True):
         nonlocal start, segment_start, segment_base_index, segment_media_start, media_pos_s
-        nonlocal active_play_s, play_chunk_start, seg_frames, audio_track_dirty, audio_stepped_dirty
+        nonlocal active_play_s, play_chunk_start, seg_frames, audio_track_dirty, audio_stepped_dirty, audio_preroll
         if not source.seekable:
             return
         if play_chunk_start is not None:
@@ -1659,7 +1707,11 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
         t_before = time.perf_counter()
         started_audio = False
         if with_audio and audio_player is not None and not muted:
-            started_audio = audio_player.start(target_pos_s, rem_dur)
+            if is_url(audio_src) and _start_audio_preroll(target_pos_s, rem_dur):
+                # Unpaused on post-seek frame 0 so network audio & video resume in lockstep.
+                started_audio = False
+            else:
+                started_audio = audio_player.start(target_pos_s, rem_dur)
         t_after = time.perf_counter()
         audio_spawn = (t_after - t_before) if started_audio else 0.0
         # Anchor pacing on post-seek frame 0 when audio is not driving the clock (prevents dropping frames 0..9).
@@ -1672,7 +1724,7 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
     def _handle_actions(actions):
         nonlocal paused, muted, step_once, user_quit, show_hud, show_help, keep_bias, av_offset_s
         nonlocal active_play_s, play_chunk_start, volume, subs_enabled, sub_track_idx, sub_cues
-        nonlocal audio_track_idx, audio_track_dirty, audio_stepped_dirty, nav_action, loop_enabled, ab_mode, segment_start
+        nonlocal audio_track_idx, audio_track_dirty, audio_stepped_dirty, nav_action, loop_enabled, ab_mode, segment_start, audio_preroll
         # Scan for quit first so burst keypresses never drop quit.
         if "quit" in actions:
             user_quit = True
@@ -1712,6 +1764,7 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                         active_play_s += time.perf_counter() - play_chunk_start
                         play_chunk_start = None
                     paused = True
+                    audio_preroll = False
                     if audio_player is not None:
                         audio_player.set_paused(True)
                     _toast("Paused")
@@ -1756,6 +1809,7 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                         active_play_s += time.perf_counter() - play_chunk_start
                         play_chunk_start = None
                     paused = True
+                    audio_preroll = False
                     if audio_player is not None:
                         audio_player.set_paused(True)
                 audio_stepped_dirty = True
@@ -1912,21 +1966,29 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
 
     last_win_size_poll = time.perf_counter()
     # Reconcile if the terminal finished maximizing while make_renderer() / CUDA warmup ran
-    # (before SIGWINCH was installed above).
+    # (before SIGWINCH was installed above), or if the caller passed a pre-maximize grid size.
     post_init_sz = shutil.get_terminal_size((term_cols, term_rows))
     if post_init_sz != init_term_size:
         winch_pending = True
         winch_deadline = 0.0
+    elif stdout_is_tty and source.seekable and post_init_sz.columns > 0 and post_init_sz.lines > 0:
+        fit_r, fit_c, fit_t, fit_l = _fit_clamped_grid(post_init_sz.columns, post_init_sz.lines, aspect)
+        if fit_r >= MIN_ROWS and fit_c >= 1 and (fit_r, fit_c, fit_t, fit_l) != (rows, cols, top, left):
+            winch_pending = True
+            winch_deadline = 0.0
 
     try:
         staging_pair = _alloc_staging_pair(renderer, (height, width, 3))
         _spawn_decoder(args.start, args.duration)
+        _start_audio_preroll(args.start, args.duration)
         key_reader.__enter__()
         write_all(fd, ENTER + (MOUSE_ON if use_mouse else b""))
         output.start()
         while not user_quit:
-            # Poll terminal size periodically on Windows (no SIGWINCH).
-            if previous_winch is None and (time.perf_counter() - last_win_size_poll) >= 0.12:
+            # Poll terminal size periodically on Windows (no SIGWINCH) AND POSIX TTYs
+            # (WSL2/ConPTY can coalesce or drop SIGWINCH during maximize animations).
+            win_poll_s = 0.12 if previous_winch is None else (0.20 if stdout_is_tty else None)
+            if win_poll_s is not None and (time.perf_counter() - last_win_size_poll) >= win_poll_s:
                 last_win_size_poll = time.perf_counter()
                 cur_sz = shutil.get_terminal_size((term_cols, term_rows))
                 if (cur_sz.lines, cur_sz.columns) != (term_rows, term_cols):
@@ -1977,7 +2039,7 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                 winch_pending = False
                 size = shutil.get_terminal_size((term_cols, term_rows))
                 term_rows, term_cols = size.lines, size.columns
-                new_rows, new_cols, new_top, new_left = fit_grid(size.columns, size.lines, aspect)
+                new_rows, new_cols, new_top, new_left = _fit_clamped_grid(size.columns, size.lines, aspect)
                 if not (new_rows >= 1 and new_cols >= 1 and new_top + new_rows < 1000 and new_left + new_cols < 1000):
                     if not too_small and audio_player is not None:
                         audio_player.set_paused(True)
@@ -2024,11 +2086,12 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
                     seg_frames = 0
                     _spawn_decoder(media_pos_s, rem_dur)
                     t_before = time.perf_counter()
-                    started_a = (
-                        audio_player.start(media_pos_s, rem_dur)
-                        if (audio_player is not None and not paused and not muted)
-                        else False
-                    )
+                    started_a = False
+                    if audio_player is not None and not paused and not muted:
+                        if is_url(audio_src) and _start_audio_preroll(media_pos_s, rem_dur):
+                            started_a = False
+                        else:
+                            started_a = audio_player.start(media_pos_s, rem_dur)
                     t_after = time.perf_counter()
                     a_spawn = (t_after - t_before) if started_a else 0.0
                     segment_start = (t_after + av_offset_s - a_spawn) if started_a else None
@@ -2107,14 +2170,22 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
             seg_frames += 1
             if start is None:
                 t_before = time.perf_counter()
-                started_a = audio_player.start(args.start, args.duration) if (audio_player is not None and not muted) else False
+                if audio_preroll and audio_player is not None and not paused and not muted:
+                    audio_player.set_paused(False)
+                    audio_preroll = False
+                    started_a = True
+                else:
+                    started_a = audio_player.start(args.start, args.duration) if (audio_player is not None and not paused and not muted) else False
                 t_after = time.perf_counter()
                 audio_spawn = (t_after - t_before) if started_a else 0.0
                 start = t_after + av_offset_s - audio_spawn
                 segment_start = start
                 segment_base_index = frame_index
-                play_chunk_start = t_after
+                play_chunk_start = None if paused else t_after
             elif segment_start is None:
+                if audio_preroll and audio_player is not None and not paused and not muted:
+                    audio_player.set_paused(False)
+                    audio_preroll = False
                 segment_start = time.perf_counter() + av_offset_s
                 segment_base_index = frame_index
                 if play_chunk_start is None and not paused:
@@ -2253,8 +2324,23 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
         elif hasattr(_torch, "mps") and hasattr(_torch.mps, "empty_cache") and _torch.backends.mps.is_available():
             _torch.mps.empty_cache()
 
-    if save_history and source.seekable and rendered > 0 and not source.headers:
-        save_watch_position(source.video_url, media_pos_s, duration_s=duration_s, title=source.title)
+    orig_url = getattr(source, "original_url", None) or None
+    if not orig_url:
+        raw_arg_video = getattr(args, "video", None)
+        if raw_arg_video is not None and is_url(str(raw_arg_video)) and str(raw_arg_video) != str(source.video_url):
+            orig_url = str(raw_arg_video)
+    has_user_auth_headers = bool(
+        getattr(args, "header", None)
+        or getattr(args, "referrer", None)
+        or getattr(args, "user_agent", None)
+    )
+    resolved_from_canonical = bool(orig_url) and str(orig_url) != str(source.video_url)
+    history_src = orig_url or source.video_url
+    # Persist canonical yt-dlp URLs even when yt-dlp attached CDN HTTP headers for direct streaming,
+    # while still skipping header-gated direct URLs (--direct / ani-cli --referrer) that cannot resume bare.
+    can_save_history = (resolved_from_canonical and not has_user_auth_headers) or (not source.headers)
+    if save_history and source.seekable and rendered > 0 and can_save_history:
+        save_watch_position(history_src, media_pos_s, duration_s=duration_s, title=source.title)
 
     if play_chunk_start is not None:
         active_play_s += time.perf_counter() - play_chunk_start

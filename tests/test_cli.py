@@ -204,6 +204,7 @@ def test_wt_fragment_schema_and_atomic_install(tmp_path):
     assert isinstance(prof["font"]["cellWidth"], str) and prof["font"]["cellWidth"] == "0.6"
     assert isinstance(prof["font"]["cellHeight"], str) and prof["font"]["cellHeight"] == "1.2"
     assert prof["font"]["builtinGlyphs"] is True
+    assert prof["padding"] == "8, 2, 8, 2"
 
     dst = tmp_path / "Fragments" / "aniterm" / "profile.json"
     out = install_wt_fragment(dst, frag)
@@ -710,3 +711,116 @@ def test_history_and_setup_polished_output_and_json(monkeypatch, tmp_path, capsy
     assert run_setup(apply=False, color_mode="never") == 0
     out_setup = capsys.readouterr().out
     assert "Cinema Mode Terminal Setup" in out_setup and "Ghostty" in out_setup and "\x1b[" not in out_setup
+
+
+def test_cmd_play_youtube_resume_fullscreen_fast_stream_and_no_default_loop(monkeypatch, tmp_path):
+    """YouTube URLs: resume (`-c` & `-c <url>` & hub `c`), Cinema full-screen grid, fast-stream ffprobe skip, and loop=False."""
+    import builtins
+    import os
+    from aniterm import cli as cli_mod
+    from aniterm import play as play_mod
+    from aniterm.config import save_watch_position
+    from aniterm.sources import MediaSource
+
+    cache_root = tmp_path / "cache"
+    monkeypatch.setenv("ANITERM_CACHE_DIR", str(cache_root))
+    monkeypatch.setenv("ANITERM_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.setenv("ANITERM_NO_UPDATE_CHECK", "1")
+
+    yt_url = "https://youtu.be/EvRTJbVcFQA"
+    cdn_video = "https://rr1---sn-test.googlevideo.com/videoplayback?id=vid"
+    cdn_audio = "https://rr1---sn-test.googlevideo.com/videoplayback?id=aud"
+
+    # Seed history with local video first, then YouTube URL most recently.
+    save_watch_position("/tmp/old_local.mp4", 12.0, duration_s=100.0, title="Old Local", cache_root=cache_root)
+    save_watch_position(yt_url, 42.5, duration_s=90.0, title="BLEACH TYBW OP", cache_root=cache_root)
+
+    cinema_calls = []
+    probe_calls = []
+    play_calls = []
+
+    monkeypatch.setattr(
+        "aniterm.cinema.enforce_cinema_quality",
+        lambda argv, **kw: (cinema_calls.append(list(argv)), None)[1],
+    )
+    monkeypatch.setattr(
+        "shutil.get_terminal_size",
+        lambda fallback=(120, 36): os.terminal_size((314, 81)),
+    )
+
+    def _fake_resolve(spec, **kw):
+        src = MediaSource(
+            video_url=cdn_video,
+            audio_url=cdn_audio,
+            title="BLEACH TYBW OP",
+            headers={"User-Agent": "test-ua"},
+            fps_override=23.976,
+            aspect_override=16.0 / 9.0,
+        )
+        src.duration = 90.0
+        src.original_url = spec
+        return src
+
+    def _fail_probe(*a, **kw):
+        probe_calls.append((a, kw))
+        raise AssertionError("redundant remote probe_media_info should be skipped when direct-stream metadata is present")
+
+    def _spy_play(ns, rows, cols, top, left, fps, aspect=None, source=None, media_info=None):
+        play_calls.append({
+            "start": ns.start,
+            "loop": ns.loop,
+            "rows": rows,
+            "cols": cols,
+            "fps": fps,
+            "aspect": aspect,
+            "original_url": getattr(source, "original_url", None),
+            "duration": (media_info or {}).get("duration"),
+        })
+        return {"user_quit": False, "nav": None}
+
+    monkeypatch.setattr("aniterm.sources.resolve_source", _fake_resolve)
+    monkeypatch.setattr("aniterm.subtitles.probe_media_info", _fail_probe)
+    monkeypatch.setattr(play_mod, "play", _spy_play)
+
+    # 1. `aniterm -c` resumes the YouTube URL (NOT old_local.mp4), at 42.5s, full 288x81 grid, loop=False, 0 remote probes.
+    assert cli_main(["-c"]) == 0
+    assert cinema_calls[-1] == ["play", "-c"]
+    assert probe_calls == []
+    assert len(play_calls) == 1
+    assert play_calls[0]["original_url"] == yt_url
+    assert play_calls[0]["start"] == 42.5
+    assert play_calls[0]["loop"] is False
+    assert (play_calls[0]["cols"], play_calls[0]["rows"]) == (288, 81)
+    assert play_calls[0]["duration"] == 90.0
+
+    # 2. `aniterm -c <youtube_url>` matches canonical URL in history even though src.video_url is a CDN URL.
+    assert cli_main(["-c", yt_url]) == 0
+    assert len(play_calls) == 2
+    assert play_calls[1]["start"] == 42.5
+    assert play_calls[1]["loop"] is False
+
+    # 3. Hub `c` refreshes history live even if history was empty when hub first rendered.
+    empty_cache = tmp_path / "hub_cache"
+    monkeypatch.setenv("ANITERM_CACHE_DIR", str(empty_cache))
+    dispatched = []
+    orig_main = cli_mod.main
+
+    def _hub_spy_main(argv=None):
+        dispatched.append(list(argv or []))
+        return 0
+
+    prompts = iter(["c", "q"])
+
+    def _input_side_effect(_prompt=""):
+        cmd = next(prompts)
+        if cmd == "c":
+            save_watch_position(yt_url, 15.0, duration_s=90.0, title="BLEACH TYBW OP", cache_root=empty_cache)
+        return cmd
+
+    monkeypatch.setattr(cli_mod, "main", _hub_spy_main)
+    monkeypatch.setattr(builtins, "input", _input_side_effect)
+    try:
+        assert cli_mod._interactive_launcher("0.6.2", color_mode="never") == 0
+    finally:
+        monkeypatch.setattr(cli_mod, "main", orig_main)
+    assert dispatched == [["play", "-c"]]

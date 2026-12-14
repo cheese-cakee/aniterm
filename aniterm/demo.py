@@ -350,7 +350,16 @@ def run_demo(
 
         if src is not None:
             src.title = DEMO_TITLE
-            info = probe_media_info(src.video_url, headers=src.headers, input_args=src.input_args)
+            if src.fps_override and src.aspect_override and src.duration is not None:
+                info = {
+                    "fps": src.fps_override,
+                    "aspect": src.aspect_override,
+                    "duration": src.duration,
+                    "audio_tracks": [],
+                    "subtitle_tracks": [],
+                }
+            else:
+                info = probe_media_info(src.video_url, headers=src.headers, input_args=src.input_args)
             clip_fps, clip_aspect = info["fps"], info["aspect"]
             # Re-read terminal size AFTER yt-dlp download so a freshly maximized Cinema Window is never stale.
             size = shutil.get_terminal_size((120, 36))

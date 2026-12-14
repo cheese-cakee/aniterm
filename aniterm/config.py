@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import time
 import tomllib
+from urllib.parse import parse_qs, urlparse
 
 from aniterm._constants import GLYPH_TIER_NAMES, PRESETS
 
@@ -73,20 +74,63 @@ def load_history(cache_root=None):
         return []
 
 
+def _is_http_url(src: str) -> bool:
+    low = str(src).strip().lower()
+    return low.startswith(("http://", "https://"))
+
+
+def _youtube_video_id(src: str) -> str | None:
+    """Extract canonical 11-char-style YouTube video ID across watch/youtu.be/shorts/embed URLs."""
+    s = str(src).strip()
+    if not _is_http_url(s):
+        return None
+    try:
+        parsed = urlparse(s)
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").lower().rstrip(".")
+    path_parts = [p for p in (parsed.path or "").split("/") if p]
+    if host == "youtu.be" or host.endswith(".youtu.be"):
+        return path_parts[0] if path_parts else None
+    if host in ("youtube.com", "youtube-nocookie.com") or host.endswith((".youtube.com", ".youtube-nocookie.com")):
+        qs = parse_qs(parsed.query)
+        if qs.get("v") and qs["v"][0]:
+            return qs["v"][0]
+        if len(path_parts) >= 2 and path_parts[0] in ("shorts", "embed", "live", "v"):
+            return path_parts[1]
+    return None
+
+
+def _history_match_key(source) -> tuple[str, str]:
+    """Return a canonical deduplication/lookup key for local paths and YouTube/HTTP URLs."""
+    src = str(source).strip()
+    yt_id = _youtube_video_id(src)
+    if yt_id:
+        return ("yt", yt_id)
+    if _is_http_url(src):
+        return ("url", src)
+    return ("path", src)
+
+
 def save_watch_position(source, pos_s, duration_s=None, title="", cache_root=None, max_items=30):
     """Persist playback position for `aniterm -c` resume (clears entry if finished near EOF)."""
-    src = str(source)
+    src = str(source).strip()
     if not src or src in ("-", "pipe:0") or src.startswith("live:"):
         return
-    entries = [e for e in load_history(cache_root) if e.get("source") != src]
+    src_key = _history_match_key(src)
+    entries = [
+        e for e in load_history(cache_root)
+        if e.get("source") != src and _history_match_key(e.get("source", "")) != src_key
+    ]
     eof_margin = min(8.0, max(1.0, 0.15 * float(duration_s))) if duration_s else 0.0
     finished = bool(duration_s and duration_s > 0.0 and pos_s >= float(duration_s) - eof_margin)
     if not finished and pos_s >= 2.0:
+        default_title = src if _is_http_url(src) else Path(src).stem
         entries.insert(
             0,
             {
                 "source": src,
-                "title": title or Path(src).stem,
+                "title": title or default_title,
                 "pos_s": round(float(pos_s), 2),
                 "duration_s": round(float(duration_s), 2) if duration_s else None,
                 "updated_at": int(time.time()),
@@ -108,14 +152,18 @@ def save_watch_position(source, pos_s, duration_s=None, title="", cache_root=Non
 
 
 def get_resume_entry(source=None, cache_root=None):
-    """Return latest history dict (or matching `source`), or None if empty."""
+    """Return latest history dict (local file OR YouTube/HTTP URL) or matching `source`, or None if empty."""
     entries = load_history(cache_root)
     if not entries:
         return None
     if source is None:
         return entries[0]
-    src = str(source)
+    src = str(source).strip()
     for e in entries:
         if e.get("source") == src:
+            return e
+    src_key = _history_match_key(src)
+    for e in entries:
+        if _history_match_key(e.get("source", "")) == src_key:
             return e
     return None

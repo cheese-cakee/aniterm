@@ -48,7 +48,7 @@ def build_wt_fragment(vq1024=False, distro=None, font_size=6):
                 "background": "#000000",
                 "opacity": 100,
                 "useAcrylic": False,
-                "padding": "0",
+                "padding": "8, 2, 8, 2",
                 "scrollbarState": "hidden",
             }
         ]

@@ -6,7 +6,7 @@ always runs at full cinema sharpness instead of falling back to a blurry 10pt / 
   1. If the active terminal is already cinema-ready (`>=160x45` and highest supported glyph tier —
      `full` 739 when Unicode-16 font is available, or `octants` 306 in Ghostty/Kitty when no U16
      font is installed), plays immediately in-place with zero relaunch overhead.
-  2. Otherwise, automatically spawns a maximized 6pt pitch-black (`#000000`, 100% opacity, 0 padding)
+  2. Otherwise, automatically spawns a maximized 6pt pitch-black (`#000000`, 100% opacity, safe `"8, 2, 8, 2"` WT padding)
      Cinema Window via ranked host terminal launchers (`wt.exe` on Windows/WSL2 with an auto-installed
      JSON Fragment profile, or `kitty` / `ghostty` / `wezterm` / `alacritty` on macOS/Linux) using a
      shell-free JSON payload handshake (safe for spaces, brackets, `;`, URLs, and UTF-8 paths).
@@ -28,6 +28,9 @@ CINEMA_MIN_COLS = 160
 CINEMA_MIN_ROWS = 45
 CINEMA_FONT_SIZE = 6
 CINEMA_FONT_FACE = "Cascadia Mono"
+# Safe Windows Terminal padding (`left, top, right, bottom` in px): avoids Windows 11 maximized
+# DWM left-edge clipping of cols 0-1 while keeping ~314x81 cells (full 288x81 16:9 cinema fit).
+CINEMA_WT_PADDING = "8, 2, 8, 2"
 
 _FORWARD_ENV_EXACT = (
     "PATH",
@@ -387,12 +390,13 @@ def _ensure_wt_cinema_profile(env=None, *, vq1024: bool = False) -> tuple[bool, 
 
     distro = None if sys.platform == "win32" else (e.get("WSL_DISTRO_NAME") or "Ubuntu")
     desired = build_wt_fragment(vq1024=keep_vq, distro=distro, font_size=CINEMA_FONT_SIZE)
+    desired_prof = desired["profiles"][0]
+    desired_prof["padding"] = CINEMA_WT_PADDING
 
     frag_changed = existing != desired
     if frag_changed:
         install_wt_fragment(target, desired)
 
-    desired_prof = desired["profiles"][0]
     settings_changed = False
     for settings_path in settings_paths:
         if _sync_wt_settings_cinema_profile(settings_path, desired_prof):

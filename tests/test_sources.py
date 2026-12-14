@@ -10,10 +10,19 @@ import sys
 import pytest
 
 from aniterm.sources import (
+    MediaSource,
     _build_ytdlp_format_selector,
+    _detect_ytdlp_js_runtimes,
+    _is_youtube_retryable_error,
+    _is_youtube_url,
+    _media_source_from_ytdlp_info,
     _resolve_ytdlp_cached,
     _resolve_ytdlp_live,
+    _resolve_ytdlp_stream,
     _summarize_ytdlp_error,
+    _youtube_js_args,
+    media_cache_dir,
+    resolve_source,
 )
 
 
@@ -146,12 +155,19 @@ def test_ytdlp_format_selectors_accepted_by_real_ytdlp_parser(monkeypatch, tmp_p
     """Pass EVERY emitted selector through `yt_dlp.YoutubeDL().build_format_selector(...)` (zero network)."""
     emitted = _capture_emitted_selectors(monkeypatch, tmp_path)
     helper_selectors = [
-        _build_ytdlp_format_selector(mh, live=live)
+        _build_ytdlp_format_selector(mh, live=live, prefer_hls=prefer_hls, prefer_https=prefer_https)
         for mh in (480, 720, 1080, 1440)
-        for live in (False, True)
+        for live, prefer_hls, prefer_https in (
+            (False, False, False),
+            (False, True, False),
+            (False, False, True),
+            (True, False, False),
+        )
     ]
 
     cached_1080 = _build_ytdlp_format_selector(1080, live=False)
+    cached_hls_1080 = _build_ytdlp_format_selector(1080, live=False, prefer_hls=True)
+    stream_https_1080 = _build_ytdlp_format_selector(1080, live=False, prefer_https=True)
     live_1080 = _build_ytdlp_format_selector(1080, live=True)
 
     sample_cases = [
@@ -190,6 +206,26 @@ def test_ytdlp_format_selectors_accepted_by_real_ytdlp_parser(monkeypatch, tmp_p
             ],
         },
         {
+            "name": "cached_hls_prefers_m3u8_audio_and_video",
+            "fmt": cached_hls_1080,
+            "formats": [
+                {"format_id": "v_https", "ext": "mp4", "protocol": "https", "url": "https://x/1", "vcodec": "av01", "acodec": "none", "width": 1920, "height": 1080, "aspect_ratio": 1.78},
+                {"format_id": "v_hls", "ext": "mp4", "protocol": "m3u8_native", "url": "https://x/2.m3u8", "vcodec": "vp09", "acodec": "none", "width": 1920, "height": 1080, "aspect_ratio": 1.78},
+                {"format_id": "a_https", "ext": "webm", "protocol": "https", "url": "https://x/3", "vcodec": "none", "acodec": "opus"},
+                {"format_id": "a_hls", "ext": "mp4", "protocol": "m3u8_native", "url": "https://x/4.m3u8", "vcodec": "none", "acodec": "mp4a"},
+            ],
+        },
+        {
+            "name": "stream_https_prefers_direct_https_over_m3u8",
+            "fmt": stream_https_1080,
+            "formats": [
+                {"format_id": "v_https", "ext": "mp4", "protocol": "https", "url": "https://x/1", "vcodec": "av01", "acodec": "none", "width": 1920, "height": 1080, "aspect_ratio": 1.78},
+                {"format_id": "v_hls", "ext": "mp4", "protocol": "m3u8_native", "url": "https://x/2.m3u8", "vcodec": "vp09", "acodec": "none", "width": 1920, "height": 1080, "aspect_ratio": 1.78},
+                {"format_id": "a_https", "ext": "webm", "protocol": "https", "url": "https://x/3", "vcodec": "none", "acodec": "opus"},
+                {"format_id": "a_hls", "ext": "mp4", "protocol": "m3u8_native", "url": "https://x/4.m3u8", "vcodec": "none", "acodec": "mp4a"},
+            ],
+        },
+        {
             "name": "live_landscape",
             "fmt": live_1080,
             "formats": [
@@ -212,6 +248,8 @@ def test_ytdlp_format_selectors_accepted_by_real_ytdlp_parser(monkeypatch, tmp_p
     assert chosen["cached_portrait"] == ["v1080p+a1"]
     assert chosen["cached_square"] == ["v1080sq+a1"]
     assert chosen["cached_missing_aspect_ratio"] == ["v720+a1"]
+    assert chosen["cached_hls_prefers_m3u8_audio_and_video"] == ["v_hls+a_hls"]
+    assert chosen["stream_https_prefers_direct_https_over_m3u8"] == ["v_https+a_https"]
     assert chosen["live_landscape"] == ["hls1080"]
     assert chosen["live_portrait"] == ["hls1080p"]
 
@@ -274,3 +312,397 @@ def test_resolve_ytdlp_cached_and_live_surface_tail_errors(monkeypatch, tmp_path
     with pytest.raises(RuntimeError) as exc_live:
         _resolve_ytdlp_live("https://example.com/live", quiet=True)
     assert "SyntaxError: Invalid filter specification 'bad'" in str(exc_live.value).splitlines()[0]
+
+
+def test_is_youtube_url_matches_only_youtube_hosts():
+    for yt in (
+        "https://youtu.be/EvRTJbVcFQA",
+        "https://www.youtube.com/watch?v=5yb2N3pnztU",
+        "https://m.youtube.com/watch?v=5yb2N3pnztU",
+        "https://music.youtube.com/watch?v=5yb2N3pnztU",
+        "https://www.youtube-nocookie.com/embed/5yb2N3pnztU",
+    ):
+        assert _is_youtube_url(yt), yt
+
+    for non_yt in (
+        "https://vimeo.com/12345",
+        "https://www.twitch.tv/someone",
+        "https://notyoutube.com/watch?v=123",
+        "https://example.com/youtube.com/video",
+        "not a url",
+    ):
+        assert not _is_youtube_url(non_yt), non_yt
+
+
+def test_detect_ytdlp_js_runtimes_checks_path_and_nvm_fallback(monkeypatch, tmp_path):
+    """JS runtime detector respects deno > node > bun > quickjs priority and finds nvm node off-PATH."""
+    fake_home = tmp_path / "home"
+    nvm_old = fake_home / ".nvm" / "versions" / "node" / "v20.11.0" / "bin" / "node"
+    nvm_new = fake_home / ".nvm" / "versions" / "node" / "v26.13.1" / "bin" / "node"
+    for p in (nvm_old, nvm_new):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("#!/bin/sh\n", encoding="utf-8")
+        p.chmod(0o755)
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    orig_is_file = Path.is_file
+
+    def _only_fake_home(self):
+        if str(self).startswith(("/usr/local/bin/", "/opt/homebrew/bin/")):
+            return False
+        return orig_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", _only_fake_home)
+
+    runtimes = _detect_ytdlp_js_runtimes()
+    assert runtimes == [("node", str(nvm_new))]
+    assert _youtube_js_args(runtimes) == [
+        "--js-runtimes",
+        f"node:{nvm_new}",
+        "--remote-components",
+        "ejs:github",
+    ]
+
+    # When deno is on PATH, deno takes top priority over node
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}" if name in ("deno", "node") else None)
+    runtimes_prio = _detect_ytdlp_js_runtimes()
+    assert [rt for rt, _ in runtimes_prio[:2]] == ["deno", "node"]
+    assert _youtube_js_args(runtimes_prio)[:2] == ["--js-runtimes", "deno:/usr/bin/deno"]
+
+
+def test_youtube_passthrough_vs_non_youtube_js_args(monkeypatch, tmp_path):
+    """YouTube URLs get `--js-runtimes` + `--remote-components ejs:github`; non-YouTube URLs stay untouched."""
+    seen_cmds = []
+
+    def _ok_run(cmd, **kw):
+        seen_cmds.append(list(cmd))
+        out_tpl = cmd[cmd.index("-o") + 1]
+        out_file = Path(out_tpl.replace("%(ext)s", "mkv"))
+        out_file.write_bytes(b"fake-mkv")
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"Title\n{out_file}\n", stderr="")
+
+    monkeypatch.setattr("aniterm.sources._find_ytdlp_cmd", lambda: ["yt-dlp"])
+    monkeypatch.setattr("aniterm.sources._detect_ytdlp_js_runtimes", lambda: [("node", "/opt/node/bin/node")])
+    monkeypatch.setattr("aniterm.sources.subprocess.run", _ok_run)
+
+    _resolve_ytdlp_cached("https://youtu.be/EvRTJbVcFQA", cache_root=tmp_path / "yt", quiet=True)
+    _resolve_ytdlp_cached("https://vimeo.com/123456", cache_root=tmp_path / "vimeo", quiet=True)
+
+    yt_cmd, vimeo_cmd = seen_cmds
+    assert "--js-runtimes" in yt_cmd and "node:/opt/node/bin/node" in yt_cmd
+    assert "--remote-components" in yt_cmd and "ejs:github" in yt_cmd
+    assert "--js-runtimes" not in vimeo_cmd
+    assert "--remote-components" not in vimeo_cmd
+    assert "--extractor-args" not in vimeo_cmd
+
+
+def test_youtube_cached_403_auto_retries_and_isolates_partials(monkeypatch, tmp_path):
+    """HTTP 403 on primary attempt automatically falls back through IPv4/clients/HLS and keeps cache clean."""
+    seen_cmds = []
+
+    def _run(cmd, **kw):
+        seen_cmds.append(list(cmd))
+        out_tpl = cmd[cmd.index("-o") + 1]
+        out_dir = Path(out_tpl).parent
+        if len(seen_cmds) <= 2:
+            # Leave partial files behind in failed attempts
+            (out_dir / "partial.f251.webm").write_bytes(b"partial")
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="",
+                stderr="ERROR: unable to download video data: HTTP Error 403: Forbidden\n",
+            )
+        # Succeed on fallback 2 (HLS-first + visionos,android_vr)
+        out_file = Path(out_tpl.replace("%(ext)s", "mkv"))
+        out_file.write_bytes(b"clean-1080p-mkv")
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"EvRTJbVcFQA Title\n{out_file}\n", stderr="")
+
+    monkeypatch.setattr("aniterm.sources._find_ytdlp_cmd", lambda: ["yt-dlp"])
+    monkeypatch.setattr("aniterm.sources._detect_ytdlp_js_runtimes", lambda: [("node", "/opt/node/bin/node")])
+    monkeypatch.setattr("aniterm.sources.subprocess.run", _run)
+
+    src = _resolve_ytdlp_cached("https://youtu.be/EvRTJbVcFQA", cache_root=tmp_path, quiet=True)
+    assert src.title == "EvRTJbVcFQA Title"
+    assert Path(src.video_url).read_bytes() == b"clean-1080p-mkv"
+    assert len(seen_cmds) == 3
+
+    # Attempt 0: primary with JS runtime + EJS
+    assert "--js-runtimes" in seen_cmds[0]
+    assert "--force-ipv4" not in seen_cmds[0]
+    # Attempt 1: IPv4 + rm-cache-dir + default,web_safari,android_vr
+    assert "--force-ipv4" in seen_cmds[1] and "--rm-cache-dir" in seen_cmds[1]
+    assert "youtube:player_client=default,web_safari,android_vr" in seen_cmds[1]
+    # Attempt 2: IPv4 + HLS-first selector + visionos,android_vr
+    assert "--force-ipv4" in seen_cmds[2]
+    assert "youtube:player_client=visionos,android_vr" in seen_cmds[2]
+    assert "[protocol^=m3u8]" in seen_cmds[2][seen_cmds[2].index("-f") + 1]
+
+    # LRU cache contains ONLY the published final file + .meta (zero leftover partials or retry dirs)
+    cdir = media_cache_dir(tmp_path)
+    names = sorted(p.name for p in cdir.iterdir())
+    assert len(names) == 2 and all(not n.startswith(".dl-") and ".f251" not in n for n in names)
+
+
+def test_youtube_old_ytdlp_strips_unsupported_js_options(monkeypatch, tmp_path):
+    """Older yt-dlp versions rejecting `--js-runtimes` must transparently retry without JS flags."""
+    seen_cmds = []
+
+    def _run(cmd, **kw):
+        seen_cmds.append(list(cmd))
+        if "--js-runtimes" in cmd:
+            return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="yt-dlp: error: no such option: --js-runtimes\n")
+        out_tpl = cmd[cmd.index("-o") + 1]
+        out_file = Path(out_tpl.replace("%(ext)s", "mkv"))
+        out_file.write_bytes(b"ok")
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"Old yt-dlp OK\n{out_file}\n", stderr="")
+
+    monkeypatch.setattr("aniterm.sources._find_ytdlp_cmd", lambda: ["yt-dlp"])
+    monkeypatch.setattr("aniterm.sources._detect_ytdlp_js_runtimes", lambda: [("node", "/opt/node/bin/node")])
+    monkeypatch.setattr("aniterm.sources.subprocess.run", _run)
+
+    src = _resolve_ytdlp_cached("https://youtu.be/EvRTJbVcFQA", cache_root=tmp_path, quiet=True)
+    assert src.title == "Old yt-dlp OK"
+    assert len(seen_cmds) == 2
+    assert "--js-runtimes" in seen_cmds[0]
+    assert "--js-runtimes" not in seen_cmds[1] and "--remote-components" not in seen_cmds[1]
+
+
+def test_youtube_403_respects_cookies_and_skips_permanent_errors(monkeypatch, tmp_path):
+    """Never retry unauthenticated fallbacks when cookies were passed or on permanent Private/Unavailable errors."""
+    calls = []
+
+    def _fail_403(cmd, **kw):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="ERROR: unable to download video data: HTTP Error 403: Forbidden\n")
+
+    monkeypatch.setattr("aniterm.sources._find_ytdlp_cmd", lambda: ["yt-dlp"])
+    monkeypatch.setattr("aniterm.sources._detect_ytdlp_js_runtimes", lambda: [("node", "/opt/node/bin/node")])
+    monkeypatch.setattr("aniterm.sources.subprocess.run", _fail_403)
+
+    with pytest.raises(RuntimeError, match="HTTP Error 403"):
+        _resolve_ytdlp_cached("https://youtu.be/EvRTJbVcFQA", cookies_from_browser="chrome", cache_root=tmp_path, quiet=True)
+    assert len(calls) == 1
+
+    calls.clear()
+
+    def _fail_private(cmd, **kw):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="ERROR: [youtube] xyz: Private video.\n")
+
+    monkeypatch.setattr("aniterm.sources.subprocess.run", _fail_private)
+    assert not _is_youtube_retryable_error("ERROR: [youtube] xyz: Private video.")
+    with pytest.raises(RuntimeError, match="Private video"):
+        _resolve_ytdlp_cached("https://youtu.be/EvRTJbVcFQA", cache_root=tmp_path / "p", quiet=True)
+    assert len(calls) == 1
+
+
+def test_youtube_live_403_auto_retries(monkeypatch):
+    """`_resolve_ytdlp_live` also applies JS args and retries YouTube 403/format failures cleanly."""
+    seen_cmds = []
+
+    def _run(cmd, **kw):
+        seen_cmds.append(list(cmd))
+        if len(seen_cmds) == 1:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="ERROR: HTTP Error 403: Forbidden\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout="Live Anime\nhttps://manifest.googlevideo.com/live.m3u8\n", stderr="")
+
+    monkeypatch.setattr("aniterm.sources._find_ytdlp_cmd", lambda: ["yt-dlp"])
+    monkeypatch.setattr("aniterm.sources._detect_ytdlp_js_runtimes", lambda: [("node", "/opt/node/bin/node")])
+    monkeypatch.setattr("aniterm.sources.subprocess.run", _run)
+
+    src = _resolve_ytdlp_live("https://www.youtube.com/watch?v=live123", quiet=True)
+    assert src.is_live and src.video_url == "https://manifest.googlevideo.com/live.m3u8"
+    assert src.original_url == "https://www.youtube.com/watch?v=live123"
+    assert len(seen_cmds) == 2
+    assert "--js-runtimes" in seen_cmds[0]
+    assert "--force-ipv4" in seen_cmds[1]
+    assert "youtube:player_client=default,web_safari,android_vr" in seen_cmds[1]
+
+
+def test_resolve_source_youtube_uses_fast_direct_stream_and_preserves_original_url(monkeypatch, tmp_path):
+    """Uncached YouTube URLs default to fast direct dual-URL streaming with canonical `original_url` & metadata."""
+    seen_cmds = []
+    payload = {
+        "title": "BLEACH TYBW OP",
+        "duration": 90.0,
+        "requested_formats": [
+            {
+                "format_id": "399",
+                "url": "https://rr1.googlevideo.com/videoplayback?itag=399",
+                "protocol": "https",
+                "width": 1920,
+                "height": 1080,
+                "fps": 24.0,
+                "http_headers": {"User-Agent": "Mozilla/5.0", "Accept": "*/*"},
+            },
+            {
+                "format_id": "251",
+                "url": "https://rr1.googlevideo.com/videoplayback?itag=251",
+                "protocol": "https",
+                "http_headers": {"User-Agent": "Mozilla/5.0", "Accept": "*/*"},
+            },
+        ],
+    }
+
+    def _run(cmd, **kw):
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr("aniterm.sources._find_ytdlp_cmd", lambda: ["yt-dlp"])
+    monkeypatch.setattr("aniterm.sources.subprocess.run", _run)
+    monkeypatch.setattr("aniterm.sources._verify_stream_source_accessible", lambda src: (True, ""))
+
+    src = resolve_source("https://youtu.be/EvRTJbVcFQA", max_height=1080, cache_root=tmp_path, quiet=True)
+    assert len(seen_cmds) == 1
+    assert "-J" in seen_cmds[0]
+    assert "youtube:player_client=visionos,android_vr" in seen_cmds[0]
+    assert src.video_url == "https://rr1.googlevideo.com/videoplayback?itag=399"
+    assert src.audio_url == "https://rr1.googlevideo.com/videoplayback?itag=251"
+    assert src.original_url == "https://youtu.be/EvRTJbVcFQA"
+    assert src.title == "BLEACH TYBW OP"
+    assert src.duration == 90.0
+    assert src.fps_override == 24.0
+    assert abs(src.aspect_override - (16.0 / 9.0)) < 1e-4
+    assert src.seekable is True and src.is_live is False
+    assert src.headers["User-Agent"] == "Mozilla/5.0"
+    assert "-headers" in src.input_args
+
+
+def test_resolve_source_cache_hit_skips_ytdlp_and_preserves_original_url(monkeypatch, tmp_path):
+    """If the URL is already cached on disk, `resolve_source` returns it instantly with `original_url` set."""
+    import hashlib
+
+    url = "https://www.youtube.com/watch?v=5yb2N3pnztU"
+    cdir = media_cache_dir(tmp_path)
+    key = hashlib.sha256(f"{url}|h=1080".encode("utf-8")).hexdigest()[:16]
+    cached_file = cdir / f"{key}.mkv"
+    cached_file.write_bytes(b"cached-video-data")
+    (cdir / f"{key}.meta").write_text("SPECIALZ", encoding="utf-8")
+
+    monkeypatch.setattr(
+        "aniterm.sources._resolve_ytdlp_stream",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("cache hit must not call _resolve_ytdlp_stream")),
+    )
+
+    src = resolve_source(url, max_height=1080, cache_root=tmp_path, quiet=True)
+    assert src.video_url == str(cached_file)
+    assert src.title == "SPECIALZ"
+    assert src.original_url == url
+    assert src.seekable is True
+
+
+def test_resolve_source_falls_back_to_cached_when_direct_stream_protocol_unsupported(monkeypatch, tmp_path):
+    """When direct stream fails (e.g. non-ffmpeg dash segments), `resolve_source` falls back to cached download."""
+    url = "https://youtu.be/EvRTJbVcFQA"
+    fallback_called = []
+
+    monkeypatch.setattr(
+        "aniterm.sources._resolve_ytdlp_stream",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("yt-dlp format protocol 'http_dash_segments' requires local download")),
+    )
+
+    def _fake_cached(u, **kw):
+        fallback_called.append(u)
+        return MediaSource(video_url=str(tmp_path / "fallback.mkv"), title="Fallback", original_url=u)
+
+    monkeypatch.setattr("aniterm.sources._resolve_ytdlp_cached", _fake_cached)
+
+    src = resolve_source(url, max_height=1080, cache_root=tmp_path, quiet=True)
+    assert fallback_called == [url]
+    assert src.original_url == url and src.title == "Fallback"
+
+    # Permanent errors (e.g. Private video) must NOT waste time falling back to cached download
+    fallback_called.clear()
+    monkeypatch.setattr(
+        "aniterm.sources._resolve_ytdlp_stream",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("yt-dlp failed: ERROR: Private video")),
+    )
+    with pytest.raises(RuntimeError, match="Private video"):
+        resolve_source(url, max_height=1080, cache_root=tmp_path, quiet=True)
+    assert fallback_called == []
+
+
+def test_resolve_ytdlp_stream_retries_on_403_with_hls_fallback(monkeypatch):
+    """`_resolve_ytdlp_stream` retries YouTube 403/extraction failures with IPv4 + HLS + JS fallback."""
+    seen_cmds = []
+    ok_payload = {
+        "title": "Recovered HLS",
+        "duration": 90.0,
+        "requested_formats": [
+            {"format_id": "616", "url": "https://manifest.googlevideo.com/v.m3u8", "protocol": "m3u8_native", "width": 1920, "height": 1080, "fps": 24.0},
+            {"format_id": "234", "url": "https://manifest.googlevideo.com/a.m3u8", "protocol": "m3u8_native"},
+        ],
+    }
+
+    def _run(cmd, **kw):
+        seen_cmds.append(list(cmd))
+        if len(seen_cmds) == 1:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="ERROR: HTTP Error 403: Forbidden\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(ok_payload), stderr="")
+
+    monkeypatch.setattr("aniterm.sources._find_ytdlp_cmd", lambda: ["yt-dlp"])
+    monkeypatch.setattr("aniterm.sources._detect_ytdlp_js_runtimes", lambda: [("node", "/opt/node/bin/node")])
+    monkeypatch.setattr("aniterm.sources.subprocess.run", _run)
+    monkeypatch.setattr("aniterm.sources._verify_stream_source_accessible", lambda src: (True, ""))
+
+    src = _resolve_ytdlp_stream("https://youtu.be/EvRTJbVcFQA", max_height=1080, quiet=True)
+    assert len(seen_cmds) == 2
+    assert "youtube:player_client=visionos,android_vr" in seen_cmds[0]
+    assert "[protocol^=m3u8]" in seen_cmds[0][seen_cmds[0].index("-f") + 1]
+    assert "--force-ipv4" in seen_cmds[1]
+    assert "--js-runtimes" in seen_cmds[1]
+    assert "youtube:player_client=default,web_safari,android_vr" in seen_cmds[1]
+    assert src.video_url == "https://manifest.googlevideo.com/v.m3u8"
+    assert src.audio_url == "https://manifest.googlevideo.com/a.m3u8"
+    assert src.original_url == "https://youtu.be/EvRTJbVcFQA"
+
+
+def test_resolve_ytdlp_stream_preflight_catches_cdn_403_and_retries_hls(monkeypatch):
+    """If primary HTTPS DASH URLs return CDN HTTP 403 on 1-byte preflight, auto-advance to HLS fallback."""
+    seen_cmds = []
+    https_payload = {
+        "title": "Blocked HTTPS DASH",
+        "duration": 90.0,
+        "requested_formats": [
+            {"format_id": "399", "url": "https://rr1.googlevideo.com/blocked_v", "protocol": "https", "width": 1920, "height": 1080, "fps": 24.0},
+            {"format_id": "251", "url": "https://rr1.googlevideo.com/blocked_a", "protocol": "https"},
+        ],
+    }
+    hls_payload = {
+        "title": "Working HLS 1080p",
+        "duration": 90.0,
+        "requested_formats": [
+            {"format_id": "616", "url": "https://manifest.googlevideo.com/ok_v.m3u8", "protocol": "m3u8_native", "width": 1920, "height": 1080, "fps": 24.0},
+            {"format_id": "234", "url": "https://manifest.googlevideo.com/ok_a.m3u8", "protocol": "m3u8_native"},
+        ],
+    }
+
+    def _run(cmd, **kw):
+        seen_cmds.append(list(cmd))
+        payload = https_payload if len(seen_cmds) == 1 else hls_payload
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+    def _probe(src):
+        if "blocked" in src.video_url:
+            return False, "HTTP Error 403: Forbidden"
+        return True, ""
+
+    monkeypatch.setattr("aniterm.sources._find_ytdlp_cmd", lambda: ["yt-dlp"])
+    monkeypatch.setattr("aniterm.sources.subprocess.run", _run)
+    monkeypatch.setattr("aniterm.sources._verify_stream_source_accessible", _probe)
+
+    src = _resolve_ytdlp_stream("https://youtu.be/EvRTJbVcFQA", max_height=1080, quiet=True)
+    assert len(seen_cmds) == 2
+    assert src.video_url == "https://manifest.googlevideo.com/ok_v.m3u8"
+    assert src.audio_url == "https://manifest.googlevideo.com/ok_a.m3u8"
+    assert src.original_url == "https://youtu.be/EvRTJbVcFQA"
+
+
+def test_media_source_from_ytdlp_info_rejects_non_direct_protocol():
+    with pytest.raises(RuntimeError, match="requires local download"):
+        _media_source_from_ytdlp_info(
+            {"url": "https://cdn.example/seg", "protocol": "http_dash_segments"},
+            "https://example.com/watch",
+        )

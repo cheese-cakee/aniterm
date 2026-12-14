@@ -7,6 +7,7 @@ External tools (`yt-dlp`, `ani-cli`) compose cleanly via CLI delegation or the `
 from dataclasses import dataclass, field
 import glob
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -54,6 +55,8 @@ class MediaSource:
     input_args: list[str] = field(default_factory=list)
     fps_override: float | None = None
     aspect_override: float | None = None
+    original_url: str | None = None
+    duration: float | None = None
 
 
 def _natural_key(s):
@@ -435,7 +438,114 @@ def _find_ytdlp_cmd():
     return None
 
 
-def _build_ytdlp_format_selector(max_height=1080, *, live=False):
+def _is_youtube_url(url) -> bool:
+    """Return True when `url` points to a YouTube host (youtube.com, youtu.be, youtube-nocookie.com)."""
+    try:
+        host = (urlparse(str(url).strip()).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    return host in ("youtube.com", "youtu.be", "youtube-nocookie.com") or host.endswith(
+        (".youtube.com", ".youtu.be", ".youtube-nocookie.com")
+    )
+
+
+def _detect_ytdlp_js_runtimes():
+    """Return available `(runtime_name, executable_path)` pairs for yt-dlp EJS in priority order.
+
+    Checks `PATH` first, then common version-manager locations (`~/.deno`, `~/.nvm`, `~/.volta`,
+    `~/.fnm`, `~/.bun`, `/usr/local/bin`, `/opt/homebrew/bin`) so non-login shells (e.g. Cinema
+    Window launched via `wt.exe -> wsl.exe`) still find installed JS runtimes.
+    """
+    home = Path.home()
+    nvm_nodes = sorted(
+        (p for p in (home / ".nvm" / "versions" / "node").glob("v*/bin/node") if p.is_file()),
+        key=lambda p: _natural_key(p.parent.parent.name),
+        reverse=True,
+    )
+    extra_candidates = {
+        "deno": [home / ".deno" / "bin" / "deno", Path("/usr/local/bin/deno"), Path("/opt/homebrew/bin/deno")],
+        "node": [
+            *nvm_nodes,
+            home / ".volta" / "bin" / "node",
+            home / ".fnm" / "current" / "bin" / "node",
+            Path("/usr/local/bin/node"),
+            Path("/opt/homebrew/bin/node"),
+        ],
+        "bun": [home / ".bun" / "bin" / "bun", Path("/usr/local/bin/bun"), Path("/opt/homebrew/bin/bun")],
+        "quickjs": [Path("/usr/local/bin/qjs"), Path("/opt/homebrew/bin/qjs")],
+    }
+    specs = (
+        ("deno", ("deno",)),
+        ("node", ("node",)),
+        ("bun", ("bun",)),
+        ("quickjs", ("qjs", "quickjs")),
+    )
+    found = []
+    for rt_name, bins in specs:
+        exe = None
+        for b in bins:
+            hit = shutil.which(b)
+            if hit:
+                exe = hit
+                break
+        if exe is None:
+            for cand in extra_candidates.get(rt_name, ()):
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    exe = str(cand)
+                    break
+        if exe:
+            found.append((rt_name, exe))
+    return found
+
+
+def _youtube_js_args(js_runtimes=None):
+    """Build `--js-runtimes` + `--remote-components ejs:github` flags for YouTube EJS solving."""
+    runtimes = _detect_ytdlp_js_runtimes() if js_runtimes is None else list(js_runtimes)
+    if not runtimes:
+        return []
+    rt_name, rt_path = runtimes[0]
+    return ["--js-runtimes", f"{rt_name}:{rt_path}", "--remote-components", "ejs:github"]
+
+
+def _is_ytdlp_unsupported_js_option(err_text) -> bool:
+    low = (err_text or "").lower()
+    return "no such option" in low and ("--js-runtimes" in low or "--remote-components" in low)
+
+
+def _is_youtube_retryable_error(err_text) -> bool:
+    """Return True when a YouTube yt-dlp failure looks like a 403/SABR/client/format block worth retrying."""
+    low = (err_text or "").lower()
+    if not low:
+        return False
+    permanent_markers = (
+        "private video",
+        "video unavailable",
+        "members-only",
+        "join this channel",
+        "removed by the uploader",
+        "account associated with this video has been terminated",
+        "copyright claim",
+        "unsupported url",
+        "sign in to confirm your age",
+    )
+    if any(m in low for m in permanent_markers):
+        return False
+    retry_markers = (
+        "http error 403",
+        "403: forbidden",
+        "unable to download video data",
+        "requested format is not available",
+        "sabr",
+        "n challenge",
+        "nsig",
+        "signature extraction",
+        "fragment",
+        "sign in to confirm you're not a bot",
+    )
+    return any(m in low for m in retry_markers)
+
+
+def _build_ytdlp_format_selector(max_height=1080, *, live=False, prefer_hls=False, prefer_https=False):
     """Build a valid yt-dlp format selector capped at `max_height` on the short edge.
 
     Uses yt-dlp's numeric `aspect_ratio` field because `YoutubeDL._build_format_filter`
@@ -444,6 +554,22 @@ def _build_ytdlp_format_selector(max_height=1080, *, live=False):
     mh = max(1, int(max_height))
     if live:
         return f"b[height<={mh}][aspect_ratio>=1]/b[width<={mh}][aspect_ratio<1]/b[height<={mh}]/b"
+    if prefer_hls:
+        return (
+            f"bv*[height<={mh}][aspect_ratio>=1][protocol^=m3u8]+ba[protocol^=m3u8]/"
+            f"bv*[width<={mh}][aspect_ratio<1][protocol^=m3u8]+ba[protocol^=m3u8]/"
+            f"bv*[height<={mh}][aspect_ratio>=1]+ba/"
+            f"bv*[width<={mh}][aspect_ratio<1]+ba/"
+            f"bv*[height<={mh}]+ba/b[height<={mh}]/b"
+        )
+    if prefer_https:
+        return (
+            f"bv*[height<={mh}][aspect_ratio>=1][protocol=https]+ba[protocol=https]/"
+            f"bv*[width<={mh}][aspect_ratio<1][protocol=https]+ba[protocol=https]/"
+            f"bv*[height<={mh}][aspect_ratio>=1]+ba/"
+            f"bv*[width<={mh}][aspect_ratio<1]+ba/"
+            f"bv*[height<={mh}]+ba/b[height<={mh}]/b"
+        )
     return (
         f"bv*[height<={mh}][aspect_ratio>=1]+ba/"
         f"bv*[width<={mh}][aspect_ratio<1]+ba/"
@@ -486,16 +612,43 @@ def _resolve_ytdlp_live(url, *, max_height=1080, cookies_from_browser=None, head
     if not quiet:
         print(f"[aniterm] resolving <= {mh}p live stream via yt-dlp ...", file=sys.stderr)
     fmt = _build_ytdlp_format_selector(mh, live=True)
-    cmd = [*ytdlp_cmd, "--no-playlist", "--no-warnings", "-f", fmt, "--print", "title", "--get-url"]
-    if cookies_from_browser:
-        cmd += ["--cookies-from-browser", str(cookies_from_browser)]
-    for k, v in (headers or {}).items():
-        k_c = str(k).replace("\r", "").replace("\n", "").strip()
-        v_c = str(v).replace("\r", "").replace("\n", "").strip()
-        if k_c:
-            cmd += ["--add-header", f"{k_c}: {v_c}"]
-    cmd.append(str(url))
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    is_yt = _is_youtube_url(url)
+    js_args = _youtube_js_args() if is_yt else []
+
+    def _build_live_cmd(extra_args):
+        cmd = [*ytdlp_cmd, "--no-playlist", "--no-warnings", *extra_args, "-f", fmt, "--print", "title", "--get-url"]
+        if cookies_from_browser:
+            cmd += ["--cookies-from-browser", str(cookies_from_browser)]
+        for k, v in (headers or {}).items():
+            k_c = str(k).replace("\r", "").replace("\n", "").strip()
+            v_c = str(v).replace("\r", "").replace("\n", "").strip()
+            if k_c:
+                cmd += ["--add-header", f"{k_c}: {v_c}"]
+        cmd.append(str(url))
+        return cmd
+
+    proc = subprocess.run(_build_live_cmd(js_args), capture_output=True, text=True)
+    raw_err = (proc.stderr or proc.stdout or "").strip()
+    if proc.returncode != 0 and js_args and _is_ytdlp_unsupported_js_option(raw_err):
+        js_args = []
+        proc = subprocess.run(_build_live_cmd([]), capture_output=True, text=True)
+        raw_err = (proc.stderr or proc.stdout or "").strip()
+
+    if proc.returncode != 0 and is_yt and not cookies_from_browser and _is_youtube_retryable_error(raw_err):
+        fallbacks = (
+            ("IPv4 + fallback clients", ["--force-ipv4", "--rm-cache-dir", *js_args, "--extractor-args", "youtube:player_client=default,web_safari,android_vr"]),
+            ("IPv4 + android_vr/visionos", ["--force-ipv4", *js_args, "--extractor-args", "youtube:player_client=android_vr,visionos"]),
+        )
+        for label, extra in fallbacks:
+            if not quiet:
+                print(f"[aniterm] YouTube live resolve failed; retrying ({label}) ...", file=sys.stderr)
+            cand_proc = subprocess.run(_build_live_cmd(extra), capture_output=True, text=True)
+            if cand_proc.returncode == 0:
+                proc = cand_proc
+                break
+            proc = cand_proc
+            raw_err = (proc.stderr or proc.stdout or "").strip()
+
     if proc.returncode != 0:
         summary = _summarize_ytdlp_error(proc.stderr, proc.stdout)
         raise RuntimeError(f"yt-dlp live resolve failed for {url}: {summary}")
@@ -512,7 +665,301 @@ def _resolve_ytdlp_live(url, *, max_height=1080, cookies_from_browser=None, head
         seekable=False,
         is_live=True,
         input_args=build_ffmpeg_header_args(hdrs, is_network=True, url=stream_url),
+        original_url=str(url),
     )
+
+
+_DIRECT_FFMPEG_PROTOCOLS = frozenset(("http", "https", "m3u8", "m3u8_native", "rtmp", "rtmps", "rtsp"))
+
+
+def _find_cached_ytdlp_media(url, *, max_height=1080, cache_root=None):
+    """Return an instant local MediaSource if `url` at `max_height` is already in the LRU cache."""
+    cdir = media_cache_dir(cache_root)
+    key = hashlib.sha256(f"{url}|h={int(max_height)}".encode("utf-8")).hexdigest()[:16]
+    meta_path = cdir / f"{key}.meta"
+    for existing in cdir.glob(f"{key}.*"):
+        if (
+            existing.is_file()
+            and existing.stat().st_size > 0
+            and not existing.name.endswith((".part", ".ytdl", ".meta"))
+            and ".f" not in existing.stem[len(key):]
+        ):
+            try:
+                os.utime(existing, None)
+            except OSError:
+                pass
+            saved_title = ""
+            if meta_path.is_file():
+                try:
+                    saved_title = meta_path.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    pass
+            return MediaSource(
+                video_url=str(existing),
+                title=saved_title or existing.stem,
+                seekable=True,
+                is_live=False,
+                original_url=str(url),
+            )
+    return None
+
+
+def _media_source_from_ytdlp_info(info, url, *, headers=None):
+    """Convert a `yt-dlp -J` / `YoutubeDL.extract_info(..., download=False)` dict into a direct-stream MediaSource."""
+    if not isinstance(info, dict):
+        raise RuntimeError(f"yt-dlp returned invalid metadata for {url}")
+    if "entries" in info and not info.get("url") and not info.get("requested_formats"):
+        entries = [e for e in (info.get("entries") or ()) if isinstance(e, dict)]
+        if not entries:
+            raise RuntimeError(f"yt-dlp returned no playable entries for {url}")
+        info = entries[0]
+
+    req = info.get("requested_formats") or [info]
+    v_fmt = req[0] if isinstance(req[0], dict) else info
+    a_fmt = req[1] if len(req) > 1 and isinstance(req[1], dict) else None
+
+    v_url = str(v_fmt.get("url") or info.get("url") or "").strip()
+    if not v_url or not is_url(v_url):
+        raise RuntimeError(f"yt-dlp returned no direct stream URL for {url}")
+    v_proto = str(v_fmt.get("protocol") or "").lower().strip()
+    if v_proto and v_proto not in _DIRECT_FFMPEG_PROTOCOLS:
+        raise RuntimeError(f"yt-dlp format protocol {v_proto!r} requires local download for {url}")
+
+    a_url = str(a_fmt.get("url") or "").strip() if a_fmt else None
+    if a_url:
+        a_proto = str(a_fmt.get("protocol") or "").lower().strip()
+        if not is_url(a_url) or (a_proto and a_proto not in _DIRECT_FFMPEG_PROTOCOLS):
+            raise RuntimeError(f"yt-dlp audio protocol {a_proto!r} requires local download for {url}")
+        if a_url == v_url:
+            a_url = None
+
+    stream_headers = dict(v_fmt.get("http_headers") or info.get("http_headers") or {})
+    for k, v in (headers or {}).items():
+        stream_headers[k] = v
+
+    title = str(info.get("title") or "").strip()
+    raw_dur = info.get("duration")
+    duration = float(raw_dur) if isinstance(raw_dur, (int, float)) and raw_dur > 0 else None
+    raw_fps = v_fmt.get("fps") or info.get("fps")
+    fps = float(raw_fps) if isinstance(raw_fps, (int, float)) and 1.0 <= raw_fps <= 240.0 else None
+    w = v_fmt.get("width") or info.get("width")
+    h = v_fmt.get("height") or info.get("height")
+    aspect = (
+        float(w) / float(h)
+        if isinstance(w, (int, float)) and isinstance(h, (int, float)) and w > 0 and h > 0
+        else None
+    )
+    is_stream_live = bool(info.get("is_live"))
+    return MediaSource(
+        video_url=v_url,
+        title=title or "stream",
+        audio_url=a_url,
+        headers=stream_headers,
+        seekable=not is_stream_live,
+        is_live=is_stream_live,
+        input_args=build_ffmpeg_header_args(stream_headers, is_network=True, url=v_url),
+        fps_override=fps,
+        aspect_override=aspect,
+        original_url=str(url),
+        duration=duration,
+    )
+
+
+def _extract_ytdlp_info_inproc(
+    url,
+    fmt,
+    *,
+    player_clients=None,
+    js_runtimes=None,
+    force_ipv4=False,
+    cookies_from_browser=None,
+    headers=None,
+):
+    """Extract direct stream metadata in-process via `yt_dlp.YoutubeDL` (saves ~0.6s subprocess startup)."""
+    import yt_dlp
+
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "format": fmt,
+    }
+    if force_ipv4:
+        opts["source_address"] = "0.0.0.0"
+    if player_clients:
+        opts["extractor_args"] = {"youtube": {"player_client": list(player_clients)}}
+    if js_runtimes:
+        rt_name, rt_path = js_runtimes[0]
+        opts["js_runtimes"] = {rt_name: {"path": rt_path}}
+        opts["remote_components"] = {"ejs:github"}
+    if cookies_from_browser:
+        opts["cookiesfrombrowser"] = (str(cookies_from_browser),)
+    if headers:
+        opts["http_headers"] = dict(headers)
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        return ydl.extract_info(str(url), download=False)
+
+
+def _verify_stream_source_accessible(src, timeout=4.0):
+    """Lightweight HTTP preflight on non-HLS direct YouTube stream URLs to catch CDN 403s before ffmpeg.
+
+    HLS (`m3u8`/`hls_playlist`) manifests were already fetched by yt-dlp and don't hit the HTTPS DASH
+    PO-token 403 gate, so skipping redundant manifest re-fetches saves ~1.5s on startup.
+    """
+    import urllib.error
+    import urllib.request
+
+    urls = [src.video_url]
+    if src.audio_url and src.audio_url != src.video_url:
+        urls.append(src.audio_url)
+    for target in urls:
+        low_u = str(target).lower()
+        if not low_u.startswith(("http://", "https://")):
+            continue
+        if ".m3u8" in low_u or "hls_playlist" in low_u:
+            continue
+        hdrs = dict(src.headers or {})
+        req = urllib.request.Request(target, headers=hdrs, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                resp.read(16)
+        except urllib.error.HTTPError as exc:
+            return False, f"HTTP Error {exc.code}: {exc.reason}"
+        except OSError as exc:
+            return False, f"stream probe failed: {exc}"
+    return True, ""
+
+
+def _resolve_ytdlp_stream(
+    url,
+    *,
+    max_height=1080,
+    cookies_from_browser=None,
+    headers=None,
+    quiet=False,
+):
+    """Resolve a web video URL to fast direct 1080p stream URLs (video + audio + headers) without full download.
+
+    Starts playback in ~2–3s (like `mpv`/`ani-cli`) instead of downloading and merging the entire file first.
+    Uses `visionos,android_vr` HTTPS-first on YouTube to avoid `tv_samsung`'s 4s pre-roll ad sleep (which
+    causes immediate `ffmpeg` HTTP 403s on audio), with automatic fallback to `default,web_safari,android_vr`
+    (with JS/EJS + HLS) and `android_vr`.
+    """
+    ytdlp_cmd = _find_ytdlp_cmd()
+    if not ytdlp_cmd:
+        raise RuntimeError(
+            "URL playback requires `yt-dlp`.\n"
+            "  Install with: pip install yt-dlp   (or: uv tool install yt-dlp)"
+        )
+
+    mh = max(1, int(max_height))
+    is_yt = _is_youtube_url(url)
+    js_runtimes = _detect_ytdlp_js_runtimes() if is_yt else []
+    js_args = _youtube_js_args(js_runtimes) if is_yt else []
+    if not quiet:
+        print(f"[aniterm] resolving <= {mh}p stream via yt-dlp ...", file=sys.stderr)
+
+    fmt_https = _build_ytdlp_format_selector(mh, live=False, prefer_https=True)
+    fmt_hls = _build_ytdlp_format_selector(mh, live=False, prefer_hls=True)
+    fmt_std = _build_ytdlp_format_selector(mh, live=False)
+    use_inproc = ytdlp_cmd == [sys.executable, "-m", "yt_dlp"]
+
+    def _run_attempt(fmt_spec, *, player_clients=None, use_js=False, force_ipv4=False):
+        if use_inproc:
+            try:
+                info = _extract_ytdlp_info_inproc(
+                    url,
+                    fmt_spec,
+                    player_clients=player_clients,
+                    js_runtimes=(js_runtimes if use_js else None),
+                    force_ipv4=force_ipv4,
+                    cookies_from_browser=cookies_from_browser,
+                    headers=headers,
+                )
+                return _media_source_from_ytdlp_info(info, url, headers=headers), ""
+            except Exception as exc:
+                return None, str(exc)
+
+        extra = []
+        if force_ipv4:
+            extra.append("--force-ipv4")
+        if use_js and js_args:
+            extra.extend(js_args)
+        if player_clients:
+            extra += ["--extractor-args", f"youtube:player_client={','.join(player_clients)}"]
+        cmd = [*ytdlp_cmd, "--no-playlist", "--no-warnings", *extra, "-f", fmt_spec, "-J"]
+        if cookies_from_browser:
+            cmd += ["--cookies-from-browser", str(cookies_from_browser)]
+        for k, v in (headers or {}).items():
+            k_c = str(k).replace("\r", "").replace("\n", "").strip()
+            v_c = str(v).replace("\r", "").replace("\n", "").strip()
+            if k_c:
+                cmd += ["--add-header", f"{k_c}: {v_c}"]
+        cmd.append(str(url))
+
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0 and use_js and js_args and _is_ytdlp_unsupported_js_option(proc.stderr or proc.stdout):
+            # Older yt-dlp without --js-runtimes/--remote-components
+            stripped = [a for a in extra if a not in js_args]
+            cmd2 = [*ytdlp_cmd, "--no-playlist", "--no-warnings", *stripped, "-f", fmt_spec, "-J"]
+            if cookies_from_browser:
+                cmd2 += ["--cookies-from-browser", str(cookies_from_browser)]
+            for k, v in (headers or {}).items():
+                k_c = str(k).replace("\r", "").replace("\n", "").strip()
+                v_c = str(v).replace("\r", "").replace("\n", "").strip()
+                if k_c:
+                    cmd2 += ["--add-header", f"{k_c}: {v_c}"]
+            cmd2.append(str(url))
+            proc = subprocess.run(cmd2, capture_output=True, text=True)
+        if proc.returncode != 0:
+            return None, (proc.stderr or proc.stdout or "").strip()
+        try:
+            info = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            return None, f"invalid yt-dlp JSON output: {exc}"
+        try:
+            return _media_source_from_ytdlp_info(info, url, headers=headers), ""
+        except RuntimeError as exc:
+            return None, str(exc)
+
+    if is_yt and not cookies_from_browser:
+        attempts = (
+            ("primary", fmt_hls, ("visionos", "android_vr"), False, False),
+            ("IPv4 + EJS HLS fallback", fmt_hls, ("default", "web_safari", "android_vr"), True, True),
+            ("IPv4 + android_vr", fmt_std, ("android_vr",), False, True),
+        )
+    elif is_yt:
+        attempts = (("cookies", fmt_https, None, True, False),)
+    else:
+        attempts = (("default", fmt_https, None, False, False),)
+
+    last_err = ""
+    for idx, (label, fmt_spec, clients, use_js, force_ipv4) in enumerate(attempts):
+        if idx > 0 and not quiet:
+            print(f"[aniterm] YouTube stream resolve failed; retrying ({label}) ...", file=sys.stderr)
+        src, err_text = _run_attempt(fmt_spec, player_clients=clients, use_js=use_js, force_ipv4=force_ipv4)
+        if src is not None:
+            if is_yt and not cookies_from_browser:
+                ok_probe, probe_err = _verify_stream_source_accessible(src)
+                if not ok_probe:
+                    last_err = probe_err
+                    continue
+            return src
+        last_err = err_text
+        if idx == 0 and is_yt and not _is_youtube_retryable_error(last_err) and "requires local download" not in last_err and "no direct stream" not in last_err:
+            # Don't waste time retrying genuinely permanent errors (Private video, Unavailable, etc.)
+            low = last_err.lower()
+            if any(m in low for m in ("private video", "video unavailable", "members-only", "copyright claim", "sign in to confirm your age")):
+                break
+
+    summary = _summarize_ytdlp_error(last_err)
+    hint = ""
+    if "403" in last_err or "Sign in" in last_err or "bot" in last_err.lower():
+        hint = "\n  Try passing: --cookies-from-browser chrome   (or firefox/edge)"
+    elif is_yt and not js_runtimes:
+        hint = "\n  YouTube requires a JS runtime in 2026: install deno (https://deno.land) or Node 20+"
+    raise RuntimeError(f"yt-dlp failed for {url}: {summary}{hint}")
 
 
 def _resolve_ytdlp_cached(
@@ -539,40 +986,29 @@ def _resolve_ytdlp_cached(
     key = hashlib.sha256(f"{url}|h={int(max_height)}".encode("utf-8")).hexdigest()[:16]
     meta_path = cdir / f"{key}.meta"
     # Reuse cached file immediately if already downloaded
-    for existing in cdir.glob(f"{key}.*"):
-        if (
-            existing.is_file()
-            and existing.stat().st_size > 0
-            and not existing.name.endswith((".part", ".ytdl", ".meta"))
-            and ".f" not in existing.stem[len(key):]
-        ):
-            try:
-                os.utime(existing, None)
-            except OSError:
-                pass
-            saved_title = ""
-            if meta_path.is_file():
-                try:
-                    saved_title = meta_path.read_text(encoding="utf-8", errors="replace").strip()
-                except OSError:
-                    pass
-            return MediaSource(video_url=str(existing), title=saved_title or existing.stem, seekable=True, is_live=False)
+    cached = _find_cached_ytdlp_media(url, max_height=max_height, cache_root=cache_root)
+    if cached is not None:
+        return cached
 
-    js_rt = shutil.which("deno") or shutil.which("node") or shutil.which("bun")
+    is_yt = _is_youtube_url(url)
+    js_runtimes = _detect_ytdlp_js_runtimes() if is_yt else []
+    js_args = _youtube_js_args(js_runtimes) if is_yt else []
     if not quiet:
-        note = "" if js_rt else " (tip: install deno/node if YouTube rejects formats)"
+        note = "" if (not is_yt or js_runtimes) else " (tip: install deno/node if YouTube rejects formats)"
         print(f"[aniterm] fetching <= {int(max_height)}p media via yt-dlp{note} ...", file=sys.stderr)
 
     mh = max(1, int(max_height))
-    fmt = _build_ytdlp_format_selector(mh, live=False)
-    with tempfile.TemporaryDirectory(dir=cdir, prefix=".dl-") as tmpdir:
-        tmp_root = Path(tmpdir)
-        out_tpl = str(tmp_root / f"{key}.%(ext)s")
+    fmt_default = _build_ytdlp_format_selector(mh, live=False)
+    fmt_hls = _build_ytdlp_format_selector(mh, live=False, prefer_hls=True)
+
+    def _build_cached_cmd(out_dir, fmt_spec, extra_args):
+        out_tpl = str(out_dir / f"{key}.%(ext)s")
         cmd = [
             *ytdlp_cmd,
             "--no-playlist",
             "--no-warnings",
-            "-f", fmt,
+            *extra_args,
+            "-f", fmt_spec,
             "--merge-output-format", "mkv",
             "-o", out_tpl,
             "--print", "after_move:filepath",
@@ -586,15 +1022,58 @@ def _resolve_ytdlp_cached(
             if k_c:
                 cmd += ["--add-header", f"{k_c}: {v_c}"]
         cmd.append(str(url))
+        return cmd
 
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode != 0:
+    with tempfile.TemporaryDirectory(dir=cdir, prefix=".dl-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        attempt_dir = tmp_root
+        proc = subprocess.run(_build_cached_cmd(attempt_dir, fmt_default, js_args), capture_output=True, text=True)
+        raw_err = (proc.stderr or proc.stdout or "").strip()
+
+        if proc.returncode != 0 and js_args and _is_ytdlp_unsupported_js_option(raw_err):
+            js_args = []
+            attempt_dir = tmp_root / "compat"
+            attempt_dir.mkdir(exist_ok=True)
+            proc = subprocess.run(_build_cached_cmd(attempt_dir, fmt_default, []), capture_output=True, text=True)
             raw_err = (proc.stderr or proc.stdout or "").strip()
+
+        if proc.returncode != 0 and is_yt and not cookies_from_browser and _is_youtube_retryable_error(raw_err):
+            fallbacks = (
+                (
+                    "IPv4 + fallback clients",
+                    fmt_default,
+                    ["--force-ipv4", "--rm-cache-dir", *js_args, "--extractor-args", "youtube:player_client=default,web_safari,android_vr"],
+                ),
+                (
+                    "IPv4 + HLS stream",
+                    fmt_hls,
+                    ["--force-ipv4", *js_args, "--extractor-args", "youtube:player_client=visionos,android_vr"],
+                ),
+                (
+                    "IPv4 + android_vr",
+                    fmt_default,
+                    ["--force-ipv4", "--extractor-args", "youtube:player_client=android_vr"],
+                ),
+            )
+            for idx, (label, fb_fmt, fb_extra) in enumerate(fallbacks, start=1):
+                if not quiet:
+                    print(f"[aniterm] YouTube fetch failed (HTTP 403/format); retrying ({label}) ...", file=sys.stderr)
+                fb_dir = tmp_root / f"retry-{idx}"
+                fb_dir.mkdir(exist_ok=True)
+                cand_proc = subprocess.run(_build_cached_cmd(fb_dir, fb_fmt, fb_extra), capture_output=True, text=True)
+                if cand_proc.returncode == 0:
+                    proc = cand_proc
+                    attempt_dir = fb_dir
+                    break
+                proc = cand_proc
+                raw_err = (proc.stderr or proc.stdout or "").strip()
+
+        if proc.returncode != 0:
             summary = _summarize_ytdlp_error(proc.stderr, proc.stdout)
             hint = ""
             if "403" in raw_err or "Sign in" in raw_err or "bot" in raw_err.lower():
                 hint = "\n  Try passing: --cookies-from-browser chrome   (or firefox/edge)"
-            elif not js_rt:
+            elif is_yt and not js_runtimes:
                 hint = "\n  YouTube requires a JS runtime in 2026: install deno (https://deno.land) or Node 20+"
             raise RuntimeError(f"yt-dlp failed for {url}: {summary}{hint}")
 
@@ -603,11 +1082,11 @@ def _resolve_ytdlp_cached(
         dl_path = Path(lines[-1]) if lines else None
         if dl_path is None or not dl_path.is_file():
             matches = [
-                p for p in tmp_root.glob(f"{key}.*")
+                p for p in attempt_dir.glob(f"{key}.*")
                 if p.is_file() and not p.name.endswith((".part", ".ytdl", ".meta"))
             ]
             if not matches:
-                raise RuntimeError(f"yt-dlp completed but no output file was found in {tmp_root}")
+                raise RuntimeError(f"yt-dlp completed but no output file was found in {attempt_dir}")
             dl_path = matches[0]
 
         dest_path = cdir / f"{key}{dl_path.suffix or '.mkv'}"
@@ -626,6 +1105,7 @@ def _resolve_ytdlp_cached(
         title=title or dest_path.stem,
         seekable=True,
         is_live=False,
+        original_url=str(url),
     )
 
 
@@ -764,6 +1244,7 @@ def resolve_source(
                 input_args=build_ffmpeg_header_args(hdrs, is_network=True, url=s),
                 fps_override=fps_override,
                 aspect_override=aspect_override,
+                original_url=s,
             )
         if live:
             src = _resolve_ytdlp_live(
@@ -774,20 +1255,51 @@ def resolve_source(
                 quiet=quiet,
             )
         else:
-            src = _resolve_ytdlp_cached(
-                s,
-                max_height=max_height,
-                cookies_from_browser=cookies_from_browser,
-                headers=hdrs,
-                cache_root=cache_root,
-                quiet=quiet,
-            )
+            src = _find_cached_ytdlp_media(s, max_height=max_height, cache_root=cache_root)
+            if src is None:
+                try:
+                    src = _resolve_ytdlp_stream(
+                        s,
+                        max_height=max_height,
+                        cookies_from_browser=cookies_from_browser,
+                        headers=hdrs,
+                        quiet=quiet,
+                    )
+                except RuntimeError as stream_exc:
+                    low_err = str(stream_exc).lower()
+                    permanent = any(
+                        m in low_err
+                        for m in (
+                            "requires `yt-dlp`",
+                            "private video",
+                            "video unavailable",
+                            "members-only",
+                            "copyright claim",
+                            "sign in to confirm your age",
+                        )
+                    )
+                    if permanent:
+                        raise
+                    src = _resolve_ytdlp_cached(
+                        s,
+                        max_height=max_height,
+                        cookies_from_browser=cookies_from_browser,
+                        headers=hdrs,
+                        cache_root=cache_root,
+                        quiet=quiet,
+                    )
         if title:
             src.title = title
         if audio_url:
             src.audio_url = audio_url
         if sub_url:
             src.sub_url = sub_url
+        if fps_override is not None:
+            src.fps_override = fps_override
+        if aspect_override is not None:
+            src.aspect_override = aspect_override
+        if not src.original_url:
+            src.original_url = s
         return src
 
     p = Path(s).expanduser()

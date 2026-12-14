@@ -62,7 +62,7 @@ def test_build_wt_fragment_cinema_visual_fields_and_win32_shell(monkeypatch):
     assert prof["background"] == "#000000"
     assert prof["opacity"] == 100
     assert prof["useAcrylic"] is False
-    assert prof["padding"] == "0"
+    assert prof["padding"] == cinema.CINEMA_WT_PADDING
     assert prof["scrollbarState"] == "hidden"
     assert prof["font"]["face"] == "Cascadia Mono"
     assert prof["font"]["size"] == 6
@@ -382,7 +382,7 @@ def test_ensure_wt_cinema_profile_overrides_profiles_defaults_safely(monkeypatch
     assert prof["background"] == "#000000"
     assert prof["opacity"] == 100
     assert prof["useAcrylic"] is False
-    assert prof["padding"] == "0"
+    assert prof["padding"] == cinema.CINEMA_WT_PADDING
     assert prof["scrollbarState"] == "hidden"
     assert prof["backgroundImage"] is None
 
@@ -447,3 +447,74 @@ def test_sync_wt_settings_handles_jsonc_legacy_keys_and_malformed_safely(monkeyp
     assert prof["font"]["size"] == 6
     for legacy in ("fontFace", "fontSize", "fontWeight", "acrylicOpacity"):
         assert legacy not in prof
+
+
+def test_ensure_wt_cinema_profile_upgrades_zero_padding_and_beats_default_padding(monkeypatch, tmp_path):
+    """`padding: '8, 2, 8, 2'` upgrades legacy `padding: '0'` entries and beats `profiles.defaults.padding: '8'`."""
+    frag_path = tmp_path / "Fragments" / "aniterm" / "profile.json"
+    s_legacy = tmp_path / "legacy" / "settings.json"
+    s_defaults = tmp_path / "defaults" / "settings.json"
+    s_legacy.parent.mkdir(parents=True)
+    s_defaults.parent.mkdir(parents=True)
+
+    # Case 1: Empty profiles.defaults, but existing v0.6.2 ANITERM_WT_GUID entry has `"padding": "0"`
+    s_legacy.write_text(
+        json.dumps({
+            "profiles": {
+                "defaults": {},
+                "list": [
+                    {
+                        "guid": ANITERM_WT_GUID,
+                        "name": "aniterm",
+                        "source": "aniterm",
+                        "hidden": False,
+                        "commandline": "wsl.exe -d Ubuntu",
+                        "font": {
+                            "face": "Cascadia Mono",
+                            "size": 6,
+                            "cellWidth": "0.6",
+                            "cellHeight": "1.2",
+                            "builtinGlyphs": True,
+                        },
+                        "background": "#000000",
+                        "opacity": 100,
+                        "useAcrylic": False,
+                        "padding": "0",
+                        "scrollbarState": "hidden",
+                    }
+                ],
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    # Case 2: profiles.defaults sets `"padding": "8"`, bare fragment stub in profiles.list
+    s_defaults.write_text(
+        json.dumps({
+            "profiles": {
+                "defaults": {"padding": "8"},
+                "list": [{"guid": ANITERM_WT_GUID, "name": "aniterm", "source": "aniterm", "hidden": False}],
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr("aniterm.setup_wt.detect_wt_fragment_path", lambda: frag_path)
+    monkeypatch.setattr("aniterm.glyphs._find_all_wt_settings_paths", lambda env: [s_legacy, s_defaults])
+
+    wrote, _ = cinema._ensure_wt_cinema_profile({"WSL_DISTRO_NAME": "Ubuntu"}, vq1024=False)
+    assert wrote is True
+
+    frag = json.loads(frag_path.read_text(encoding="utf-8"))
+    assert frag["profiles"][0]["padding"] == "8, 2, 8, 2"
+
+    legacy_after = json.loads(s_legacy.read_text(encoding="utf-8"))
+    assert legacy_after["profiles"]["list"][0]["padding"] == "8, 2, 8, 2"
+
+    defaults_after = json.loads(s_defaults.read_text(encoding="utf-8"))
+    assert defaults_after["profiles"]["defaults"]["padding"] == "8"
+    assert defaults_after["profiles"]["list"][0]["padding"] == "8, 2, 8, 2"
+
+    # Second run is strictly idempotent
+    wrote2, _ = cinema._ensure_wt_cinema_profile({"WSL_DISTRO_NAME": "Ubuntu"}, vq1024=False)
+    assert wrote2 is False
