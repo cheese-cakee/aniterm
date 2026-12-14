@@ -20,15 +20,24 @@ from pathlib import Path
 ANITERM_WT_GUID = "{" + str(uuid.uuid5(uuid.NAMESPACE_URL, "https://github.com/cheese-cakee/aniterm#wt-profile")) + "}"
 
 
-def build_wt_fragment(vq1024=False, distro="Ubuntu", font_size=6):
-    """Build a schema-valid Windows Terminal JSON Fragment dictionary."""
+def build_wt_fragment(vq1024=False, distro=None, font_size=6):
+    """Build a schema-valid Windows Terminal JSON Fragment dictionary for pitch-black 6pt Cinema Mode."""
+    import sys
+
     face = "Cascadia Mono, Aniterm VQ1024" if vq1024 else "Cascadia Mono"
+    if distro is None:
+        if sys.platform == "win32":
+            cmdline = "pwsh.exe" if shutil.which("pwsh.exe") else "powershell.exe"
+        else:
+            cmdline = f"wsl.exe -d {os.environ.get('WSL_DISTRO_NAME') or 'Ubuntu'}"
+    else:
+        cmdline = f"wsl.exe -d {distro}"
     return {
         "profiles": [
             {
                 "guid": ANITERM_WT_GUID,
                 "name": "aniterm",
-                "commandline": f"wsl.exe -d {distro}",
+                "commandline": cmdline,
                 "font": {
                     "face": face,
                     "size": int(font_size),
@@ -36,6 +45,9 @@ def build_wt_fragment(vq1024=False, distro="Ubuntu", font_size=6):
                     "cellHeight": "1.2",
                     "builtinGlyphs": True,
                 },
+                "background": "#000000",
+                "opacity": 100,
+                "useAcrylic": False,
                 "padding": "0",
                 "scrollbarState": "hidden",
             }
@@ -157,7 +169,7 @@ def terminal_config_snippets(vq1024=False, font_size=6):
     }
 
 
-def run_setup(apply=False, vq1024=False, distro="Ubuntu", font_size=6, stream=None):
+def run_setup(apply=False, vq1024=False, distro=None, font_size=6, stream=None):
     """Print terminal setup instructions, and optionally write the Windows Terminal JSON Fragment."""
     import sys
     from aniterm.ui import Style, safe_print, use_color
@@ -167,7 +179,7 @@ def run_setup(apply=False, vq1024=False, distro="Ubuntu", font_size=6, stream=No
     frag = build_wt_fragment(vq1024=vq1024, distro=distro, font_size=font_size)
     target = detect_wt_fragment_path()
 
-    safe_print(st.bold("Windows Terminal Profile Fragment (Cascadia Mono 6 pt, 0.6 × 1.2)"), file=out)
+    safe_print(st.bold("Windows Terminal Profile Fragment (Cascadia Mono 6 pt, 0.6 × 1.2, #000000)"), file=out)
     safe_print(json.dumps(frag, indent=2), file=out)
     print(file=out)
 
@@ -183,15 +195,25 @@ def run_setup(apply=False, vq1024=False, distro="Ubuntu", font_size=6, stream=No
                 safe_print(snippet, file=out)
             return 1
         written = install_wt_fragment(target, frag)
+        try:
+            from aniterm.glyphs import _find_all_wt_settings_paths
+
+            for sp in _find_all_wt_settings_paths(os.environ):
+                try:
+                    os.utime(sp, None)
+                except OSError:
+                    pass
+        except Exception:
+            pass
         safe_print(f"{st.ok()} Installed Windows Terminal fragment: {written}", file=out)
         safe_print(
             st.dim(
-                "  Restart Windows Terminal to see the 'aniterm' profile (if previously deleted, remove its GUID from state.json)."
+                "  Windows Terminal hot-reloads fragments automatically (if previously deleted, remove its GUID from state.json)."
             ),
             file=out,
         )
         safe_print(
-            f"  Launch with: {st.cyan('wt.exe -w new -M -p aniterm wsl.exe -d ' + distro + ' -- bash -lc \"aniterm demo\"')}",
+            f"  Run {st.cyan('aniterm demo')} anywhere to auto-launch in Cinema Mode (profile {ANITERM_WT_GUID}).",
             file=out,
         )
         return 0

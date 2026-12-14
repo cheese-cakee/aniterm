@@ -192,7 +192,14 @@ def export_clip(
 
     cols = max(20, int(cols))
     if rows is None:
-        rows = max(12, int(round(cols / (2.0 * aspect))))
+        raw_rows = max(12, int(round(cols / (2.0 * aspect))))
+        # Bound portrait 9:16 exports so ffmpeg palettegen/encoding stays fast and crisp.
+        max_auto_rows = max(68, int(round(cols * 0.6)))
+        if raw_rows > max_auto_rows:
+            rows = max_auto_rows
+            cols = max(20, int(round(rows * 2.0 * aspect)))
+        else:
+            rows = raw_rows
     else:
         rows = max(12, int(rows))
     width, height = cols * CELL_W, rows * CELL_H

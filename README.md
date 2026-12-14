@@ -30,7 +30,7 @@ Prebuilt native wheels ship for **Linux x86_64**, **macOS Apple Silicon (ARM64)*
 |---|---|---|
 | **Linux / WSL2 / Windows + NVIDIA GPU (RTX 20xx+)** | Native C/CUDA FP16 WMMA Tensor-Core engine + CUDA Graphs | **445+ fps** / **222+ fps** *(measured on RTX 4050)* |
 | **macOS Apple Silicon (M1–M4)** | Native C + Apple Accelerate AMX + CoreAudio | **Real-time** at `160×45` (zero PyTorch) |
-| **Linux / Windows CPU-only** | Native C AVX2/NEON multi-threaded engine + miniaudio | Real-time on compact terminal grids (`~100×28` – `160×45`) |
+| **Linux / Windows CPU-only** | Native C AVX2/NEON multi-threaded engine + miniaudio | Real-time at `160×45` (AVX2/Accelerate) |
 
 ## Quickstart
 
@@ -71,7 +71,7 @@ aniterm "https://www.youtube.com/watch?v=..."  # any YouTube / web URL (yt-dlp i
 aniterm export clip.mp4 -s 10 -d 8 -o out.mp4 --split   # shareable MP4, GIF, or .cast
 ```
 
-**Zero-tofu fonts:** `aniterm` automatically detects your terminal and picks the sharpest zero-tofu glyph tier (`full` 739 on Windows Terminal / Cascadia Mono ≥2404.23, `octants` 306 on Ghostty / Kitty, `sextants` 76 on VS Code / WezTerm, `blocks` 16 everywhere else — override anytime with `--glyphs full|octants|sextants|blocks`). Run `aniterm doctor` to see a live visual swatch, or `aniterm setup` for terminal font config snippets (`aniterm setup --apply` safely installs a Windows Terminal profile fragment).
+**Always Cinema Mode (`288×81`, 6pt `Cascadia Mono`, 739 stock glyphs, 1080p):** Whenever you run `aniterm demo` or play a video from a regular 10–12pt tab, `aniterm` automatically opens a maximized pitch-black (`#000000`) 6pt Cinema Window (auto-installing its Windows Terminal fragment on Windows/WSL2, or launching Ghostty / Kitty / WezTerm / Alacritty with 6pt overrides on macOS/Linux) so playback always looks razor-sharp out of the box. Run `aniterm doctor` to inspect your setup, or `aniterm setup` for manual font snippets.
 
 **Use with `ani-cli` (zero built-in scrapers):**
 ```bash
@@ -94,7 +94,7 @@ ANI_CLI_PLAYER=aniterm-mpv ANI_CLI_NO_DETACH=1 ani-cli
 | `i` / `?` | Toggle live stats HUD & scrub bar / centered keybind modal |
 | `q` / `Esc` | Quit cleanly (auto-saves resume timestamp) |
 
-*(Add `--mouse` for click-to-scrub on the bottom bar and scroll-wheel seeking, or `--preset crisp|balanced|smooth` / `~/.config/aniterm/config.toml` for persistent defaults.)*
+*(Add `--mouse` for click-to-scrub on the bottom bar and scroll-wheel seeking, or configure `~/.config/aniterm/config.toml` for persistent audio/HUD defaults.)*
 
 ## Comparison
 
@@ -150,10 +150,10 @@ aniterm video.mp4 --net vq1024
 
 ## Troubleshooting
 
-- **Seeing `□` tofu boxes?** Your terminal font lacks Unicode 16 octants (`U+1CD00..`). `aniterm` auto-selects a safe tier by default; force `--glyphs octants` (Ghostty/Kitty), `--glyphs sextants`, or `--glyphs blocks`, or install **Cascadia Mono ≥ 2404.23** (`aniterm setup`).
+- **Terminal refused low-quality playback or seeing `□` boxes?** `aniterm` enforces sharp `>=160×45` Cinema Mode (6pt `Cascadia Mono ≥ 2404.23`). Use Windows Terminal, Ghostty, Kitty, WezTerm, or Alacritty for automatic Cinema Window launching, or zoom out (`Cmd/Ctrl + -`) with Cascadia Mono installed (`aniterm setup`).
 - **YouTube URL fails with HTTP 403 / format error?** Install a JS runtime (`deno` or Node 20+), or pass `--cookies-from-browser chrome`.
 - **No sound in WSL2 / SSH?** Audio auto-disables over SSH. Locally, prebuilt Linux/macOS/Windows wheels include the native C `miniaudio` engine (from source: `make cpu` / `make audio`), or install `ffplay`.
-- **Low FPS?** Run `aniterm doctor` to confirm the active native backend (`cuda-wmma`, `cpu-accelerate`, or `cpu-avx2`). On CPU-only hosts, shrink the terminal window or pass `--preset smooth`.
+- **Low FPS?** Run `aniterm doctor` to confirm the active native backend (`cuda-wmma`, `cpu-accelerate`, or `cpu-avx2`).
 
 ## Weights
 
@@ -192,7 +192,7 @@ ffmpeg / yt-dlp cache -> Native C DecoderReader (_core, or Python pipe fallback)
 aniterm                               # open interactive `aniterm>` hub
 aniterm video.mp4                     # play file, folder, playlist, URL, webcam, or `-`
 aniterm -c                            # resume last watched video
-aniterm demo [--synthetic]            # stream JJK S2 OP ("SPECIALZ") via YouTube (or offline scene)
+aniterm demo                          # stream JJK S2 OP ("SPECIALZ") in Cinema Mode
 aniterm export clip.mp4 -o out.mp4    # export MP4 / WebM / GIF / .cast / PNG (--split)
 aniterm history [--clear]             # view watch-later timestamps
 aniterm doctor [--json]               # native C/CUDA/Accelerate, fonts, glyph tier & ffmpeg check

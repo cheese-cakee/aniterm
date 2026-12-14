@@ -111,8 +111,5 @@ if [ "$FFMPEG_OK" -eq 0 ]; then
 fi
 printf '    aniterm            # open interactive hub\n'
 printf '    aniterm doctor     # check native C/CUDA/Accelerate engine, fonts & audio\n'
-printf '    aniterm demo       # play JJK S2 OP ("SPECIALZ") in your terminal\n'
-if grep -qi microsoft /proc/version 2>/dev/null; then
-    printf '    aniterm setup --apply   # optional: crisp Windows Terminal profile\n'
-fi
+printf '    aniterm demo       # auto-launches maximized 6pt Cinema Mode (JJK S2 OP)\n'
 printf '\n'

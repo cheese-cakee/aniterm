@@ -165,7 +165,7 @@ def _find_ytdlp_cmd():
     return None
 
 
-def _resolve_ytdlp_live(url, *, max_height=720, cookies_from_browser=None, headers=None, quiet=False):
+def _resolve_ytdlp_live(url, *, max_height=1080, cookies_from_browser=None, headers=None, quiet=False):
     """Resolve a live webpage URL (YouTube Live / Twitch) to a direct stream URL via `yt-dlp -g`."""
     ytdlp_cmd = _find_ytdlp_cmd()
     if not ytdlp_cmd:
@@ -175,7 +175,8 @@ def _resolve_ytdlp_live(url, *, max_height=720, cookies_from_browser=None, heade
         )
     if not quiet:
         print(f"[aniterm] resolving <= {int(max_height)}p live stream via yt-dlp ...", file=sys.stderr)
-    fmt = f"b[height<={int(max_height)}]/b"
+    mh = int(max_height)
+    fmt = f"b[height<={mh}][width>=height]/b[width<={mh}][height>width]/b[height<={mh}]/b"
     cmd = [*ytdlp_cmd, "--no-playlist", "--no-warnings", "-f", fmt, "--print", "title", "--get-url"]
     if cookies_from_browser:
         cmd += ["--cookies-from-browser", str(cookies_from_browser)]
@@ -208,7 +209,7 @@ def _resolve_ytdlp_live(url, *, max_height=720, cookies_from_browser=None, heade
 def _resolve_ytdlp_cached(
     url,
     *,
-    max_height=720,
+    max_height=1080,
     cookies_from_browser=None,
     headers=None,
     cache_root=None,
@@ -253,7 +254,12 @@ def _resolve_ytdlp_cached(
         note = "" if js_rt else " (tip: install deno/node if YouTube rejects formats)"
         print(f"[aniterm] fetching <= {int(max_height)}p media via yt-dlp{note} ...", file=sys.stderr)
 
-    fmt = f"bv*[height<={int(max_height)}]+ba/b[height<={int(max_height)}]/b"
+    mh = int(max_height)
+    fmt = (
+        f"bv*[height<={mh}][width>=height]+ba/"
+        f"bv*[width<={mh}][height>width]+ba/"
+        f"bv*[height<={mh}]+ba/b[height<={mh}]/b"
+    )
     with tempfile.TemporaryDirectory(dir=cdir, prefix=".dl-") as tmpdir:
         tmp_root = Path(tmpdir)
         out_tpl = str(tmp_root / f"{key}.%(ext)s")
@@ -394,7 +400,7 @@ def resolve_source(
     sub_url=None,
     direct=False,
     live=False,
-    max_height=720,
+    max_height=1080,
     cookies_from_browser=None,
     fps_override=None,
     aspect_override=None,

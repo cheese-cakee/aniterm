@@ -1,0 +1,285 @@
+"""Tests for Always-Cinema-Quality enforcement (`aniterm/cinema.py`) and 1080p/clean-CLI defaults."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from aniterm import cinema
+from aniterm.setup_wt import ANITERM_WT_GUID, build_wt_fragment
+
+
+def test_is_cinema_ready_thresholds(monkeypatch):
+    monkeypatch.setattr("aniterm.glyphs.detect_glyph_tier", lambda env=None: ("full", "test"))
+    assert cinema.is_cinema_ready(size=(288, 81))[0] is True
+    assert cinema.is_cinema_ready(size=(160, 45))[0] is True
+    assert cinema.is_cinema_ready(size=(159, 45))[0] is False
+    assert cinema.is_cinema_ready(size=(160, 44))[0] is False
+    assert cinema.is_cinema_ready(size=(110, 30))[0] is False
+
+    monkeypatch.setattr("aniterm.glyphs.detect_glyph_tier", lambda env=None: ("sextants", "test"))
+    assert cinema.is_cinema_ready(size=(288, 81))[0] is False
+
+    # Already-maximized Ghostty/Kitty with built-in octants and no local U16 font does not spawn duplicates.
+    monkeypatch.setattr("aniterm.glyphs.detect_glyph_tier", lambda env=None: ("octants", "Ghostty"))
+    monkeypatch.setattr(cinema, "_local_u16_font_family", lambda: None)
+    assert cinema.is_cinema_ready(env={"GHOSTTY_RESOURCES_DIR": "/x"}, size=(288, 81))[0] is True
+    assert cinema.is_cinema_ready(env={"GHOSTTY_RESOURCES_DIR": "/x"}, size=(110, 30))[0] is False
+
+
+def test_should_manage_cinema_guards(monkeypatch):
+    monkeypatch.setattr(cinema, "_is_interactive_tty", lambda: True)
+    gui_env = {"WT_SESSION": "sess-1", "DISPLAY": ":0"}
+
+    assert cinema.should_manage_cinema(["demo"], env=gui_env) is True
+    assert cinema.should_manage_cinema(["play", "ep01.mkv"], env=gui_env) is True
+    # Interactive --stats / --json MUST still enforce cinema quality!
+    assert cinema.should_manage_cinema(["play", "a.mp4", "--stats", "out.json"], env=gui_env) is True
+    assert cinema.should_manage_cinema(["play", "a.mp4", "--json"], env=gui_env) is True
+    # Loop-proof inside already-launched cinema window
+    assert cinema.should_manage_cinema(["demo"], env={**gui_env, "ANITERM_IN_CINEMA": "1"}) is False
+    # Test harness bypass
+    assert cinema.should_manage_cinema(["demo"], env={**gui_env, "ANITERM_NO_RELAUNCH": "1"}) is False
+    # Remote SSH never tries to spawn local GUI window
+    assert cinema.should_manage_cinema(["demo"], env={**gui_env, "SSH_CONNECTION": "1 2 3 4"}) is False
+    # Help / stdin skip relaunch
+    assert cinema.should_manage_cinema(["play", "--help"], env=gui_env) is False
+    assert cinema.should_manage_cinema(["play", "-"], env=gui_env) is False
+
+    # Non-TTY pipe skips relaunch
+    monkeypatch.setattr(cinema, "_is_interactive_tty", lambda: False)
+    assert cinema.should_manage_cinema(["demo"], env=gui_env) is False
+
+
+def test_build_wt_fragment_cinema_visual_fields_and_win32_shell(monkeypatch):
+    frag = build_wt_fragment(vq1024=False, distro="Ubuntu", font_size=6)
+    prof = frag["profiles"][0]
+    assert prof["guid"] == ANITERM_WT_GUID
+    assert prof["commandline"] == "wsl.exe -d Ubuntu"
+    assert prof["background"] == "#000000"
+    assert prof["opacity"] == 100
+    assert prof["useAcrylic"] is False
+    assert prof["padding"] == "0"
+    assert prof["scrollbarState"] == "hidden"
+    assert prof["font"]["face"] == "Cascadia Mono"
+    assert prof["font"]["size"] == 6
+    assert prof["font"]["cellWidth"] == "0.6"
+    assert prof["font"]["cellHeight"] == "1.2"
+    assert prof["font"]["builtinGlyphs"] is True
+
+    # Native Win32 (distro=None) MUST pick powershell.exe/pwsh.exe, never wsl.exe
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    frag_win = build_wt_fragment(vq1024=False, distro=None, font_size=6)
+    assert frag_win["profiles"][0]["commandline"] == "powershell.exe"
+
+
+def test_build_launcher_cmds_across_terminals(tmp_path):
+    payload = tmp_path / "launch_test.json"
+
+    # WSL2 wt.exe MUST pass bare "wsl.exe" (never Linux /mnt/c/.../wsl.exe) and --cd
+    wt_wsl = cinema._build_launcher_cmd(
+        "wt",
+        {"bin": "/mnt/c/wt.exe", "is_wsl": True, "wsl_exe": "wsl.exe", "distro": "Ubuntu"},
+        payload,
+        cwd="/home/user/anime",
+    )
+    assert wt_wsl[:6] == ["/mnt/c/wt.exe", "-w", "new", "-M", "-p", ANITERM_WT_GUID]
+    assert wt_wsl[9] == "wsl.exe"
+    assert "--cd" in wt_wsl and "/home/user/anime" in wt_wsl
+    assert "--exec-payload" in wt_wsl
+    assert not any(";" in tok for tok in wt_wsl)
+
+    wt_win = cinema._build_launcher_cmd("wt", {"bin": "wt.exe", "is_wsl": False}, payload)
+    assert wt_win[:6] == ["wt.exe", "-w", "new", "-M", "-p", ANITERM_WT_GUID]
+    assert "--exec-payload" in wt_win and str(payload) in wt_win
+
+    # WezTerm MUST place all --config BEFORE `start` AND set initial_cols=288 / initial_rows=81
+    wez = cinema._build_launcher_cmd("wezterm", {"bin": "/usr/bin/wezterm"}, payload, font_family="Iosevka")
+    start_idx = wez.index("start")
+    for idx, tok in enumerate(wez):
+        if tok == "--config":
+            assert idx < start_idx, f"--config at {idx} must precede 'start' at {start_idx}: {wez}"
+    assert "initial_cols=288" in wez and "initial_rows=81" in wez
+    assert any("Iosevka" in tok for tok in wez)
+
+    for kind in ("kitty", "ghostty", "alacritty"):
+        cmd = cinema._build_launcher_cmd(kind, {"bin": f"/usr/bin/{kind}"}, payload, font_family="Cascadia Mono")
+        joined = " ".join(cmd)
+        assert "6" in joined
+        assert "Cascadia Mono" in joined
+        assert "--exec-payload" in cmd
+        assert str(payload) in cmd
+
+
+def test_enforce_cinema_quality_refuses_low_res_when_no_launcher(monkeypatch, capsys):
+    monkeypatch.setattr(cinema, "should_manage_cinema", lambda argv, env=None: True)
+    monkeypatch.setattr(cinema, "is_cinema_ready", lambda env=None, size=None: (False, 100, 28, "sextants"))
+    monkeypatch.setattr(cinema, "launch_in_cinema_window", lambda argv, env=None: None)
+
+    rc = cinema.enforce_cinema_quality(["demo"], color_mode="never", env={"ANITERM_GLYPHS": "sextants"})
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "Refusing low-quality playback" in err
+    assert "100x28" in err
+    assert "ANITERM_GLYPHS" in err
+
+
+def test_enforce_cinema_quality_passes_when_already_cinema_ready(monkeypatch):
+    monkeypatch.setattr(cinema, "should_manage_cinema", lambda argv, env=None: True)
+    monkeypatch.setattr(cinema, "is_cinema_ready", lambda env=None, size=None: (True, 288, 81, "full"))
+    called = []
+    monkeypatch.setattr(cinema, "launch_in_cinema_window", lambda argv, env=None: called.append(argv) or 0)
+
+    assert cinema.enforce_cinema_quality(["demo"]) is None
+    assert called == []
+
+
+def test_enforce_cinema_quality_delegates_to_launcher(monkeypatch):
+    monkeypatch.setattr(cinema, "should_manage_cinema", lambda argv, env=None: True)
+    monkeypatch.setattr(cinema, "is_cinema_ready", lambda env=None, size=None: (False, 110, 30, "sextants"))
+    seen = []
+    monkeypatch.setattr(cinema, "launch_in_cinema_window", lambda argv, env=None: seen.append(argv) or 0)
+
+    rc = cinema.enforce_cinema_quality(["play", "ep 01 [SubsPlease];test.mkv"])
+    assert rc == 0
+    assert seen == [["play", "ep 01 [SubsPlease];test.mkv"]]
+
+
+def test_exec_payload_roundtrip_env_forwarding_and_cleanup(tmp_path):
+    """End-to-end subprocess check of `python -m aniterm.cinema --exec-payload` handshake."""
+    started = tmp_path / "started.pid"
+    done = tmp_path / "done.rc"
+    payload = tmp_path / "payload.json"
+    payload.write_text(
+        json.dumps({
+            "argv": ["--version"],
+            "cwd": str(tmp_path),
+            "started_file": str(started),
+            "done_file": str(done),
+            "env": {"ANITERM_IN_CINEMA": "1", "ANITERM_CACHE_DIR": str(tmp_path / "cache")},
+        }),
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [sys.executable, "-m", "aniterm.cinema", "--exec-payload", str(payload)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "aniterm " in res.stdout
+    assert not payload.exists()
+    assert started.is_file() and int(started.read_text().strip()) > 0
+    assert done.is_file() and done.read_text().strip() == "0"
+
+
+def test_verify_spawned_cinema_window_catches_wt_profile_fallback(monkeypatch):
+    monkeypatch.setattr("shutil.get_terminal_size", lambda fb=(80, 24): os.terminal_size((110, 30)))
+    monkeypatch.setattr("aniterm.glyphs.detect_glyph_tier", lambda env=None: ("sextants", "SF Mono"))
+    monkeypatch.setenv("WT_PROFILE_ID", "{11111111-1111-1111-1111-111111111111}")
+
+    msg = cinema._verify_spawned_cinema_window("wt", expect_u16=True)
+    assert msg is not None and ANITERM_WT_GUID in msg and "state.json" in msg
+
+    monkeypatch.setattr("shutil.get_terminal_size", lambda fb=(80, 24): os.terminal_size((288, 81)))
+    monkeypatch.setattr("aniterm.glyphs.detect_glyph_tier", lambda env=None: ("full", "Cascadia Mono"))
+    monkeypatch.setenv("WT_PROFILE_ID", ANITERM_WT_GUID)
+    assert cinema._verify_spawned_cinema_window("wt", expect_u16=True) is None
+
+
+def test_ensure_wt_cinema_profile_preserves_vq1024_and_touches_all_settings(monkeypatch, tmp_path):
+    frag_path = tmp_path / "Fragments" / "aniterm" / "profile.json"
+    s1 = tmp_path / "Stable" / "settings.json"
+    s2 = tmp_path / "Preview" / "settings.json"
+    for sp in (s1, s2):
+        sp.parent.mkdir(parents=True)
+        sp.write_bytes(b'{"profiles": {}}\n')
+        os.utime(sp, (1_700_000_000, 1_700_000_000))
+
+    monkeypatch.setattr("aniterm.setup_wt.detect_wt_fragment_path", lambda: frag_path)
+    monkeypatch.setattr("aniterm.glyphs._find_all_wt_settings_paths", lambda env: [s1, s2])
+
+    # Pre-install a --vq1024 fragment, then run _ensure_wt_cinema_profile(vq1024=False)
+    vq_frag = build_wt_fragment(vq1024=True, distro="Ubuntu", font_size=6)
+    frag_path.parent.mkdir(parents=True)
+    frag_path.write_text(json.dumps(vq_frag), encoding="utf-8")
+
+    wrote, p = cinema._ensure_wt_cinema_profile({"WSL_DISTRO_NAME": "Ubuntu"}, vq1024=False)
+    assert wrote is False and p == frag_path
+    assert "Aniterm VQ1024" in json.loads(frag_path.read_text())["profiles"][0]["font"]["face"]
+
+    # Fresh install touches BOTH Stable and Preview settings.json without modifying bytes
+    frag_path.unlink()
+    wrote2, _ = cinema._ensure_wt_cinema_profile({"WSL_DISTRO_NAME": "Ubuntu"}, vq1024=False)
+    assert wrote2 is True
+    assert s1.stat().st_mtime > 1_700_000_000 and s2.stat().st_mtime > 1_700_000_000
+    assert s1.read_bytes() == b'{"profiles": {}}\n'
+
+
+def test_cli_ignores_low_quality_config_overrides_and_cleans_completions():
+    from aniterm.cli import _build_play_parser, completion_script
+
+    low_cfg = {"glyphs": "blocks", "preset": "smooth", "tolerance": 25, "perceptual": False, "max_height": 480}
+    p = _build_play_parser(low_cfg)
+    help_txt = p.format_help()
+    for hidden in ("--glyphs", "--preset", "--tolerance", "--compile", "--max-height"):
+        assert hidden not in help_txt
+    args = p.parse_args(["ep01.mkv"])
+    assert args.glyphs == "auto"
+    assert args.max_height == 1080
+    # Legacy flags still parse if passed explicitly by scripts/tests
+    args_compat = p.parse_args(["ep01.mkv", "--glyphs", "blocks", "--preset", "smooth"])
+    assert args_compat.glyphs == "blocks" and args_compat.preset == "smooth"
+
+    for sh in ("bash", "zsh", "fish"):
+        comp = completion_script(sh)
+        assert "--preset" not in comp and "--glyphs" not in comp and "--tolerance" not in comp
+
+
+def test_launch_in_cinema_window_forwards_env_and_scrubs_parent_term(monkeypatch):
+    """Verify launch_in_cinema_window runs full handshake with mocked Popen and scrubs TERM_PROGRAM."""
+    captured = {}
+
+    class FakeProc:
+        returncode = 0
+
+        def __init__(self, cmd, cwd=None, env=None, **_kw):
+            captured["cmd"] = cmd
+            captured["env"] = env
+            payload_idx = cmd.index("--exec-payload") + 1
+            payload = json.loads(Path(cmd[payload_idx]).read_text(encoding="utf-8"))
+            captured["payload"] = payload
+            cinema._atomic_write_text(Path(payload["started_file"]), f"{os.getpid()}\n")
+            cinema._atomic_write_text(Path(payload["done_file"]), "0\n")
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(cinema, "detect_cinema_launchers", lambda env=None: [("kitty", {"bin": "/usr/bin/kitty"})])
+    monkeypatch.setattr(cinema, "_local_u16_font_family", lambda: "Cascadia Mono")
+    monkeypatch.setattr(subprocess, "Popen", FakeProc)
+
+    rc = cinema.launch_in_cinema_window(
+        ["play", "ep 01 [SubsPlease];test.mkv"],
+        env={
+            "PATH": "/custom/bin:/usr/bin",
+            "ANITERM_CACHE_DIR": "/tmp/custom_cache",
+            "TERM_PROGRAM": "vscode",
+            "ANITERM_GLYPHS": "blocks",
+            "COLUMNS": "80",
+        },
+    )
+    assert rc == 0
+    assert captured["payload"]["env"]["ANITERM_CACHE_DIR"] == "/tmp/custom_cache"
+    assert captured["payload"]["env"]["PATH"] == "/custom/bin:/usr/bin"
+    assert captured["payload"]["env"]["ANITERM_GLYPHS"] == "full"
+    assert "TERM_PROGRAM" not in captured["env"]
+    assert "ANITERM_GLYPHS" not in captured["env"]
+    assert "COLUMNS" not in captured["env"]

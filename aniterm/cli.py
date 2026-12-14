@@ -60,14 +60,12 @@ def completion_script(shell):
     """Return zero-lag static shell completion script for bash, zsh, fish, or powershell."""
     subs = " ".join(SUBCOMMANDS)
     presets = " ".join(MODEL_PRESETS)
-    qpresets = " ".join(PRESETS.keys())
-    tiers = " ".join(GLYPH_TIER_NAMES)
     assets = " ".join(ASSETS.keys())
     play_flags = (
-        "--net --preset --glyphs --audio --no-audio --perceptual --no-perceptual "
-        "--tolerance --keep-bias --start --duration --volume --sub-file --audio-file "
-        "--no-subs --sub-burn --continue --loop --shuffle --hud --mouse --stats --json "
-        "--cookies-from-browser --max-height --live --direct --compile --offline --quiet --help"
+        "--net --audio --no-audio --keep-bias --start --duration --volume "
+        "--sub-file --audio-file --no-subs --sub-burn --continue --loop --shuffle "
+        "--hud --mouse --stats --json --cookies-from-browser --live --direct "
+        "--offline --quiet --help"
     )
     if shell == "bash":
         return f"""# aniterm bash completion (eval "$(aniterm completions bash)")
@@ -82,8 +80,6 @@ _aniterm_complete() {{
     fi
     case "$prev" in
         --net) COMPREPLY=( $(compgen -W "{presets}" -- "$cur") $(compgen -f -- "$cur") ); return 0 ;;
-        --preset) COMPREPLY=( $(compgen -W "{qpresets}" -- "$cur") ); return 0 ;;
-        --glyphs) COMPREPLY=( $(compgen -W "{tiers}" -- "$cur") ); return 0 ;;
         download) COMPREPLY=( $(compgen -W "{assets}" -- "$cur") ); return 0 ;;
         completions) COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "$cur") ); return 0 ;;
     esac
@@ -97,12 +93,12 @@ complete -F _aniterm_complete aniterm
 _aniterm() {{
     local -a subcmds
     subcmds=(
-        'play:Play local videos, folders, URLs, or streams in the terminal'
-        'demo:Stream the JJK S2 OP (SPECIALZ) demo via YouTube'
+        'play:Play local videos, folders, URLs, or streams in Cinema Mode'
+        'demo:Stream the JJK S2 OP (SPECIALZ) demo in Cinema Mode'
         'export:Export a clip to shareable MP4, GIF, asciinema .cast, or PNG'
         'history:List recently watched videos and resume timestamps'
-        'doctor:Check GPU/CUDA/MPS/ROCm, ffmpeg, truecolor, and glyph tier'
-        'setup:Install WT profile fragment or print terminal font snippets'
+        'doctor:Check GPU/CUDA/Accelerate, ffmpeg, truecolor, and Cinema Mode'
+        'setup:Install WT Cinema fragment or print terminal font snippets'
         'weights:List, download, or clean verified safetensors weights & fonts'
         'bench:Benchmark GPU inference & C ANSI encoding latency'
         'completions:Generate static shell tab-completion scripts'
@@ -111,7 +107,7 @@ _aniterm() {{
         _describe 'command' subcmds
         _files
     else
-        _arguments '--net[model preset or path]:preset:({presets})' '--preset[quality preset]:q:({qpresets})' '--glyphs[zero-tofu tier]:tier:({tiers})' '--no-audio[mute audio]' '--continue[resume last video]' '--hud[show HUD]' '--stats[save JSON report]:file:_files' '--offline[no network]' '--help[show help]' '*:file:_files'
+        _arguments '--net[model preset or path]:preset:({presets})' '--no-audio[mute audio]' '--continue[resume last video]' '--hud[show HUD]' '--stats[save JSON report]:file:_files' '--offline[no network]' '--help[show help]' '*:file:_files'
     fi
 }}
 compdef _aniterm aniterm
@@ -120,8 +116,6 @@ compdef _aniterm aniterm
         return f"""# aniterm completions fish | source
 complete -c aniterm -n "__fish_use_subcommand" -a "{subs}"
 complete -c aniterm -l net -a "{presets}" -d "Checkpoint preset or path"
-complete -c aniterm -l preset -a "{qpresets}" -d "Quality preset (crisp/balanced/smooth)"
-complete -c aniterm -l glyphs -a "{tiers}" -d "Zero-tofu glyph tier"
 complete -c aniterm -s c -l continue -d "Resume last watched video"
 complete -c aniterm -l no-audio -d "Disable audio playback"
 complete -c aniterm -l hud -d "Start with live HUD visible"
@@ -414,11 +408,11 @@ def _build_play_parser(cfg=None):
     )
     p.add_argument(
         "--preset", choices=tuple(PRESETS.keys()), default=None,
-        help="Human quality preset: crisp, balanced (default), or smooth",
+        help=argparse.SUPPRESS,
     )
     p.add_argument(
-        "--glyphs", choices=GLYPH_TIER_NAMES, default=cfg.get("glyphs", "auto"),
-        help="Zero-tofu glyph tier: auto (default), full (739), octants (306), sextants (76), blocks (16)",
+        "--glyphs", choices=GLYPH_TIER_NAMES, default="auto",
+        help=argparse.SUPPRESS,
     )
     p.add_argument("-c", "--continue", dest="resume", action="store_true", help="Resume last watched video from saved timestamp")
     p.add_argument("-s", "--start", type=float, default=None, help="Start offset in seconds")
@@ -426,12 +420,12 @@ def _build_play_parser(cfg=None):
     p.add_argument("-a", "--audio", action=argparse.BooleanOptionalAction, default=cfg.get("audio", True),
                    help="Play soundtrack (default: ON; use --no-audio to mute)")
     p.add_argument("--volume", type=int, default=int(cfg.get("volume", 100)), help="Initial audio volume 0-150%% (default: 100)")
-    p.add_argument("--tolerance", type=int, default=None, help="Override colour reuse threshold (0-255)")
+    p.add_argument("--tolerance", type=int, default=None, help=argparse.SUPPRESS)
     p.add_argument("--perceptual", action=argparse.BooleanOptionalAction, default=None,
-                   help="Use integer redmean perceptual colour tolerance (default: ON)")
+                   help=argparse.SUPPRESS)
     p.add_argument("--av-offset", type=float, default=float(cfg.get("av_offset", 0.0)), help="Audio/video offset in ms")
-    p.add_argument("--sync-shown", action="store_true", help="Feed tolerance-snapped prev_shown back into renderer")
-    p.add_argument("--compile", action="store_true", help="(legacy PyTorch option; native C/CUDA engine is already AOT-compiled)")
+    p.add_argument("--sync-shown", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--compile", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--keep-bias", type=float, default=None, help="Additive temporal keep bonus (0-10)")
     p.add_argument("--lam", type=float, default=float(cfg.get("lam", 0.0)), help="FiLM rate-distortion lambda")
     p.add_argument("--hud", action=argparse.BooleanOptionalAction, default=bool(cfg.get("hud", False)), help="Start with live stats HUD visible (--no-hud to override config)")
@@ -448,7 +442,7 @@ def _build_play_parser(cfg=None):
     p.add_argument("--title", type=str, default=None, help="Override HUD display title")
     p.add_argument("--cookies-from-browser", type=str, default=cfg.get("cookies_from_browser", None),
                    help="Browser name for yt-dlp cookies (e.g. chrome, firefox)")
-    p.add_argument("--max-height", type=int, default=int(cfg.get("max_height", 720)), help="Max height for yt-dlp downloads (default: 720)")
+    p.add_argument("--max-height", type=int, default=max(1080, int(cfg.get("max_height", 1080))), help=argparse.SUPPRESS)
     p.add_argument("--direct", action="store_true", help="Pass URL directly to ffmpeg without yt-dlp")
     p.add_argument("--live", action="store_true", help="Live stream mode (low-latency frame drop, no seek)")
     p.add_argument("--fps", type=float, default=None, help="Override FPS for stdin / live streams")
@@ -475,14 +469,15 @@ def _cmd_play(rest):
     args = parser.parse_args(rest)
     _apply_color_mode(args.color)
 
-    # Explicit CLI `--preset` overrides config.toml tolerance/keep_bias; explicit CLI flags override preset.
+    # Always-Cinema-Quality defaults: ignore quality-downgrading config.toml presets/tolerances
+    # while still honoring explicit CLI flags passed by scripts/tests.
     explicit_preset = args.preset is not None
-    active_preset = args.preset or cfg.get("preset", "balanced")
+    active_preset = args.preset or "balanced"
     p_vals = PRESETS.get(active_preset, PRESETS["balanced"])
     if args.tolerance is None:
-        args.tolerance = p_vals["tolerance"] if explicit_preset else cfg.get("tolerance", p_vals["tolerance"])
+        args.tolerance = p_vals["tolerance"]
     if args.perceptual is None:
-        args.perceptual = p_vals["perceptual"] if explicit_preset else cfg.get("perceptual", p_vals["perceptual"])
+        args.perceptual = p_vals["perceptual"]
     if args.keep_bias is None:
         args.keep_bias = p_vals["keep_bias"] if explicit_preset else cfg.get("keep_bias", p_vals["keep_bias"])
 
@@ -544,6 +539,13 @@ def _cmd_play(rest):
         return 1
     if args.shuffle and len(playlist) > 1:
         random.shuffle(playlist)
+
+    # Always enforce full 288x81 / Cascadia Mono 6pt Cinema Quality on interactive playback.
+    from aniterm.cinema import enforce_cinema_quality
+
+    cinema_rc = enforce_cinema_quality(["play", *rest], color_mode=args.color)
+    if cinema_rc is not None:
+        return cinema_rc
 
     headers = parse_header_list(args.header, referrer=args.referrer, user_agent=args.user_agent)
 
@@ -690,20 +692,26 @@ def _cmd_play(rest):
 def _cmd_demo(rest):
     import argparse
 
-    p = argparse.ArgumentParser(prog="aniterm demo", description='Stream the official JJK S2 OP ("SPECIALZ") via YouTube (cached after first run).')
+    p = argparse.ArgumentParser(prog="aniterm demo", description='Stream the official JJK S2 OP ("SPECIALZ") in full Cinema Mode (cached after first run).')
     p.add_argument("--net", type=str, default=DEFAULT_PRESET, help=f"Model preset or path (default: {DEFAULT_PRESET})")
-    p.add_argument("--glyphs", choices=GLYPH_TIER_NAMES, default="auto", help="Zero-tofu glyph tier (default: auto)")
+    p.add_argument("--glyphs", choices=GLYPH_TIER_NAMES, default="auto", help=argparse.SUPPRESS)
     p.add_argument("-d", "--duration", type=float, default=None, help="Limit demo duration in seconds (default: full OP)")
-    p.add_argument("--fps", type=float, default=24.0, help="Frame rate for --synthetic mode (default: 24)")
-    p.add_argument("--tolerance", type=int, default=2, help="ANSI diff colour tolerance (default: 2)")
-    p.add_argument("--perceptual", action=argparse.BooleanOptionalAction, default=True, help="Perceptual tolerance (default: ON)")
+    p.add_argument("--fps", type=float, default=24.0, help=argparse.SUPPRESS)
+    p.add_argument("--tolerance", type=int, default=2, help=argparse.SUPPRESS)
+    p.add_argument("--perceptual", action=argparse.BooleanOptionalAction, default=True, help=argparse.SUPPRESS)
     p.add_argument("--keep-bias", type=float, default=0.0, help="Temporal steadiness bonus")
     p.add_argument("--cookies-from-browser", type=str, default=None, help="Pass browser cookies to yt-dlp if YouTube rate-limits (e.g. chrome, firefox)")
-    p.add_argument("--synthetic", action="store_true", help="Force offline procedural scene (no ffmpeg/network needed)")
+    p.add_argument("--synthetic", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--offline", action="store_true", help="Fail instead of downloading missing release weights")
     p.add_argument("--color", choices=("auto", "always", "never"), default="auto")
     args = p.parse_args(rest)
     _apply_color_mode(args.color)
+
+    from aniterm.cinema import enforce_cinema_quality
+
+    cinema_rc = enforce_cinema_quality(["demo", *rest], color_mode=args.color)
+    if cinema_rc is not None:
+        return cinema_rc
 
     from aniterm.demo import run_demo
     from aniterm.ui import format_error, safe_print
@@ -739,10 +747,10 @@ def _cmd_export(rest):
     p.add_argument("-o", "--output", type=Path, required=True, help="Output path (.mp4, .webm, .gif, .cast, .png, .ans, or .sh preview)")
     p.add_argument("-s", "--start", type=float, default=0.0, help="Start offset in seconds")
     p.add_argument("-d", "--duration", type=float, default=8.0, help="Clip duration in seconds (default: 8)")
-    p.add_argument("--cols", type=int, default=160, help="Terminal grid columns (default: 160)")
+    p.add_argument("--cols", type=int, default=None, help="Terminal grid columns (default: 240 for MP4/PNG/.cast, 120 for GIF/.sh)")
     p.add_argument("--rows", type=int, default=None, help="Terminal grid rows (auto from aspect if omitted)")
     p.add_argument("--net", type=str, default=DEFAULT_PRESET, help=f"Model preset or path (default: {DEFAULT_PRESET})")
-    p.add_argument("--glyphs", choices=GLYPH_TIER_NAMES, default=None, help="Glyph tier (default: full for video/PNG, octants for .sh preview)")
+    p.add_argument("--glyphs", choices=GLYPH_TIER_NAMES, default=None, help=argparse.SUPPRESS)
     p.add_argument("--keep-bias", type=float, default=0.0, help="Temporal steadiness bonus")
     p.add_argument("--split", action="store_true", help="Side-by-side Source | aniterm comparison")
     p.add_argument("--no-audio", action="store_true", help="Omit audio track from MP4/WebM export")
@@ -755,19 +763,22 @@ def _cmd_export(rest):
     from aniterm.export import build_zero_install_preview_script, export_clip
 
     try:
-        if args.preview_stream or args.output.suffix.lower() == ".sh":
+        out_ext = args.output.suffix.lower()
+        if args.preview_stream or out_ext == ".sh":
             preview_tier = "octants" if args.glyphs in (None, "auto") else args.glyphs
+            cols_sh = 120 if args.cols is None else args.cols
             res = build_zero_install_preview_script(
                 args.source, args.output, start=args.start, duration=args.duration,
-                cols=args.cols, rows=args.rows, net_spec=args.net,
+                cols=cols_sh, rows=args.rows, net_spec=args.net,
                 glyph_tier=preview_tier, offline=args.offline,
             )
             print(f"Exported zero-install preview: {res['output']} ({res['frames']} frames, {res['size_bytes'] / 1024:.1f} KiB)")
         else:
             clip_tier = "full" if args.glyphs is None else args.glyphs
+            cols_clip = (120 if out_ext == ".gif" else 240) if args.cols is None else args.cols
             res = export_clip(
                 args.source, args.output, start=args.start, duration=args.duration,
-                cols=args.cols, rows=args.rows, net_spec=args.net,
+                cols=cols_clip, rows=args.rows, net_spec=args.net,
                 glyph_tier=clip_tier, keep_bias=args.keep_bias,
                 split=args.split, include_audio=not args.no_audio, offline=args.offline,
             )
@@ -823,7 +834,8 @@ def _cmd_setup(rest):
     p = argparse.ArgumentParser(prog="aniterm setup", description="Print or install a safe Windows Terminal Cascadia Mono profile fragment.")
     p.add_argument("--apply", action="store_true", help="Atomically install WT JSON Fragment into %%LOCALAPPDATA%% (never touches settings.json)")
     p.add_argument("--vq1024", action="store_true", help="Configure font fallback for optional AnitermVQ1024.ttf")
-    p.add_argument("--distro", type=str, default=os.environ.get("WSL_DISTRO_NAME", "Ubuntu"), help="WSL distro name for WT commandline")
+    default_distro = None if sys.platform == "win32" else os.environ.get("WSL_DISTRO_NAME", "Ubuntu")
+    p.add_argument("--distro", type=str, default=default_distro, help="WSL distro name for WT commandline (WSL only)")
     p.add_argument("--font-size", type=int, default=6, help="Terminal font size in pt (default: 6 -> ~288x81)")
     p.add_argument("--color", choices=("auto", "always", "never"), default="auto")
     args = p.parse_args(rest)

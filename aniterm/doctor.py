@@ -311,14 +311,27 @@ def collect_checks():
         )
 
     tier, tier_reason = detect_glyph_tier()
-    if tier in ("full", "octants"):
+    from aniterm.cinema import _has_gui_display, _is_interactive_tty, _is_ssh, detect_cinema_launcher, is_cinema_ready
+
+    cinema_launcher = detect_cinema_launcher()
+    cols, rows = shutil.get_terminal_size((80, 24))
+    cinema_ready, _, _, _ = is_cinema_ready(size=(cols, rows))
+    local_gui_tty = _is_interactive_tty() and _has_gui_display(os.environ) and not _is_ssh(os.environ)
+
+    if tier == "full" or (tier == "octants" and (cinema_ready or cinema_launcher is not None or not local_gui_tty)):
         add("glyphs", "ok", f"Auto glyph tier: {tier} ({tier_reason})")
+    elif cinema_launcher is not None:
+        add(
+            "glyphs",
+            "ok",
+            f"Current tab tier: {tier} — Cinema Window ({cinema_launcher[0]}) auto-upgrades to full 739 glyphs on play/demo",
+        )
     else:
         add(
             "glyphs",
             "warn",
             f"Auto glyph tier: {tier} ({tier_reason})",
-            fix="Run `aniterm setup` for Cascadia Mono (unlocks all 739 glyphs) or pass `--glyphs full`",
+            fix="Install Cascadia Mono >= 2404.23 or use Windows Terminal / Ghostty / Kitty / WezTerm for Cinema Mode",
         )
 
     if vte:
@@ -330,8 +343,23 @@ def collect_checks():
     else:
         add("utf8", "warn", f"Non-UTF-8 locale ({enc})", fix="export LANG=C.UTF-8")
 
-    cols, rows = shutil.get_terminal_size((80, 24))
-    if rows >= MIN_ROWS:
+    if cinema_ready:
+        add("grid", "ok", f"Cinema grid ready ({cols}x{rows}, {tier})")
+    elif cinema_launcher is not None:
+        kind = cinema_launcher[0]
+        add(
+            "grid",
+            "ok",
+            f"Terminal size {cols}x{rows} — auto-launches maximized 6pt Cinema Window ({kind}) on play/demo",
+        )
+    elif local_gui_tty and (cols < 160 or rows < 45):
+        add(
+            "grid",
+            "warn",
+            f"Terminal size {cols}x{rows} is below 160x45 Cinema Mode (no auto-launcher detected)",
+            fix="Zoom out (Cmd/Ctrl+-) to >=160x45 with Cascadia Mono, or install Windows Terminal / Ghostty / Kitty / WezTerm",
+        )
+    elif rows >= MIN_ROWS:
         tip = " — zoom to 6 pt (~288x81) for sharpest anime line art" if cols < 200 else " (high-density grid!)"
         add("grid", "ok", f"Terminal size {cols}x{rows}{tip}")
     else:
@@ -383,11 +411,11 @@ def render_font_swatch(color_mode="auto", stream=None):
     lines = [
         st.bold("Visual Font & Color Self-Test") + "  " + st.dim("(no □ / ? diamonds = ready!)"),
         f"  24-bit RGB │ {ramp} │ smooth gradient?",
-        "  Blocks     │ ▀ ▄ █ ▌ ▐ ▘ ▝ ▖ ▗ ▞ ▛ ▜ ▙ ▟        │ --glyphs blocks (16, universal)",
-        "  Sextants   │ 🬀 🬁 🬂 🬋 🬎 🬓 🬞 🬭 🬷 🬻              │ --glyphs sextants (76, U+1FB00)",
-        "  Octants    │ 𜴀 𜴅 𜴐 𜴥 𜵀 𜵕 𜶀 𜶪 𜷀 𜷥              │ --glyphs octants (306, Ghostty/Kitty)",
+        "  Blocks     │ ▀ ▄ █ ▌ ▐ ▘ ▝ ▖ ▗ ▞ ▛ ▜ ▙ ▟        │ BMP blocks (16, universal)",
+        "  Sextants   │ 🬀 🬁 🬂 🬋 🬎 🬓 🬞 🬭 🬷 🬻              │ Unicode 13 sextants (76, U+1FB00)",
+        "  Octants    │ 𜴀 𜴅 𜴐 𜴥 𜵀 𜵕 𜶀 𜶪 𜷀 𜷥              │ Unicode 16 octants (306, Ghostty/Kitty)",
         "  Wedges     │ 🬼 🬽 🬿 🭀 🭋 🭛 🭜 🭥 🭦 🭮              │ diagonal line art",
-        "  U16-Extra  │ 𜰡 𜸚 ⬒ ⬔ ⬕ ⬖ 𜸀 𜸅 𜸐 𜸥              │ --glyphs full (739, Cascadia Mono 2404+)",
+        "  U16-Extra  │ 𜰡 𜸚 ⬒ ⬔ ⬕ ⬖ 𜸀 𜸅 𜸐 𜸥              │ Full Cinema Set (739, Cascadia Mono 2404+)",
         "  VQ-1024α   │ \ue001 \ue010 \ue040 \ue100 \ue200 \ue300                  │ optional (needs AnitermVQ1024.ttf)",
     ]
     return "\n".join(lines)
@@ -423,7 +451,7 @@ def run_doctor(version=None, as_json=False, show_swatch=True, color_mode="auto",
         print(file=out)
         safe_print(render_font_swatch(color_mode=color_mode, stream=out), file=out)
         safe_print(
-            st.dim("  Tip: seeing □ on Octants/U16-Extra? aniterm auto-picks a zero-tofu tier, or run `aniterm setup`."),
+            st.dim("  Tip: aniterm auto-launches a maximized 6pt Cascadia Mono Cinema Window on Windows Terminal / Ghostty / Kitty / WezTerm."),
             file=out,
         )
 

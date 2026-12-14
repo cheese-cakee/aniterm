@@ -41,10 +41,10 @@ from aniterm.subtitles import (
 )
 
 MIN_ROWS = 12
-ENTER = b"\x1b[?1049h\x1b[?25l\x1b[0m\x1b[2J"  # alternate screen, hide cursor, reset SGR, clear
+ENTER = b"\x1b[?1049h\x1b[?25l\x1b]11;#000000\x1b\\\x1b[0m\x1b[2J"  # alt screen, hide cursor, pitch-black bg, clear
 CLEAR = b"\x1b[0m\x1b[2J"
 SYNC_CLEAR = b"\x1b[?2026h\x1b[0m\x1b[2J\x1b[?2026l"
-LEAVE = b"\x1b[?2026l\x1b[0m\x1b[?25h\x1b[?1049l"
+LEAVE = b"\x1b[?2026l\x1b[0m\x1b[?25h\x1b]111\x1b\\\x1b[?1049l"
 MOUSE_ON = b"\x1b[?1000h\x1b[?1006h"
 MOUSE_OFF = b"\x1b[?1000l\x1b[?1006l"
 DEFAULT_NET = DEFAULT_PRESET
@@ -1375,6 +1375,7 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
         toast_text = msg
         toast_until = time.perf_counter() + secs
 
+    init_term_size = shutil.get_terminal_size((cols, rows))
     width, height = cols * CELL_W, rows * CELL_H
     renderer_kw = {}
     if compile_net:
@@ -1900,6 +1901,12 @@ def play(args, rows, cols, top, left, fps, aspect=None, *, source=None, media_in
         previous_cont = signal.signal(signal.SIGCONT, _on_cont)
 
     last_win_size_poll = time.perf_counter()
+    # Reconcile if the terminal finished maximizing while make_renderer() / CUDA warmup ran
+    # (before SIGWINCH was installed above).
+    post_init_sz = shutil.get_terminal_size((term_cols, term_rows))
+    if post_init_sz != init_term_size:
+        winch_pending = True
+        winch_deadline = 0.0
 
     try:
         staging_pair = _alloc_staging_pair(renderer, (height, width, 3))

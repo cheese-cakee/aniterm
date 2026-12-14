@@ -238,9 +238,22 @@ def _sfnt_has_codepoints(path: Path, codepoints=(0x1CD00, 0x1CE1A)) -> bool:
     return False
 
 
+def _sfnt_family_from_filename(name: str) -> str:
+    low = name.lower()
+    if "cascadia" in low:
+        return "Cascadia Mono"
+    if "iosevka" in low:
+        return "Iosevka"
+    if "juliamono" in low:
+        return "JuliaMono"
+    if "unifont" in low:
+        return "Unifont"
+    return Path(name).stem
+
+
 @functools.cache
-def _has_full_u16_font():
-    """Fast local font check (<150 ms) for Cascadia Mono >=2404 / Iosevka >=29 / JuliaMono U16 coverage."""
+def _detect_u16_font_family() -> str | None:
+    """Fast local font check (<150 ms) returning an installed Unicode-16 monospace family (preferring Cascadia Mono)."""
     fc = shutil.which("fc-list")
     if fc:
         try:
@@ -250,18 +263,48 @@ def _has_full_u16_font():
                 timeout=0.5,
             ).decode("utf-8", errors="replace").strip()
             if out:
-                return True
+                families = [ln.split(",", 1)[0].strip() for ln in out.splitlines() if ln.strip()]
+                for fam in families:
+                    if "cascadia" in fam.lower() and "mono" in fam.lower():
+                        return fam
+                for fam in families:
+                    if "cascadia" in fam.lower():
+                        return fam
+                return families[0] if families else None
         except Exception:
             pass
+    scan_dirs: list[Path] = []
     if sys.platform == "darwin":
-        for folder in (Path.home() / "Library" / "Fonts", Path("/Library/Fonts")):
-            if folder.is_dir():
-                for p in folder.iterdir():
-                    n = p.name.lower()
-                    if any(k in n for k in ("cascadia", "iosevka", "juliamono")) and p.suffix.lower() in (".ttf", ".otf", ".ttc"):
-                        if _sfnt_has_codepoints(p):
-                            return True
-    return False
+        scan_dirs = [Path.home() / "Library" / "Fonts", Path("/Library/Fonts")]
+    elif sys.platform == "win32":
+        windir = os.environ.get("WINDIR") or r"C:\Windows"
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            scan_dirs.append(Path(local_app) / "Microsoft" / "Windows" / "Fonts")
+        scan_dirs.append(Path(windir) / "Fonts")
+
+    fallback_fam: str | None = None
+    for folder in scan_dirs:
+        try:
+            if not folder.is_dir():
+                continue
+            for p in folder.iterdir():
+                n = p.name.lower()
+                if any(k in n for k in ("cascadia", "iosevka", "juliamono")) and p.suffix.lower() in (".ttf", ".otf", ".ttc"):
+                    if _sfnt_has_codepoints(p):
+                        fam = _sfnt_family_from_filename(p.name)
+                        if "cascadia" in fam.lower():
+                            return fam
+                        if fallback_fam is None:
+                            fallback_fam = fam
+        except OSError:
+            continue
+    return fallback_fam
+
+
+def _has_full_u16_font() -> bool:
+    """Fast local font check (<150 ms) for Cascadia Mono >=2404 / Iosevka >=29 / JuliaMono U16 coverage."""
+    return _detect_u16_font_family() is not None
 
 
 _U16_FONT_KEYWORDS = ("cascadia", "iosevka", "juliamono", "unifont")
@@ -307,8 +350,8 @@ def _parse_jsonc(raw: str):
     return json.loads(cleaned)
 
 
-def _find_wt_settings_path(env) -> Path | None:
-    """Locate Windows Terminal settings.json quickly (<2 ms, no subprocesses) on Win32 or WSL2."""
+def _find_all_wt_settings_paths(env) -> list[Path]:
+    """Locate all Windows Terminal settings.json files quickly (<2 ms, no subprocesses) on Win32 or WSL2."""
     candidates: list[Path] = []
     local_app = env.get("LOCALAPPDATA")
     if local_app:
@@ -343,6 +386,12 @@ def _find_wt_settings_path(env) -> Path | None:
                     candidates.append(unpackaged)
             except OSError:
                 continue
+    return candidates
+
+
+def _find_wt_settings_path(env) -> Path | None:
+    """Locate the most recently modified Windows Terminal settings.json on Win32 or WSL2."""
+    candidates = _find_all_wt_settings_paths(env)
     if not candidates:
         return None
     if len(candidates) == 1:

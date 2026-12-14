@@ -1,0 +1,749 @@
+"""Always-Cinema-Quality launcher & enforcer (`288x81`, `Cascadia Mono 6pt`, 739 stock glyphs).
+
+Ensures interactive playback (`aniterm demo`, `aniterm play`, `aniterm <video/url>`, `aniterm-mpv`)
+always runs at full cinema sharpness instead of falling back to a blurry 10pt / low-glyph tab:
+
+  1. If the active terminal is already cinema-ready (`>=160x45` and highest supported glyph tier —
+     `full` 739 when Unicode-16 font is available, or `octants` 306 in Ghostty/Kitty when no U16
+     font is installed), plays immediately in-place with zero relaunch overhead.
+  2. Otherwise, automatically spawns a maximized 6pt pitch-black (`#000000`, 100% opacity, 0 padding)
+     Cinema Window via ranked host terminal launchers (`wt.exe` on Windows/WSL2 with an auto-installed
+     JSON Fragment profile, or `kitty` / `ghostty` / `wezterm` / `alacritty` on macOS/Linux) using a
+     shell-free JSON payload handshake (safe for spaces, brackets, `;`, URLs, and UTF-8 paths).
+  3. Inside the spawned Cinema Window, verifies the settled window actually achieved cinema quality
+     before starting playback, and refuses blurry fallback if no cinema launcher can run.
+"""
+
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+CINEMA_MIN_COLS = 160
+CINEMA_MIN_ROWS = 45
+CINEMA_FONT_SIZE = 6
+CINEMA_FONT_FACE = "Cascadia Mono"
+
+_FORWARD_ENV_EXACT = (
+    "PATH",
+    "PYTHONPATH",
+    "VIRTUAL_ENV",
+    "CUDA_VISIBLE_DEVICES",
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+)
+_FORWARD_ENV_PREFIXES = ("XDG_", "ANITERM_")
+_FORWARD_ENV_SKIP = {"ANITERM_IN_CINEMA", "ANITERM_NO_RELAUNCH", "ANITERM_GLYPHS"}
+_SCRUB_PARENT_TERM_ENV = ("TERM_PROGRAM", "TERM_PROGRAM_VERSION", "WT_SESSION", "WT_PROFILE_ID", "TMUX", "STY", "COLUMNS", "LINES", "ANITERM_GLYPHS")
+
+
+def _is_ssh(env) -> bool:
+    return bool(env.get("SSH_CONNECTION") or env.get("SSH_TTY") or env.get("SSH_CLIENT"))
+
+
+def _has_gui_display(env) -> bool:
+    if sys.platform in ("win32", "darwin"):
+        return True
+    if env.get("WT_SESSION") or env.get("WSL_INTEROP") or env.get("WSL_DISTRO_NAME"):
+        return True
+    return bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))
+
+
+def _is_interactive_tty() -> bool:
+    try:
+        return bool(sys.stdin.isatty() and sys.stdout.isatty())
+    except Exception:
+        return False
+
+
+def _local_u16_font_family() -> str | None:
+    from aniterm.glyphs import _detect_u16_font_family
+
+    return _detect_u16_font_family()
+
+
+def _is_already_octant_cinema_terminal(env) -> bool:
+    """Return True if already inside Ghostty/Kitty where built-in octants (306) are best when no U16 font exists."""
+    term_prog = (env.get("TERM_PROGRAM") or "").lower()
+    term = (env.get("TERM") or "").lower()
+    return bool(
+        env.get("GHOSTTY_RESOURCES_DIR")
+        or term_prog == "ghostty"
+        or "ghostty" in term
+        or env.get("KITTY_WINDOW_ID")
+        or "kitty" in term
+    )
+
+
+def is_cinema_ready(env=None, size=None) -> tuple[bool, int, int, str]:
+    """Return `(ready, cols, rows, glyph_tier)` for the current terminal."""
+    from aniterm.glyphs import detect_glyph_tier
+
+    e = os.environ if env is None else env
+    if size is None:
+        sz = shutil.get_terminal_size((80, 24))
+        cols, rows = int(sz.columns), int(sz.lines)
+    else:
+        cols, rows = int(size[0]), int(size[1])
+    tier, _ = detect_glyph_tier(env=e)
+    grid_ok = cols >= CINEMA_MIN_COLS and rows >= CINEMA_MIN_ROWS
+    if tier == "full":
+        return grid_ok, cols, rows, tier
+    # In Ghostty/Kitty without a local U16 font, spawning another window cannot unlock `full`;
+    # treat an already >=160x45 built-in octant (306-glyph) window as ready to prevent duplicate spawns.
+    if grid_ok and tier == "octants" and _is_already_octant_cinema_terminal(e) and _local_u16_font_family() is None:
+        return True, cols, rows, tier
+    return False, cols, rows, tier
+
+
+def should_manage_cinema(argv, env=None) -> bool:
+    """Return True when cinema-window enforcement applies to this invocation."""
+    e = os.environ if env is None else env
+    if e.get("ANITERM_IN_CINEMA") == "1":
+        return False
+    if e.get("ANITERM_NO_RELAUNCH") == "1":
+        return False
+    if _is_ssh(e) or not _has_gui_display(e):
+        return False
+    if not _is_interactive_tty():
+        return False
+    tokens = [str(t) for t in (argv or ())]
+    if any(t in ("-h", "--help", "-", "pipe:0") for t in tokens):
+        return False
+    return True
+
+
+def _argv_requests_vq1024(argv) -> bool:
+    tokens = [str(t) for t in (argv or ())]
+    for i, tok in enumerate(tokens):
+        if tok == "--net" and i + 1 < len(tokens) and tokens[i + 1].strip().lower() == "vq1024":
+            return True
+        if tok.startswith("--net=") and tok.split("=", 1)[1].strip().lower() == "vq1024":
+            return True
+    return False
+
+
+def _ensure_wt_cinema_profile(env=None, *, vq1024: bool = False) -> tuple[bool, Path | None]:
+    """Ensure the `aniterm` Windows Terminal JSON Fragment exists with solid-black 6pt Cascadia Mono.
+
+    Preserves any existing `Aniterm VQ1024` font fallback installed by `aniterm setup --vq1024 --apply`.
+    Returns `(wrote_or_updated, fragment_path)`. When updated, touches all WT `settings.json` mtimes
+    (modifying 0 bytes) so an already-running Windows Terminal hot-reloads the fragment immediately.
+    """
+    from aniterm.glyphs import _find_all_wt_settings_paths
+    from aniterm.setup_wt import build_wt_fragment, detect_wt_fragment_path, install_wt_fragment
+
+    e = os.environ if env is None else env
+    target = detect_wt_fragment_path()
+    if target is None:
+        return False, None
+
+    keep_vq = bool(vq1024)
+    existing = None
+    if target.is_file():
+        try:
+            existing = json.loads(target.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(existing, dict):
+                profs = existing.get("profiles")
+                if isinstance(profs, list) and profs and isinstance(profs[0], dict):
+                    face = str((profs[0].get("font") or {}).get("face") or "")
+                    if "vq1024" in face.lower():
+                        keep_vq = True
+        except Exception:
+            existing = None
+
+    distro = None if sys.platform == "win32" else (e.get("WSL_DISTRO_NAME") or "Ubuntu")
+    desired = build_wt_fragment(vq1024=keep_vq, distro=distro, font_size=CINEMA_FONT_SIZE)
+
+    if existing == desired:
+        return False, target
+
+    install_wt_fragment(target, desired)
+    # Trigger WT hot-reload of Fragments/ without modifying a single byte of settings.json.
+    for settings_path in _find_all_wt_settings_paths(e):
+        if settings_path.is_file():
+            try:
+                os.utime(settings_path, None)
+            except OSError:
+                pass
+    return True, target
+
+
+def _find_macos_or_path_bin(name: str, app_rel: str | None = None) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    if sys.platform == "darwin" and app_rel:
+        for root in (Path("/Applications"), Path.home() / "Applications"):
+            cand = root / app_rel
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+    return None
+
+
+def detect_cinema_launchers(env=None) -> list[tuple[str, dict]]:
+    """Detect all available GUI cinema terminal launchers in priority order."""
+    e = os.environ if env is None else env
+    if _is_ssh(e) or not _has_gui_display(e):
+        return []
+
+    found: list[tuple[str, dict]] = []
+
+    # 1. Windows Terminal (native Win32 or WSL2)
+    if sys.platform == "win32" or e.get("WT_SESSION") or e.get("WSL_INTEROP") or e.get("WSL_DISTRO_NAME"):
+        wt_exe = shutil.which("wt.exe") or shutil.which("wt")
+        if wt_exe:
+            is_wsl = sys.platform != "win32"
+            has_wsl = bool(shutil.which("wsl.exe")) if is_wsl else True
+            if has_wsl:
+                found.append((
+                    "wt",
+                    {
+                        "bin": wt_exe,
+                        "is_wsl": is_wsl,
+                        # Pass bare "wsl.exe" to Win32 wt.exe (never Linux /mnt/c/.../wsl.exe!).
+                        "wsl_exe": "wsl.exe",
+                        "distro": e.get("WSL_DISTRO_NAME") or "Ubuntu",
+                    },
+                ))
+
+    # 2. Prefer currently active terminal first on macOS/Linux, then any installed cinema terminal.
+    term_prog = (e.get("TERM_PROGRAM") or "").lower()
+    term = (e.get("TERM") or "").lower()
+    active_order: list[str] = []
+    if e.get("KITTY_WINDOW_ID") or "kitty" in term:
+        active_order.append("kitty")
+    if e.get("GHOSTTY_RESOURCES_DIR") or term_prog == "ghostty" or "ghostty" in term:
+        active_order.append("ghostty")
+    if e.get("WEZTERM_EXECUTABLE") or term_prog == "wezterm":
+        active_order.append("wezterm")
+    if e.get("ALACRITTY_SOCKET") or e.get("ALACRITTY_WINDOW_ID") or "alacritty" in term:
+        active_order.append("alacritty")
+    for fallback in ("ghostty", "kitty", "wezterm", "alacritty"):
+        if fallback not in active_order:
+            active_order.append(fallback)
+
+    lookup = {
+        "kitty": ("kitty", "kitty.app/Contents/MacOS/kitty"),
+        "ghostty": ("ghostty", "Ghostty.app/Contents/MacOS/ghostty"),
+        "wezterm": ("wezterm", "WezTerm.app/Contents/MacOS/wezterm"),
+        "alacritty": ("alacritty", "Alacritty.app/Contents/MacOS/alacritty"),
+    }
+    for kind in active_order:
+        bin_name, app_rel = lookup[kind]
+        exe = (
+            e.get("WEZTERM_EXECUTABLE")
+            if kind == "wezterm" and e.get("WEZTERM_EXECUTABLE") and Path(e["WEZTERM_EXECUTABLE"]).is_file()
+            else _find_macos_or_path_bin(bin_name, app_rel)
+        )
+        if exe:
+            found.append((kind, {"bin": exe}))
+    return found
+
+
+def detect_cinema_launcher(env=None) -> tuple[str, dict] | None:
+    """Return the highest-priority available GUI cinema terminal launcher, or `None`."""
+    launchers = detect_cinema_launchers(env=env)
+    return launchers[0] if launchers else None
+
+
+def _build_launcher_cmd(kind: str, meta: dict, payload_path: Path, *, font_family: str | None = None, cwd: str | None = None) -> list[str]:
+    """Build the argv list to launch `python -m aniterm.cinema --exec-payload <payload>` in cinema mode."""
+    inner = [sys.executable, "-m", "aniterm.cinema", "--exec-payload", str(payload_path)]
+    if kind == "wt":
+        from aniterm.setup_wt import ANITERM_WT_GUID
+
+        cmd = [
+            meta["bin"],
+            "-w", "new",
+            "-M",
+            "-p", ANITERM_WT_GUID,
+            "--title", "aniterm",
+            "--",
+        ]
+        if meta.get("is_wsl"):
+            wsl_cmd = [meta.get("wsl_exe") or "wsl.exe", "-d", meta["distro"]]
+            if cwd:
+                wsl_cmd += ["--cd", cwd]
+            cmd += [*wsl_cmd, "--", *inner]
+        else:
+            cmd += inner
+        return cmd
+
+    fam = _local_u16_font_family() if font_family is None else font_family
+    if kind == "kitty":
+        cmd = [
+            meta["bin"],
+            "-o", f"font_size={CINEMA_FONT_SIZE}",
+            "-o", "window_padding_width=0",
+            "-o", "background=#000000",
+            "-o", "remember_window_size=no",
+            "-o", "initial_window_width=288c",
+            "-o", "initial_window_height=81c",
+            "--start-as=maximized",
+        ]
+        if fam:
+            cmd += ["-o", f"font_family={fam}"]
+        return [*cmd, "--", *inner]
+
+    if kind == "ghostty":
+        cmd = [
+            meta["bin"],
+            f"--font-size={CINEMA_FONT_SIZE}",
+            "--window-padding-x=0",
+            "--window-padding-y=0",
+            "--background=#000000",
+            "--maximize=true",
+        ]
+        if fam:
+            cmd += [f"--font-family={fam}"]
+        return [*cmd, "-e", *inner]
+
+    if kind == "wezterm":
+        # Upstream WezTerm requires top-level `--config` BEFORE `start` subcommand.
+        cmd = [
+            meta["bin"],
+            "--config", f"font_size={CINEMA_FONT_SIZE}",
+            "--config", "initial_cols=288",
+            "--config", "initial_rows=81",
+            "--config", "window_padding={left=0,right=0,top=0,bottom=0}",
+            "--config", 'colors={background="#000000"}',
+        ]
+        if fam:
+            escaped_fam = fam.replace("\\", "\\\\").replace('"', '\\"')
+            cmd += ["--config", f'font=wezterm.font("{escaped_fam}")']
+        return [*cmd, "start", "--always-new-process", "--", *inner]
+
+    if kind == "alacritty":
+        cmd = [
+            meta["bin"],
+            "-o", f"font.size={CINEMA_FONT_SIZE}",
+            "-o", "window.padding.x=0",
+            "-o", "window.padding.y=0",
+            "-o", 'window.startup_mode="Maximized"',
+            "-o", 'colors.primary.background="#000000"',
+        ]
+        if fam:
+            escaped_fam = fam.replace("\\", "\\\\").replace('"', '\\"')
+            cmd += ["-o", f'font.normal.family="{escaped_fam}"']
+        return [*cmd, "-e", *inner]
+
+    raise ValueError(f"Unsupported cinema launcher kind: {kind!r}")
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.GetExitCodeProcess.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return False
+        try:
+            code = wintypes.DWORD(0)
+            if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+
+    # On Linux/WSL, treat zombie (`Z`/`X`) or foreign-UID PID reuse as dead.
+    proc_dir = Path(f"/proc/{int(pid)}")
+    if proc_dir.is_dir():
+        try:
+            if hasattr(os, "getuid") and proc_dir.stat().st_uid != os.getuid():
+                return False
+            stat_txt = (proc_dir / "stat").read_text(encoding="ascii", errors="replace")
+            rparen = stat_txt.rfind(")")
+            if rparen >= 0:
+                state = stat_txt[rparen + 2 : rparen + 3]
+                if state in ("Z", "X", "x"):
+                    return False
+        except OSError:
+            return False
+
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # Foreign-owner PID means our child died and its PID was recycled by another user.
+        return False
+
+
+def _write_secure_json(path: Path, obj: dict) -> None:
+    data = (json.dumps(obj) + "\n").encode("utf-8")
+    if sys.platform == "win32":
+        path.write_bytes(data)
+        return
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _collect_forwarded_env(env) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for k, v in env.items():
+        if k in _FORWARD_ENV_SKIP:
+            continue
+        if k in _FORWARD_ENV_EXACT or any(k.startswith(p) for p in _FORWARD_ENV_PREFIXES):
+            out[str(k)] = str(v)
+    return out
+
+
+def _try_launch_one(kind: str, meta: dict, argv, env, *, startup_timeout_s: float) -> int | None:
+    if kind == "wt":
+        wrote, frag_path = _ensure_wt_cinema_profile(env=env, vq1024=_argv_requests_vq1024(argv))
+        if frag_path is None:
+            return None
+        if wrote:
+            # Give Windows Terminal's settings watcher a moment to ingest the new fragment.
+            time.sleep(0.35)
+
+    u16_fam = _local_u16_font_family()
+    tmp_dir = Path(tempfile.mkdtemp(prefix="aniterm_cinema_"))
+    nonce = secrets.token_hex(6)
+    payload_path = tmp_dir / f"launch_{nonce}.json"
+    started_path = tmp_dir / f"started_{nonce}.pid"
+    done_path = tmp_dir / f"done_{nonce}.rc"
+
+    child_env = _collect_forwarded_env(env)
+    child_env["ANITERM_IN_CINEMA"] = "1"
+    # On WT we do NOT force ANITERM_GLYPHS="full" blindly — glyphs.py checks WT_PROFILE_ID == ANITERM_WT_GUID
+    # and _exec_payload_main verifies the spawned window actually loaded our Cinema fragment.
+    # On Kitty/Ghostty/WezTerm/Alacritty, force `full` only when a verified U16 font family is passed.
+    if kind != "wt" and u16_fam:
+        child_env["ANITERM_GLYPHS"] = "full"
+
+    caller_cwd = os.getcwd()
+    payload = {
+        "argv": [str(t) for t in argv],
+        "cwd": caller_cwd,
+        "started_file": str(started_path),
+        "done_file": str(done_path),
+        "env": child_env,
+        "launcher": kind,
+        "expect_u16": bool(kind == "wt" or u16_fam),
+    }
+    _write_secure_json(payload_path, payload)
+    cmd = _build_launcher_cmd(kind, meta, payload_path, font_family=u16_fam, cwd=caller_cwd)
+
+    font_label = CINEMA_FONT_FACE if kind == "wt" else (u16_fam or "built-in octants")
+    print(
+        f"[aniterm] Opening Cinema Window ({kind}: {font_label} {CINEMA_FONT_SIZE}pt, maximized) ...",
+        file=sys.stderr,
+        flush=True,
+    )
+    popen_cwd = "/mnt/c" if (kind == "wt" and meta.get("is_wsl") and Path("/mnt/c").is_dir()) else None
+    popen_env = None
+    if kind != "wt":
+        # Scrub parent terminal identity vars so e.g. Kitty spawned from VS Code / Terminal.app
+        # does not inherit TERM_PROGRAM=vscode or Apple_Terminal.
+        popen_env = {k: v for k, v in env.items() if k not in _SCRUB_PARENT_TERM_ENV}
+
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=popen_cwd,
+            env=popen_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=(sys.platform != "win32"),
+        )
+    except OSError:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return None
+
+    t_deadline = time.monotonic() + float(startup_timeout_s)
+    child_pid = 0
+    try:
+        # 1. Wait for the cinema child to confirm startup.
+        while time.monotonic() < t_deadline:
+            if started_path.is_file():
+                try:
+                    raw_pid = started_path.read_text(encoding="utf-8").strip()
+                    if raw_pid:
+                        child_pid = int(raw_pid)
+                        break
+                except (OSError, ValueError):
+                    pass
+            if done_path.is_file():
+                break
+            if kind != "wt" and proc.poll() not in (None, 0):
+                break
+            time.sleep(0.05)
+
+        if child_pid == 0 and not done_path.is_file():
+            if proc.poll() is None and kind != "wt":
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            return None
+
+        # 2. Wait for playback to finish (or window closed via X button / Ctrl+C in parent).
+        while True:
+            if done_path.is_file():
+                try:
+                    rc_txt = done_path.read_text(encoding="utf-8").strip()
+                    if rc_txt:
+                        return int(rc_txt)
+                except (OSError, ValueError):
+                    pass
+            if child_pid > 0 and not _pid_alive(child_pid):
+                # Re-check done_path once in case child wrote it immediately before exiting.
+                if done_path.is_file():
+                    try:
+                        rc_txt = done_path.read_text(encoding="utf-8").strip()
+                        if rc_txt:
+                            return int(rc_txt)
+                    except (OSError, ValueError):
+                        pass
+                if kind != "wt" and proc.poll() not in (None, 0):
+                    return int(proc.returncode)
+                return 0
+            time.sleep(0.12)
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if proc is not None:
+            try:
+                proc.wait(timeout=0.2)
+            except Exception:
+                pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def launch_in_cinema_window(argv, env=None, *, startup_timeout_s: float = 6.0) -> int | None:
+    """Spawn `argv` inside a maximized 6pt Cinema Window (trying ranked launchers) and wait for completion.
+
+    Returns the child integer exit code if launched, or `None` if no launcher is available
+    or all detected launchers failed to start.
+    """
+    e = os.environ if env is None else env
+    for kind, meta in detect_cinema_launchers(env=e):
+        rc = _try_launch_one(kind, meta, argv, e, startup_timeout_s=startup_timeout_s)
+        if rc is not None:
+            return rc
+    return None
+
+
+def enforce_cinema_quality(argv, *, color_mode="auto", env=None) -> int | None:
+    """Guarantee Cinema Quality (`>=160x45`, full glyphs) for every interactive playback command.
+
+    Returns:
+      - `None`: caller should proceed directly with in-place playback (already cinema-ready,
+        already inside Cinema Window, SSH, or non-interactive/test harness).
+      - `int`: handled (either launched & completed in Cinema Window, or refused low-res GUI tab).
+    """
+    e = os.environ if env is None else env
+    if not should_manage_cinema(argv, env=e):
+        return None
+
+    ready, cols, rows, tier = is_cinema_ready(env=e)
+    if ready:
+        return None
+
+    rc = launch_in_cinema_window(argv, env=e)
+    if rc is not None:
+        return rc
+
+    # Hard quality gate: no supported cinema terminal launcher could be spawned on this local GUI
+    # terminal, AND the current terminal is below cinema resolution/glyph quality. Refuse blurry mode!
+    from aniterm.ui import format_error, safe_print
+
+    reasons = []
+    if cols < CINEMA_MIN_COLS or rows < CINEMA_MIN_ROWS:
+        reasons.append(f"grid is {cols}x{rows} (minimum cinema grid is {CINEMA_MIN_COLS}x{CINEMA_MIN_ROWS})")
+    if tier != "full":
+        env_override = (e.get("ANITERM_GLYPHS") or "").strip().lower()
+        if env_override and env_override != "full":
+            reasons.append(f"ANITERM_GLYPHS={env_override!r} overrides full 739-glyph mode (unset ANITERM_GLYPHS)")
+        else:
+            reasons.append(f"glyph tier is '{tier}' (needs Unicode 16.0 font such as Cascadia Mono >= 2404)")
+    detail = "; ".join(reasons) or "terminal below cinema quality"
+    hint = (
+        "Zoom out (Cmd/Ctrl + -) to at least 160x45 with Cascadia Mono, "
+        "or install Windows Terminal / Ghostty / Kitty / WezTerm for automatic 288x81 cinema mode."
+    )
+    safe_print(
+        format_error(f"Refusing low-quality playback: {detail}.", hint, color_mode=color_mode),
+        file=sys.stderr,
+    )
+    return 1
+
+
+def _wait_for_maximized_size(timeout_s: float = 0.85) -> None:
+    """Wait briefly for a newly spawned maximized terminal window to report its settled size."""
+    deadline = time.monotonic() + float(timeout_s)
+    last = shutil.get_terminal_size((80, 24))
+    stable_since = time.monotonic()
+    while time.monotonic() < deadline:
+        cur = shutil.get_terminal_size((80, 24))
+        if cur != last:
+            last = cur
+            stable_since = time.monotonic()
+        elif cur.columns >= CINEMA_MIN_COLS and cur.lines >= CINEMA_MIN_ROWS:
+            if time.monotonic() - stable_since >= 0.10:
+                return
+        time.sleep(0.03)
+
+
+def _verify_spawned_cinema_window(launcher: str, expect_u16: bool) -> str | None:
+    """Verify inside the spawned Cinema Window that WT/terminal actually gave us cinema resolution & font.
+
+    Returns an actionable error message string on mismatch, or `None` when ready.
+    """
+    from aniterm.glyphs import detect_glyph_tier
+
+    sz = shutil.get_terminal_size((80, 24))
+    cols, rows = int(sz.columns), int(sz.lines)
+    tier, _ = detect_glyph_tier()
+
+    if launcher == "wt":
+        from aniterm.setup_wt import ANITERM_WT_GUID
+
+        prof_id = (os.environ.get("WT_PROFILE_ID") or "").strip().lower()
+        if prof_id and prof_id != ANITERM_WT_GUID.lower() and (cols < CINEMA_MIN_COLS or rows < CINEMA_MIN_ROWS or tier != "full"):
+            return (
+                f"Windows Terminal opened your default profile ({cols}x{rows}, tier={tier}) instead of the "
+                f"`aniterm` Cinema profile ({ANITERM_WT_GUID}).\n"
+                "  Restart Windows Terminal once so it loads the new fragment (or remove that GUID from WT's state.json if previously deleted)."
+            )
+    if cols < CINEMA_MIN_COLS or rows < CINEMA_MIN_ROWS:
+        return (
+            f"Cinema Window settled at {cols}x{rows} (below minimum {CINEMA_MIN_COLS}x{CINEMA_MIN_ROWS}).\n"
+            "  Maximize this window or zoom out (Ctrl+-) to 6pt for crisp 288x81 playback."
+        )
+    if expect_u16 and tier != "full":
+        return (
+            f"Cinema Window is using glyph tier '{tier}' instead of full 739-glyph Unicode 16 mode.\n"
+            "  Install Cascadia Mono >= 2404.23 or restart Windows Terminal to load the `aniterm` profile."
+        )
+    return None
+
+
+def _exec_payload_main(payload_path_str: str) -> int:
+    payload_path = Path(payload_path_str)
+    try:
+        payload = json.loads(payload_path.read_text(encoding="utf-8"))
+    except OSError:
+        # Parent already timed out / cancelled and removed tmp_dir; exit silently without split-brain playback.
+        return 1
+    finally:
+        payload_path.unlink(missing_ok=True)
+
+    started_file = payload.get("started_file")
+    done_file = payload.get("done_file")
+    if started_file:
+        try:
+            _atomic_write_text(Path(started_file), f"{os.getpid()}\n")
+        except OSError:
+            # Parent already cleaned up tmp_dir; abort instead of running split-brain playback.
+            return 1
+
+    rc = 1
+    try:
+        # Clear any inherited COLUMNS/LINES so shutil.get_terminal_size queries the real new PTY/console.
+        os.environ.pop("COLUMNS", None)
+        os.environ.pop("LINES", None)
+        if payload.get("launcher") != "wt":
+            os.environ.pop("ANITERM_GLYPHS", None)
+        for k, v in (payload.get("env") or {}).items():
+            os.environ[str(k)] = str(v)
+        os.environ["ANITERM_IN_CINEMA"] = "1"
+        cwd = payload.get("cwd")
+        if cwd and Path(cwd).is_dir():
+            os.chdir(cwd)
+        if _is_interactive_tty():
+            _wait_for_maximized_size()
+            argv_list = list(payload.get("argv") or [])
+            if argv_list and argv_list[0] in ("play", "demo"):
+                mismatch = _verify_spawned_cinema_window(
+                    str(payload.get("launcher") or ""),
+                    bool(payload.get("expect_u16", False)),
+                )
+                if mismatch:
+                    sys.stderr.write(f"[aniterm] {mismatch}\n")
+                    rc = 1
+                    return rc
+
+        from aniterm.cli import main as cli_main
+
+        rc = int(cli_main(payload.get("argv") or []) or 0)
+        return rc
+    except KeyboardInterrupt:
+        rc = 130
+        return rc
+    except SystemExit as exc:
+        rc = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+        return rc
+    except Exception as exc:
+        sys.stderr.write(f"[aniterm] Cinema launch error: {exc}\n")
+        rc = 1
+        return rc
+    finally:
+        # Publish exit code atomically BEFORE any interactive close prompt so Ctrl+C cannot mask failures.
+        if done_file:
+            try:
+                _atomic_write_text(Path(done_file), f"{rc}\n")
+            except OSError:
+                pass
+        if rc not in (0, 130) and _is_interactive_tty():
+            try:
+                sys.stderr.write("\nPress Enter to close...")
+                sys.stderr.flush()
+                sys.stdin.readline()
+            except BaseException:
+                pass
+
+
+def main(argv=None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if len(args) == 2 and args[0] == "--exec-payload":
+        return _exec_payload_main(args[1])
+    sys.stderr.write("usage: python -m aniterm.cinema --exec-payload <payload.json>\n")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -276,7 +276,8 @@ def run_demo(
             weight_thread = threading.Thread(target=_prefetch_weights, name="aniterm-weights", daemon=True)
             weight_thread.start()
 
-        max_h = 720 if size.lines * 12 > 480 else 480
+        # Always fetch native 1080p so 288x81 (1728x972) renders with zero upscaling blur.
+        max_h = 1080
         src = None
         try:
             src = resolve_source(
@@ -306,6 +307,8 @@ def run_demo(
             src.title = DEMO_TITLE
             info = probe_media_info(src.video_url, headers=src.headers, input_args=src.input_args)
             clip_fps, clip_aspect = info["fps"], info["aspect"]
+            # Re-read terminal size AFTER yt-dlp download so a freshly maximized Cinema Window is never stale.
+            size = shutil.get_terminal_size((120, 36))
             rows, cols, top, left = fit_grid(size.columns, size.lines, clip_aspect)
             if rows < 12:
                 raise SystemExit(f"terminal is {size.columns}x{size.lines}; zoom out or resize to at least 12 rows")
@@ -319,15 +322,6 @@ def run_demo(
                 save_history=False, stats=None,
             )
             play(ns, rows, cols, top, left, clip_fps, aspect=clip_aspect, source=src, media_info=info)
-            from aniterm.glyphs import detect_glyph_tier
-
-            eff_tier = detect_glyph_tier()[0] if glyph_tier == "auto" else glyph_tier
-            if cols < 140 or eff_tier != "full":
-                print(
-                    f"Tip: played at {cols}x{rows} ({eff_tier}) — zoom out (Ctrl+-) or run `aniterm setup` "
-                    "(Cascadia Mono 6pt) for razor-sharp 288x81 739-glyph mode.",
-                    file=sys.stderr,
-                )
             print("Play any local file, folder, or YouTube URL: aniterm video.mp4  |  aniterm https://youtube.com/...", file=sys.stderr)
             return 0
 
@@ -464,12 +458,6 @@ def run_demo(
         f"{med_kb:.1f} KB/f | {len(sizes) / elapsed:.1f} shown fps",
         file=sys.stderr,
     )
-    if cols < 140 or resolved_tier != "full":
-        print(
-            f"Tip: played at {cols}x{rows} ({resolved_tier}) — zoom out (Ctrl+-) or run `aniterm setup` "
-            "(Cascadia Mono 6pt) for razor-sharp 288x81 739-glyph mode.",
-            file=sys.stderr,
-        )
     print(
         "Next: play any local file, folder, or YouTube URL -> `aniterm video.mp4`  or  `aniterm https://youtube.com/...`",
         file=sys.stderr,
