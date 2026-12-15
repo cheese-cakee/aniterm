@@ -19,6 +19,7 @@ from aniterm.glyphs import ALPHA_MASKS_F32_BYTES, CELL_H, CELL_W
 from aniterm.sources import (
     build_ffmpeg_header_args,
     ffmpeg_input_spec,
+    ffmpeg_passthrough_args,
     is_url,
     normalize_local_path,
     resolve_source,
@@ -245,7 +246,7 @@ def export_clip(
         dec_cmd += [
             "-i", ffmpeg_input_spec(src.video_url),
             "-an", "-sn", "-dn", "-map", "0:v:0",
-            "-vf", vf, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+            "-vf", vf, *ffmpeg_passthrough_args(), "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
         ]
 
         frame_bytes = width * height * 3
@@ -506,7 +507,7 @@ def build_zero_install_preview_script(
             "-ss", f"{float(start):.3f}", "-t", f"{float(duration):.3f}",
             "-i", ffmpeg_input_spec(src.video_url),
             "-an", "-sn", "-dn", "-map", "0:v:0",
-            "-vf", vf, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+            "-vf", vf, *ffmpeg_passthrough_args(), "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
         ]
         frame_bytes = width * height * 3
         dec = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

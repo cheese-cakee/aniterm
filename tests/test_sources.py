@@ -735,3 +735,33 @@ def test_bare_dev_video_capture_recognition_and_resolve():
     assert src2.title == "Capture Card"
     assert src2.fps_override == 60.0
 
+
+def test_ffmpeg_passthrough_args_version_matrix(monkeypatch):
+    """FFmpeg >= 5.1 (incl. Arch FFmpeg n8.0+) uses `-fps_mode passthrough`; < 5.1 falls back to `-vsync 0`."""
+    import subprocess
+    from types import SimpleNamespace
+    from aniterm import sources
+
+    cases = [
+        ("ffmpeg version n8.0.1 Copyright (c) 2000-2025 the FFmpeg developers\n", ("-fps_mode", "passthrough")),
+        ("ffmpeg version 8.0 Copyright (c) 2000-2025 the FFmpeg developers\n", ("-fps_mode", "passthrough")),
+        ("ffmpeg version 7.1.1-1ubuntu1 Copyright (c) 2000-2024\n", ("-fps_mode", "passthrough")),
+        ("ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023\n", ("-fps_mode", "passthrough")),
+        ("ffmpeg version 5.1.6 Copyright (c) 2000-2024\n", ("-fps_mode", "passthrough")),
+        ("ffmpeg version N-118000-gdeadbeef Copyright (c) 2000-2025\n", ("-fps_mode", "passthrough")),
+        ("ffmpeg version 5.0.3 Copyright (c) 2000-2023\n", ("-vsync", "0")),
+        ("ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright (c) 2000-2021\n", ("-vsync", "0")),
+    ]
+    for banner, expected in cases:
+        sources._ffmpeg_major_minor.cache_clear()
+        monkeypatch.setattr(subprocess, "run", lambda *a, _b=banner, **kw: SimpleNamespace(stdout=_b, stderr="", returncode=0))
+        assert sources.ffmpeg_passthrough_args() == expected, f"failed for {banner!r}"
+
+    # Missing ffmpeg defaults safely to modern `-fps_mode passthrough`
+    sources._ffmpeg_major_minor.cache_clear()
+    def _raise_oserr(*a, **kw):
+        raise FileNotFoundError("ffmpeg")
+    monkeypatch.setattr(subprocess, "run", _raise_oserr)
+    assert sources.ffmpeg_passthrough_args() == ("-fps_mode", "passthrough")
+    sources._ffmpeg_major_minor.cache_clear()
+

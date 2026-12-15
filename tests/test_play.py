@@ -363,13 +363,14 @@ def test_decoder_and_audio_command_flags(monkeypatch):
         captured.append((cmd, kw))
         return SimpleNamespace(cmd=cmd)
 
+    monkeypatch.setattr("aniterm.sources._ffmpeg_major_minor", lambda: (8, 0))
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     decoder("clip.mp4", 12.5, 5.0, 960, 540, fps=24.0)
     audio("clip.mp4", 12.5, 5.0)
 
     v_cmd, v_kw = captured[0]
     assert "-threads" in v_cmd and v_cmd[v_cmd.index("-threads") + 1] == "2"
-    assert "-vsync" in v_cmd and v_cmd[v_cmd.index("-vsync") + 1] == "0"
+    assert "-fps_mode" in v_cmd and v_cmd[v_cmd.index("-fps_mode") + 1] == "passthrough"
     vf = v_cmd[v_cmd.index("-vf") + 1]
     assert "fps=24," in vf
     assert "scale=960:540:flags=area+accurate_rnd+full_chroma_int" in vf

@@ -5,6 +5,7 @@ External tools (`yt-dlp`, `ani-cli`) compose cleanly via CLI delegation or the `
 """
 
 from dataclasses import dataclass, field
+import functools
 import glob
 import hashlib
 import json
@@ -348,6 +349,41 @@ def ffmpeg_input_spec(path_or_url):
     if s in ("-", "pipe:0") or "://" in s or s.startswith("file:"):
         return s
     return f"file:{s}"
+
+
+_FFMPEG_VER_RE = re.compile(r"ffmpeg version\s+n?(\d+)\.(\d+)", re.IGNORECASE)
+
+
+@functools.lru_cache(maxsize=1)
+def _ffmpeg_major_minor():
+    """Return cached `(major, minor)` tuple from `ffmpeg -version`, or `None` if unavailable/git."""
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-version"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError, TypeError, AttributeError):
+        return None
+    first = (getattr(proc, "stdout", None) or getattr(proc, "stderr", None) or "").splitlines()[:1]
+    if not first:
+        return None
+    m = _FFMPEG_VER_RE.search(first[0])
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)))
+
+
+def ffmpeg_passthrough_args():
+    """Return version-safe frame passthrough output flags (`-fps_mode passthrough` on FFmpeg >= 5.1, `-vsync 0` on < 5.1).
+
+    FFmpeg 8.0 removed the deprecated `-vsync` option completely (`Unrecognized option 'vsync'`).
+    """
+    ver = _ffmpeg_major_minor()
+    if ver is not None and ver < (5, 1):
+        return ("-vsync", "0")
+    return ("-fps_mode", "passthrough")
 
 
 def build_ffmpeg_header_args(headers, is_network=False, url=None):

@@ -1075,6 +1075,9 @@ def _exec_payload_main(payload_path_str: str) -> int:
         rc = 130
         return rc
     except SystemExit as exc:
+        if isinstance(exc.code, str) and exc.code.strip():
+            sys.stderr.write(f"[aniterm] {exc.code.strip()}\n")
+            sys.stderr.flush()
         rc = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
         return rc
     except Exception as exc:

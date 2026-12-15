@@ -743,3 +743,26 @@ def test_apple_terminal_hint_and_wezterm_alacritty_no_relaunch_loop(monkeypatch,
     monkeypatch.setattr(cinema, "_local_u16_font_family", lambda: "Cascadia Mono")
     monkeypatch.setattr("aniterm.glyphs.detect_glyph_tier", lambda env=None: ("sextants", "WezTerm"))
     assert cinema.is_cinema_ready(env={"TERM_PROGRAM": "WezTerm"}, size=(192, 54))[0] is False
+
+
+def test_exec_payload_prints_string_system_exit(tmp_path, monkeypatch, capsys):
+    """Cinema child wrapper must print string SystemExit messages (e.g. ffmpeg decode_error) instead of hiding them."""
+    import json
+
+    payload_path = tmp_path / "launch.json"
+    done_path = tmp_path / "done.rc"
+    payload_path.write_text(
+        json.dumps({"argv": ["play", "demo.mp4"], "done_file": str(done_path), "env": {}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cinema, "_is_interactive_tty", lambda: False)
+
+    def _boom(_argv):
+        raise SystemExit("ffmpeg exited with 1: Unrecognized option 'vsync'")
+
+    monkeypatch.setattr("aniterm.cli.main", _boom)
+    rc = cinema._exec_payload_main(str(payload_path))
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "Unrecognized option 'vsync'" in err
+    assert done_path.read_text(encoding="utf-8").strip() == "1"

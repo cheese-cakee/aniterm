@@ -35,6 +35,7 @@ from aniterm.sources import (
     MediaSource,
     build_ffmpeg_header_args,
     ffmpeg_input_spec,
+    ffmpeg_passthrough_args,
     is_url,
     normalize_local_path,
 )
@@ -885,7 +886,7 @@ def decoder(
         cmd += ["-filter_complex", f"[0:v][0:s:{int(sub_burn_index)}]overlay,{vf}"]
     else:
         cmd += ["-sn", "-map", "0:v:0", "-vf", vf]
-    cmd += ["-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    cmd += [*ffmpeg_passthrough_args(), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
