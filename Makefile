@@ -5,6 +5,7 @@ endif
 ifeq ($(UNAME_S),Darwin)
 SHLIB_EXT := .dylib
 CC ?= clang
+MACOS_ARCH_FLAGS := $(if $(filter 1,$(MACOS_UNIVERSAL)),-arch arm64 -arch x86_64,)
 CPU_LDFLAGS := -Wl,-dead_strip
 AUDIO_LDFLAGS := -framework CoreAudio -framework AudioToolbox -framework CoreFoundation -lm -pthread
 else ifdef IS_WINDOWS
@@ -32,8 +33,8 @@ DETECTED_ARCH := $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheade
 CUDA_ARCH ?= $(if $(DETECTED_ARCH),sm_$(DETECTED_ARCH),sm_89)
 
 ifeq ($(CUDA_FATBIN),1)
-NVCC_ARCH_FLAGS := -gencode arch=compute_61,code=sm_61 -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_89,code=compute_89
-NVCC_LEGACY_ARCH_FLAGS := -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_89,code=compute_89
+NVCC_ARCH_FLAGS := -gencode arch=compute_61,code=sm_61 -gencode arch=compute_70,code=sm_70 -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_89,code=compute_89
+NVCC_LEGACY_ARCH_FLAGS := -gencode arch=compute_70,code=sm_70 -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_89,code=compute_89
 else
 NVCC_ARCH_FLAGS := -arch=$(CUDA_ARCH)
 NVCC_LEGACY_ARCH_FLAGS := -arch=$(CUDA_ARCH)
@@ -60,14 +61,14 @@ endif
 
 aniterm/_core$(SHLIB_EXT): $(CORE_SRCS) csrc/aniterm_infer.h csrc/safetensors_v3.h
 ifeq ($(UNAME_S),Darwin)
-	$(CC) $(CFLAGS) $(VIS_CFLAGS) -Wno-deprecated-declarations -shared -o $@ $(CORE_SRCS) -framework Accelerate -lm -pthread $(CPU_LDFLAGS)
+	$(CC) $(MACOS_ARCH_FLAGS) $(CFLAGS) $(VIS_CFLAGS) -Wno-deprecated-declarations -shared -o $@ $(CORE_SRCS) -framework Accelerate -lm -pthread $(CPU_LDFLAGS)
 	strip -S -x $@ && codesign --force --sign - $@
 else
 	$(CC) $(CFLAGS) $(VIS_CFLAGS) -shared -o $@ $(CORE_SRCS) -lm -pthread $(CPU_LDFLAGS)
 endif
 
 aniterm/_audio$(SHLIB_EXT): csrc/audio.c csrc/third_party/miniaudio.h
-	$(CC) -Os -fPIC $(VIS_CFLAGS) -Wno-unused-function -shared -o $@ $< $(AUDIO_LDFLAGS) $(CPU_LDFLAGS)
+	$(CC) $(MACOS_ARCH_FLAGS) -Os -fPIC $(VIS_CFLAGS) -Wno-unused-function -shared -o $@ $< $(AUDIO_LDFLAGS) $(CPU_LDFLAGS)
 ifeq ($(UNAME_S),Darwin)
 	strip -S -x $@ && codesign --force --sign - $@
 endif

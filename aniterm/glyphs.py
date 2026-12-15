@@ -238,10 +238,86 @@ def _sfnt_has_codepoints(path: Path, codepoints=(0x1CD00, 0x1CE1A)) -> bool:
     return False
 
 
+def _sfnt_family_name(path: Path) -> str | None:
+    """Pure-Python SFNT `name` table reader returning Typographic Family (ID 16) or Family (ID 1)."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(12)
+            if len(head) < 12:
+                return None
+            if head[:4] == b"ttcf":
+                n_fonts = struct.unpack(">I", head[8:12])[0]
+                if n_fonts == 0 or n_fonts > 64:
+                    return None
+                offsets = struct.unpack(f">{n_fonts}I", f.read(4 * n_fonts))
+            else:
+                offsets = (0,)
+            for font_off in offsets:
+                f.seek(font_off)
+                sfnt = f.read(12)
+                if len(sfnt) < 12:
+                    continue
+                n_tables = struct.unpack(">H", sfnt[4:6])[0]
+                if n_tables > 128:
+                    continue
+                name_off = None
+                name_len = 0
+                for _ in range(n_tables):
+                    rec = f.read(16)
+                    if len(rec) < 16:
+                        break
+                    if rec[:4] == b"name":
+                        name_off, name_len = struct.unpack(">II", rec[8:16])
+                        break
+                if name_off is None or name_len < 6 or name_len > 2_000_000:
+                    continue
+                f.seek(name_off)
+                table = f.read(name_len)
+                if len(table) < 6:
+                    continue
+                _fmt, count, str_off = struct.unpack_from(">HHH", table, 0)
+                if count > 4096 or str_off >= len(table):
+                    continue
+                best: tuple[int, str] | None = None
+                for i in range(count):
+                    rec_off = 6 + i * 12
+                    if rec_off + 12 > len(table):
+                        break
+                    plat, enc, lang, nid, length, soff = struct.unpack_from(">HHHHHH", table, rec_off)
+                    if nid not in (16, 1) or length == 0:
+                        continue
+                    s_start = str_off + soff
+                    s_end = s_start + length
+                    if s_end > len(table):
+                        continue
+                    raw = table[s_start:s_end]
+                    if plat == 3 and enc in (1, 10):
+                        val = raw.decode("utf-16-be", errors="ignore")
+                        prio = (0 if nid == 16 else 10) + (0 if lang == 0x0409 else 2)
+                    elif plat == 0:
+                        val = raw.decode("utf-16-be", errors="ignore")
+                        prio = (1 if nid == 16 else 11)
+                    elif plat == 1 and enc == 0:
+                        val = raw.decode("latin-1", errors="ignore")
+                        prio = (3 if nid == 16 else 13) + (0 if lang == 0 else 1)
+                    else:
+                        continue
+                    val = "".join(ch for ch in val if ch >= " ").strip()
+                    if val and (best is None or prio < best[0]):
+                        best = (prio, val)
+                if best is not None:
+                    return best[1]
+    except (OSError, struct.error):
+        return None
+    return None
+
+
 def _sfnt_family_from_filename(name: str) -> str:
     low = name.lower()
+    if "caskaydia" in low:
+        return "CaskaydiaMono Nerd Font" if "mono" in low else "CaskaydiaCove Nerd Font"
     if "cascadia" in low:
-        return "Cascadia Mono"
+        return "Cascadia Code" if "code" in low else "Cascadia Mono"
     if "iosevka" in low:
         return "Iosevka"
     if "juliamono" in low:
@@ -251,26 +327,85 @@ def _sfnt_family_from_filename(name: str) -> str:
     return Path(name).stem
 
 
+def _rank_u16_font_family(families: list[str]) -> str | None:
+    if not families:
+        return None
+    for fam in families:
+        low = fam.lower()
+        if "cascadia" in low and "mono" in low:
+            return fam
+    for fam in families:
+        low = fam.lower()
+        if "caskaydia" in low and "mono" in low:
+            return fam
+    for fam in families:
+        low = fam.lower()
+        if "cascadia" in low or "caskaydia" in low:
+            return fam
+    for fam in families:
+        low = fam.lower()
+        if "iosevka" in low or "juliamono" in low:
+            return fam
+    return families[0]
+
+
+def _iter_font_files(folder: Path, max_depth: int = 3):
+    """Yield font files under `folder` up to `max_depth` levels (fast on `/usr/share/fonts`)."""
+    try:
+        if not folder.is_dir():
+            return
+    except OSError:
+        return
+    stack: list[tuple[Path, int]] = [(folder, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        try:
+            entries = list(cur.iterdir())
+        except OSError:
+            continue
+        for p in entries:
+            try:
+                if p.is_dir():
+                    if depth < max_depth and not p.is_symlink():
+                        stack.append((p, depth + 1))
+                elif p.suffix.lower() in (".ttf", ".otf", ".ttc"):
+                    yield p
+            except OSError:
+                continue
+
+
 @functools.cache
 def _detect_u16_font_family() -> str | None:
-    """Fast local font check (<150 ms) returning an installed Unicode-16 monospace family (preferring Cascadia Mono)."""
+    """Fast local font check returning an installed Unicode-16 monospace family (preferring Cascadia Mono)."""
     fc = shutil.which("fc-list")
     if fc:
         try:
             out = subprocess.check_output(
-                [fc, ":charset=1cd00,1ce1a,2b12", "family"],
+                [fc, "-f", "%{family}\t%{spacing}\n", ":charset=1cd00,1ce1a,2b12"],
                 stderr=subprocess.DEVNULL,
-                timeout=0.5,
+                timeout=2.0,
             ).decode("utf-8", errors="replace").strip()
             if out:
-                families = [ln.split(",", 1)[0].strip() for ln in out.splitlines() if ln.strip()]
-                for fam in families:
-                    if "cascadia" in fam.lower() and "mono" in fam.lower():
-                        return fam
-                for fam in families:
-                    if "cascadia" in fam.lower():
-                        return fam
-                return families[0] if families else None
+                families: list[str] = []
+                for ln in out.splitlines():
+                    if not ln.strip():
+                        continue
+                    if "\t" in ln:
+                        fam_raw, spacing_raw = ln.split("\t", 1)
+                    else:
+                        fam_raw, spacing_raw = ln, ""
+                    fam = fam_raw.split(",", 1)[0].strip()
+                    spacing = spacing_raw.strip()
+                    if not fam:
+                        continue
+                    # Accept Fontconfig monospace/dual/charcell (90/100/110) or known U16 mono families;
+                    # skip proportional symbol fonts (e.g. Noto Sans Symbols 2, Symbola) with spacing=""/"0".
+                    if spacing in ("90", "100", "110") or any(k in fam.lower() for k in _U16_FONT_KEYWORDS):
+                        if fam not in families:
+                            families.append(fam)
+                ranked = _rank_u16_font_family(families)
+                if ranked:
+                    return ranked
         except Exception:
             pass
     scan_dirs: list[Path] = []
@@ -282,32 +417,35 @@ def _detect_u16_font_family() -> str | None:
         if local_app:
             scan_dirs.append(Path(local_app) / "Microsoft" / "Windows" / "Fonts")
         scan_dirs.append(Path(windir) / "Fonts")
+    elif sys.platform.startswith("linux"):
+        scan_dirs = [
+            Path.home() / ".local" / "share" / "fonts",
+            Path.home() / ".fonts",
+            Path("/usr/local/share/fonts"),
+            Path("/usr/share/fonts"),
+        ]
 
-    fallback_fam: str | None = None
+    matched_families: list[str] = []
+    scan_keywords = ("cascadia", "caskaydia", "iosevka", "juliamono")
     for folder in scan_dirs:
-        try:
-            if not folder.is_dir():
-                continue
-            for p in folder.iterdir():
-                n = p.name.lower()
-                if any(k in n for k in ("cascadia", "iosevka", "juliamono")) and p.suffix.lower() in (".ttf", ".otf", ".ttc"):
-                    if _sfnt_has_codepoints(p):
-                        fam = _sfnt_family_from_filename(p.name)
-                        if "cascadia" in fam.lower():
-                            return fam
-                        if fallback_fam is None:
-                            fallback_fam = fam
-        except OSError:
-            continue
-    return fallback_fam
+        for p in _iter_font_files(folder):
+            n = p.name.lower()
+            if any(k in n for k in scan_keywords):
+                if _sfnt_has_codepoints(p):
+                    fam = _sfnt_family_name(p) or _sfnt_family_from_filename(p.name)
+                    if fam not in matched_families:
+                        matched_families.append(fam)
+                    if "cascadia" in fam.lower() and "mono" in fam.lower():
+                        return fam
+    return _rank_u16_font_family(matched_families)
 
 
 def _has_full_u16_font() -> bool:
-    """Fast local font check (<150 ms) for Cascadia Mono >=2404 / Iosevka >=29 / JuliaMono U16 coverage."""
+    """Fast local font check for Cascadia Mono >=2404 / CaskaydiaMono / Iosevka >=29 / JuliaMono U16 coverage."""
     return _detect_u16_font_family() is not None
 
 
-_U16_FONT_KEYWORDS = ("cascadia", "iosevka", "juliamono", "unifont")
+_U16_FONT_KEYWORDS = ("cascadia", "caskaydia", "iosevka", "juliamono", "unifont")
 _JSONC_COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
 _JSONC_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 

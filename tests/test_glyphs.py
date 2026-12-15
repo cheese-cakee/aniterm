@@ -173,3 +173,84 @@ def test_wt_glyph_tier_respects_profiles_defaults_over_fragment(tmp_path):
     settings.write_text(json.dumps({"profiles": {"defaults": {}, "list": []}}), encoding="utf-8")
     tier_clean, _ = detect_glyph_tier(env)
     assert tier_clean == "full"
+
+
+def _make_minimal_sfnt_with_names(records: list[tuple[int, int, int, int, bytes]]) -> bytes:
+    """Build a minimal valid SFNT file containing a single `name` table for unit tests."""
+    import struct
+
+    # Name table header: format=0, count, stringOffset
+    count = len(records)
+    str_off = 6 + count * 12
+    str_buf = bytearray()
+    rec_buf = bytearray()
+    for plat, enc, lang, nid, raw in records:
+        rec_buf += struct.pack(">HHHHHH", plat, enc, lang, nid, len(raw), len(str_buf))
+        str_buf += raw
+    name_tbl = struct.pack(">HHH", 0, count, str_off) + bytes(rec_buf) + bytes(str_buf)
+
+    # SFNT offset table (12B) + 1 table record (16B) = 28B
+    tbl_off = 28
+    sfnt_hdr = struct.pack(">IHHHH", 0x00010000, 1, 16, 0, 0)
+    tbl_rec = b"name" + struct.pack(">III", 0, tbl_off, len(name_tbl))
+    return sfnt_hdr + tbl_rec + name_tbl
+
+
+def test_sfnt_family_name_caskaydia_and_fclist_spacing(monkeypatch, tmp_path):
+    """SFNT name table reads exact family (`Cascadia Code`), fc-list skips proportional fonts, and CaskaydiaMono works."""
+    import json
+    import shutil
+    import subprocess
+    from aniterm.setup_wt import ANITERM_WT_GUID
+
+    # 1. SFNT name table prefers nameID=16 (`Cascadia Code`) over nameID=1 (`Cascadia Code Regular`)
+    font_path = tmp_path / "CascadiaCode.ttf"
+    font_path.write_bytes(
+        _make_minimal_sfnt_with_names([
+            (3, 1, 0x0409, 1, "Cascadia Code Regular".encode("utf-16-be")),
+            (3, 1, 0x0409, 16, "Cascadia Code".encode("utf-16-be")),
+        ])
+    )
+    assert glyphs._sfnt_family_name(font_path) == "Cascadia Code"
+    assert glyphs._sfnt_family_from_filename("CascadiaCode.ttf") == "Cascadia Code"
+    assert glyphs._sfnt_family_from_filename("CascadiaMono.ttf") == "Cascadia Mono"
+    assert glyphs._sfnt_family_from_filename("CaskaydiaMonoNerdFont-Regular.ttf") == "CaskaydiaMono Nerd Font"
+
+    # 2. fc-list rejects proportional Noto Sans Symbols 2 (empty spacing) and picks monospace CaskaydiaMono
+    glyphs._detect_u16_font_family.cache_clear()
+    monkeypatch.setattr(shutil, "which", lambda cmd: "/usr/bin/fc-list" if cmd == "fc-list" else None)
+    monkeypatch.setattr(
+        subprocess,
+        "check_output",
+        lambda cmd, **kw: b"Noto Sans Symbols 2\t\nSymbola\t0\nCaskaydiaMono Nerd Font,CaskaydiaMono NF\t100\n",
+    )
+    assert glyphs._detect_u16_font_family() == "CaskaydiaMono Nerd Font"
+
+    # Proportional-only output must NOT falsely return Noto Sans Symbols 2
+    glyphs._detect_u16_font_family.cache_clear()
+    monkeypatch.setattr(subprocess, "check_output", lambda cmd, **kw: b"Noto Sans Symbols 2\t\nSymbola\t0\n")
+    monkeypatch.setattr(glyphs, "_iter_font_files", lambda folder, max_depth=3: iter(()))
+    assert glyphs._detect_u16_font_family() is None
+    glyphs._detect_u16_font_family.cache_clear()
+
+    # 3. WT profile configured with CaskaydiaMono Nerd Font is recognized as full U16 tier
+    settings = (
+        tmp_path
+        / "Packages"
+        / "Microsoft.WindowsTerminal_8wekyb3d8bbwe"
+        / "LocalState"
+        / "settings.json"
+    )
+    settings.parent.mkdir(parents=True)
+    settings.write_text(
+        json.dumps({
+            "profiles": {
+                "defaults": {"font": {"face": "CaskaydiaMono Nerd Font", "builtinGlyphs": True}},
+                "list": [],
+            }
+        }),
+        encoding="utf-8",
+    )
+    tier, reason = glyphs.detect_glyph_tier({"WT_SESSION": "s1", "WT_PROFILE_ID": ANITERM_WT_GUID, "LOCALAPPDATA": str(tmp_path)})
+    assert tier == "full" and "CaskaydiaMono" in reason
+

@@ -162,17 +162,12 @@ def probe_media_info(path_or_url, headers=None, input_args=None):
     elif headers:
         cmd += build_ffmpeg_header_args(headers, is_network=is_url(path_or_url), url=path_or_url)
     cmd += [
-        "-show_entries",
-        (
-            "format=duration:"
-            "stream=index,codec_type,codec_name,avg_frame_rate,r_frame_rate,width,height,sample_aspect_ratio:"
-            "stream_tags=language,title,rotate:"
-            "stream_side_data=rotation"
-        ),
+        "-show_format",
+        "-show_streams",
         "-of", "json",
         ffmpeg_input_spec(path_or_url),
     ]
-    out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+    out = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True).stdout
     data = json.loads(out)
     streams = data.get("streams") or []
     fmt = data.get("format") or {}

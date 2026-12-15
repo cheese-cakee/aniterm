@@ -210,14 +210,22 @@ def collect_checks(version=None):
         add("cuda", "ok", f"Native CUDA ready: {dev_name} ({meta}, zero PyTorch)")
         if cuda_lib_ok:
             add("cuda_libs", "ok", f"Native CUDA inference library loaded ({cuda_lib_name})")
-    elif sys.platform == "darwin" and platform.machine() == "arm64":
+    elif sys.platform == "darwin":
+        is_arm64 = platform.machine() == "arm64"
         add(
             "cuda",
             "ok" if core_ok else "warn",
-            "Apple Silicon native Accelerate AMX + NEON engine (zero PyTorch)",
+            (
+                "Apple Silicon native Accelerate AMX + NEON engine (zero PyTorch)"
+                if is_arm64
+                else "macOS native Accelerate BLAS engine (zero PyTorch)"
+            ),
             fix="" if core_ok else "Build with: make cpu",
         )
     else:
+        drv_ver_i = int(_probe_field(probe, "driver_ver", 0) or 0)
+        rt_ver_i = int(_probe_field(probe, "runtime_ver", 0) or 0)
+        drv_too_old = cuda_lib_ok and drv_ver_i > 0 and rt_ver_i > 0 and drv_ver_i < rt_ver_i
         add(
             "cuda",
             "ok" if core_ok else "fail",
@@ -229,7 +237,17 @@ def collect_checks(version=None):
             detail=native["cuda_err"],
             fix="" if core_ok else "Reinstall prebuilt wheel or build with: make cpu",
         )
-        if cuda_lib_ok:
+        if drv_too_old:
+            add(
+                "cuda_libs",
+                "warn",
+                (
+                    f"NVIDIA driver (CUDA {_fmt_cuda_ver(drv_ver_i)}) is older than bundled "
+                    f"CUDA {_fmt_cuda_ver(rt_ver_i)} kernels (using CPU SIMD engine)"
+                ),
+                fix=f"Update NVIDIA driver to support CUDA {_fmt_cuda_ver(rt_ver_i)}+ (R525+) for GPU acceleration",
+            )
+        elif cuda_lib_ok:
             add("cuda_libs", "ok", f"Native CUDA library present ({cuda_lib_name}; no active NVIDIA GPU)")
         elif shutil.which("nvidia-smi") and sys.platform.startswith("linux"):
             add(

@@ -803,6 +803,31 @@ def _media_source_from_ytdlp_info(info, url, *, headers=None):
     )
 
 
+_COOKIES_BROWSER_RE = re.compile(
+    r"(?P<name>[^+:]+)(?:\s*\+\s*(?P<keyring>[^:]+))?(?:\s*:\s*(?!:)(?P<profile>.+?))?(?:\s*::\s*(?P<container>.+))?"
+)
+
+
+def _parse_cookies_from_browser_spec(spec):
+    """Parse yt-dlp `--cookies-from-browser` syntax (`BROWSER[+KEYRING][:PROFILE][::CONTAINER]`)."""
+    raw = str(spec or "").strip()
+    if not raw:
+        return None
+    m = _COOKIES_BROWSER_RE.fullmatch(raw)
+    if not m:
+        return (raw.lower(), None, None, None)
+    browser = m.group("name").strip().lower()
+    if not browser:
+        return None
+    keyring = m.group("keyring")
+    keyring = keyring.strip().upper() if keyring and keyring.strip() else None
+    profile = m.group("profile")
+    profile = profile.strip() if profile and profile.strip() else None
+    container = m.group("container")
+    container = container.strip() if container and container.strip() else None
+    return (browser, profile, keyring, container)
+
+
 def _extract_ytdlp_info_inproc(
     url,
     fmt,
@@ -831,7 +856,9 @@ def _extract_ytdlp_info_inproc(
         opts["js_runtimes"] = {rt_name: {"path": rt_path}}
         opts["remote_components"] = {"ejs:github"}
     if cookies_from_browser:
-        opts["cookiesfrombrowser"] = (str(cookies_from_browser),)
+        parsed_cookies = _parse_cookies_from_browser_spec(cookies_from_browser)
+        if parsed_cookies:
+            opts["cookiesfrombrowser"] = parsed_cookies
     if headers:
         opts["http_headers"] = dict(headers)
 

@@ -17,6 +17,7 @@ always runs at full cinema sharpness instead of falling back to a blurry 10pt / 
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -54,7 +55,43 @@ _FORWARD_ENV_EXACT = (
 )
 _FORWARD_ENV_PREFIXES = ("XDG_", "ANITERM_")
 _FORWARD_ENV_SKIP = {"ANITERM_IN_CINEMA", "ANITERM_NO_RELAUNCH", "ANITERM_GLYPHS"}
-_SCRUB_PARENT_TERM_ENV = ("TERM_PROGRAM", "TERM_PROGRAM_VERSION", "WT_SESSION", "WT_PROFILE_ID", "TMUX", "STY", "COLUMNS", "LINES", "ANITERM_GLYPHS")
+_SCRUB_PARENT_TERM_ENV = (
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "WT_SESSION",
+    "WT_PROFILE_ID",
+    "KITTY_WINDOW_ID",
+    "GHOSTTY_RESOURCES_DIR",
+    "WEZTERM_EXECUTABLE",
+    "WEZTERM_PANE",
+    "ALACRITTY_SOCKET",
+    "ALACRITTY_WINDOW_ID",
+    "VTE_VERSION",
+    "TMUX",
+    "STY",
+    "ZELLIJ",
+    "ZELLIJ_SESSION_NAME",
+    "COLUMNS",
+    "LINES",
+    "ANITERM_GLYPHS",
+)
+_TILING_WM_TOKENS = ("hyprland", "sway", "i3", "niri", "dwm", "bspwm", "awesome", "qtile", "xmonad", "river")
+
+
+def _is_tiling_wm(env=None) -> bool:
+    """Return True when running under a Linux tiling WM/compositor that ignores --maximize."""
+    if sys.platform in ("win32", "darwin"):
+        return False
+    e = os.environ if env is None else env
+    if any(e.get(k) for k in ("HYPRLAND_INSTANCE_SIGNATURE", "SWAYSOCK", "I3SOCK", "NIRI_SOCKET")):
+        return True
+    for key in ("XDG_CURRENT_DESKTOP", "DESKTOP_SESSION", "XDG_SESSION_DESKTOP"):
+        val = (e.get(key) or "").lower()
+        if val:
+            parts = [p.strip() for p in re.split(r"[:;,/\s]+", val) if p.strip()]
+            if any(p in _TILING_WM_TOKENS for p in parts):
+                return True
+    return False
 
 
 def _is_ssh(env) -> bool:
@@ -584,6 +621,7 @@ def _build_launcher_cmd(
     font_family: str | None = None,
     cwd: str | None = None,
     font_size: int = CINEMA_FONT_SIZE,
+    tiling_wm: bool = False,
 ) -> list[str]:
     """Build the argv list to launch `python -m aniterm.cinema --exec-payload <payload>` in cinema mode."""
     inner = [sys.executable, "-m", "aniterm.cinema", "--exec-payload", str(payload_path)]
@@ -619,7 +657,7 @@ def _build_launcher_cmd(
             "-o", "remember_window_size=no",
             "-o", f"initial_window_width={init_cols}c",
             "-o", f"initial_window_height={init_rows}c",
-            "--start-as=maximized",
+            "--start-as=fullscreen" if tiling_wm else "--start-as=maximized",
         ]
         if fam:
             cmd += ["-o", f"font_family={fam}"]
@@ -634,10 +672,13 @@ def _build_launcher_cmd(
             "--background=#000000",
             f"--window-width={init_cols}",
             f"--window-height={init_rows}",
-            "--maximize=true",
+            "--fullscreen=true" if tiling_wm else "--maximize=true",
         ]
         if uses_open:
             g_args.append("--quit-after-last-window-closed=true")
+        else:
+            # Linux Ghostty: prevent D-Bus delegation dropping --font-size/-e when gtk-single-instance=true.
+            g_args.append("--gtk-single-instance=false")
         if fam:
             g_args += [f"--font-family={fam}"]
         g_args += ["-e", *inner]
@@ -666,7 +707,7 @@ def _build_launcher_cmd(
             "-o", f"font.size={fs}",
             "-o", "window.padding.x=0",
             "-o", "window.padding.y=0",
-            "-o", 'window.startup_mode="Maximized"',
+            "-o", 'window.startup_mode="Fullscreen"' if tiling_wm else 'window.startup_mode="Maximized"',
             "-o", 'colors.primary.background="#000000"',
         ]
         if fam:
@@ -792,6 +833,7 @@ def _try_launch_one(kind: str, meta: dict, argv, env, *, startup_timeout_s: floa
     if kind != "wt" and u16_fam:
         child_env["ANITERM_GLYPHS"] = "full"
 
+    tiling_wm = _is_tiling_wm(env)
     caller_cwd = os.getcwd()
     payload = {
         "argv": [str(t) for t in argv],
@@ -801,9 +843,18 @@ def _try_launch_one(kind: str, meta: dict, argv, env, *, startup_timeout_s: floa
         "env": child_env,
         "launcher": kind,
         "expect_u16": bool(kind == "wt" or u16_fam),
+        "tiling_wm": bool(tiling_wm),
     }
     _write_secure_json(payload_path, payload)
-    cmd = _build_launcher_cmd(kind, meta, payload_path, font_family=u16_fam, cwd=caller_cwd, font_size=font_size)
+    cmd = _build_launcher_cmd(
+        kind,
+        meta,
+        payload_path,
+        font_family=u16_fam,
+        cwd=caller_cwd,
+        font_size=font_size,
+        tiling_wm=tiling_wm,
+    )
 
     if kind == "wt":
         font_label = CINEMA_FONT_FACE
@@ -817,8 +868,9 @@ def _try_launch_one(kind: str, meta: dict, argv, env, *, startup_timeout_s: floa
         font_label = "blocks"
     else:
         font_label = "default font"
+    win_mode = "fullscreen" if (tiling_wm and kind in ("kitty", "ghostty", "alacritty")) else "maximized"
     print(
-        f"[aniterm] Opening Cinema Window ({kind}: {font_label} {font_size}pt, maximized) ...",
+        f"[aniterm] Opening Cinema Window ({kind}: {font_label} {font_size}pt, {win_mode}) ...",
         file=sys.stderr,
         flush=True,
     )
@@ -987,7 +1039,7 @@ def _wait_for_maximized_size(timeout_s: float = 0.85) -> None:
         time.sleep(0.03)
 
 
-def _verify_spawned_cinema_window(launcher: str, expect_u16: bool) -> str | None:
+def _verify_spawned_cinema_window(launcher: str, expect_u16: bool, *, tiling_wm: bool = False) -> str | None:
     """Verify inside the spawned Cinema Window that WT/terminal actually gave us cinema resolution & font.
 
     Returns an actionable error message string on mismatch, or `None` when ready.
@@ -1009,10 +1061,16 @@ def _verify_spawned_cinema_window(launcher: str, expect_u16: bool) -> str | None
                 "  Restart Windows Terminal once so it loads the new fragment (or remove that GUID from WT's state.json if previously deleted)."
             )
     if cols < CINEMA_MIN_COLS or rows < CINEMA_MIN_ROWS:
-        return (
-            f"Cinema Window settled at {cols}x{rows} (below minimum {CINEMA_MIN_COLS}x{CINEMA_MIN_ROWS}).\n"
-            "  Maximize this window, zoom out (Cmd/Ctrl+-), or set ANITERM_CINEMA_FONT_SIZE=6 for crisp playback."
-        )
+        if (tiling_wm or _is_tiling_wm()) and cols >= 80 and rows >= 24:
+            sys.stderr.write(
+                f"[aniterm] Tiling WM settled Cinema Window at {cols}x{rows} "
+                f"(< {CINEMA_MIN_COLS}x{CINEMA_MIN_ROWS}); fullscreen this window for sharper playback.\n"
+            )
+        else:
+            return (
+                f"Cinema Window settled at {cols}x{rows} (below minimum {CINEMA_MIN_COLS}x{CINEMA_MIN_ROWS}).\n"
+                "  Maximize this window, zoom out (Cmd/Ctrl+-), or set ANITERM_CINEMA_FONT_SIZE=6 for crisp playback."
+            )
     if expect_u16 and tier != "full":
         return (
             f"Cinema Window is using glyph tier '{tier}' instead of full 739-glyph Unicode 16 mode.\n"
@@ -1061,6 +1119,7 @@ def _exec_payload_main(payload_path_str: str) -> int:
                 mismatch = _verify_spawned_cinema_window(
                     str(payload.get("launcher") or ""),
                     bool(payload.get("expect_u16", False)),
+                    tiling_wm=bool(payload.get("tiling_wm", False)),
                 )
                 if mismatch:
                     sys.stderr.write(f"[aniterm] {mismatch}\n")

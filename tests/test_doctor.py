@@ -229,3 +229,54 @@ def test_doctor_cinema_glyph_message_matches_launcher_and_u16_font(
         assert sub in glyph_chk["summary"], f"missing {sub!r} in {glyph_chk['summary']!r}"
     for bad in forbid_substrings:
         assert bad not in glyph_chk["summary"], f"unexpected {bad!r} in {glyph_chk['summary']!r}"
+
+
+def test_doctor_intel_mac_reports_accelerate_and_old_nvidia_driver_warns(monkeypatch):
+    """Intel Mac reports native Accelerate (not NVIDIA), and old NVIDIA drivers get an actionable upgrade warning."""
+    import platform
+
+    # 1. Intel Mac (darwin + x86_64)
+    _patch_common_doctor_env(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    monkeypatch.setenv("COLORTERM", "truecolor")
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "UTF-8")
+    monkeypatch.setattr(shutil, "which", lambda cmd: f"/usr/local/bin/{cmd}" if cmd in ("ffmpeg", "ffprobe") else None)
+    monkeypatch.setattr(doctor, "detect_glyph_tier", lambda: ("full", "Cascadia Mono"))
+    monkeypatch.setattr(cinema, "detect_cinema_launcher", lambda: ("ghostty", {}))
+
+    checks_mac, rc_mac = doctor.collect_checks(version="0.6.7")
+    assert rc_mac == 0
+    by_mac = _check_map(checks_mac)
+    assert by_mac["cuda"]["status"] == "ok"
+    assert "Accelerate" in by_mac["cuda"]["summary"]
+    assert "NVIDIA" not in by_mac["cuda"]["summary"]
+
+    # 2. Linux with NVIDIA driver 11.8 older than bundled CUDA 12.2 runtime
+    _patch_common_doctor_env(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "UTF-8")
+    monkeypatch.setattr(shutil, "which", lambda cmd: f"/usr/bin/{cmd}" if cmd in ("ffmpeg", "ffprobe") else None)
+    monkeypatch.setattr(doctor, "detect_glyph_tier", lambda: ("full", "Cascadia Mono"))
+    monkeypatch.setattr(cinema, "detect_cinema_launcher", lambda: ("ghostty", {}))
+    monkeypatch.setattr(
+        doctor,
+        "_probe_native_runtime",
+        lambda: {
+            "core_ok": True,
+            "core_name": "_core.so",
+            "core_err": "",
+            "audio_ok": True,
+            "audio_name": "_audio.so",
+            "cuda_lib_ok": True,
+            "cuda_lib_name": "_infer_cuda.so",
+            "cuda_err": "",
+            "probe": {"available": False, "driver_ver": 11080, "runtime_ver": 12020},
+        },
+    )
+    checks_drv, _ = doctor.collect_checks(version="0.6.7")
+    by_drv = _check_map(checks_drv)
+    assert by_drv["cuda_libs"]["status"] == "warn"
+    assert "11.8" in by_drv["cuda_libs"]["summary"] and "12.2" in by_drv["cuda_libs"]["summary"]
+    assert "Update NVIDIA driver" in by_drv["cuda_libs"]["fix"]
+

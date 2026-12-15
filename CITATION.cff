@@ -2,8 +2,8 @@ cff-version: 1.2.0
 type: software
 message: "If you use aniterm or its pretrained weights/benchmarks in your research or projects, please cite it as below."
 title: "aniterm: Neural Terminal Video Renderer (GRPO, Custom CUDA WMMA, and C Viterbi ANSI)"
-version: "0.6.6"
-date-released: "2026-12-14"
+version: "0.6.7"
+date-released: "2026-12-15"
 license: MIT
 authors:
   - given-names: "Farzan"

@@ -766,3 +766,71 @@ def test_exec_payload_prints_string_system_exit(tmp_path, monkeypatch, capsys):
     assert rc == 1
     assert "Unrecognized option 'vsync'" in err
     assert done_path.read_text(encoding="utf-8").strip() == "1"
+
+
+def test_tiling_wm_fullscreen_linux_ghostty_single_instance_and_env_scrub(monkeypatch, tmp_path, capsys):
+    """Linux tiling WMs use fullscreen + non-fatal settled size warning; Linux Ghostty disables gtk-single-instance."""
+    payload = tmp_path / "launch.json"
+
+    # 1. Tiling WM detection across sockets & XDG desktop tokens (no false positives)
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert cinema._is_tiling_wm({"HYPRLAND_INSTANCE_SIGNATURE": "abc"}) is True
+    assert cinema._is_tiling_wm({"SWAYSOCK": "/run/user/1000/sway.sock"}) is True
+    assert cinema._is_tiling_wm({"I3SOCK": "/tmp/i3.sock"}) is True
+    assert cinema._is_tiling_wm({"NIRI_SOCKET": "/run/user/1000/niri.sock"}) is True
+    assert cinema._is_tiling_wm({"XDG_CURRENT_DESKTOP": "Hyprland"}) is True
+    assert cinema._is_tiling_wm({"XDG_CURRENT_DESKTOP": "wlroots:river"}) is True
+    assert cinema._is_tiling_wm({"XDG_CURRENT_DESKTOP": "ubuntu:GNOME"}) is False
+    assert cinema._is_tiling_wm({"XDG_CURRENT_DESKTOP": "multi3"}) is False
+
+    # 2. Launcher commands: Linux Ghostty adds --gtk-single-instance=false; tiling WMs request fullscreen
+    gh_linux = cinema._build_launcher_cmd(
+        "ghostty", {"bin": "/usr/bin/ghostty", "is_macos": False}, payload, tiling_wm=False
+    )
+    assert "--gtk-single-instance=false" in gh_linux
+    assert "--maximize=true" in gh_linux
+
+    gh_tiling = cinema._build_launcher_cmd(
+        "ghostty", {"bin": "/usr/bin/ghostty", "is_macos": False}, payload, tiling_wm=True
+    )
+    assert "--gtk-single-instance=false" in gh_tiling
+    assert "--fullscreen=true" in gh_tiling and "--maximize=true" not in gh_tiling
+
+    gh_macos = cinema._build_launcher_cmd(
+        "ghostty", {"bin": "/Applications/Ghostty.app/Contents/MacOS/ghostty", "is_macos": True}, payload, tiling_wm=False
+    )
+    assert "--gtk-single-instance=false" not in gh_macos
+    assert "--quit-after-last-window-closed=true" in gh_macos
+
+    kitty_tiling = cinema._build_launcher_cmd("kitty", {"bin": "/usr/bin/kitty"}, payload, tiling_wm=True)
+    assert "--start-as=fullscreen" in kitty_tiling
+
+    ala_tiling = cinema._build_launcher_cmd("alacritty", {"bin": "/usr/bin/alacritty"}, payload, tiling_wm=True)
+    assert 'window.startup_mode="Fullscreen"' in ala_tiling
+
+    # 3. _verify_spawned_cinema_window warns (does not abort) on tiling WM >=80x24, still rejects non-tiling or tiny
+    monkeypatch.setattr("shutil.get_terminal_size", lambda fallback=(80, 24): os.terminal_size((120, 36)))
+    monkeypatch.setattr("aniterm.glyphs.detect_glyph_tier", lambda env=None: ("full", "Cascadia Mono"))
+    assert cinema._verify_spawned_cinema_window("ghostty", expect_u16=True, tiling_wm=True) is None
+    assert "Tiling WM settled Cinema Window at 120x36" in capsys.readouterr().err
+
+    # Non-tiling WM at 120x36 still refuses
+    monkeypatch.delenv("HYPRLAND_INSTANCE_SIGNATURE", raising=False)
+    monkeypatch.delenv("SWAYSOCK", raising=False)
+    monkeypatch.delenv("I3SOCK", raising=False)
+    monkeypatch.delenv("NIRI_SOCKET", raising=False)
+    monkeypatch.delenv("XDG_CURRENT_DESKTOP", raising=False)
+    monkeypatch.delenv("DESKTOP_SESSION", raising=False)
+    monkeypatch.delenv("XDG_SESSION_DESKTOP", raising=False)
+    msg_non_tiling = cinema._verify_spawned_cinema_window("ghostty", expect_u16=True, tiling_wm=False)
+    assert msg_non_tiling is not None and "below minimum" in msg_non_tiling
+
+    # Tiny <80x24 pane still refuses even on a tiling WM
+    monkeypatch.setattr("shutil.get_terminal_size", lambda fallback=(80, 24): os.terminal_size((60, 20)))
+    msg_tiny = cinema._verify_spawned_cinema_window("ghostty", expect_u16=True, tiling_wm=True)
+    assert msg_tiny is not None and "below minimum" in msg_tiny
+
+    # 4. Parent terminal identity scrub list covers Linux multiplexers & terminals
+    for var in ("KITTY_WINDOW_ID", "GHOSTTY_RESOURCES_DIR", "WEZTERM_EXECUTABLE", "ALACRITTY_SOCKET", "VTE_VERSION", "ZELLIJ"):
+        assert var in cinema._SCRUB_PARENT_TERM_ENV
+

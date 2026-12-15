@@ -526,6 +526,7 @@ def test_youtube_live_403_auto_retries(monkeypatch):
 def test_resolve_source_youtube_uses_fast_direct_stream_and_preserves_original_url(monkeypatch, tmp_path):
     """Uncached YouTube URLs default to fast direct dual-URL streaming with canonical `original_url` & metadata."""
     seen_cmds = []
+    seen_kwargs = []
     payload = {
         "title": "BLEACH TYBW OP",
         "duration": 90.0,
@@ -764,4 +765,113 @@ def test_ffmpeg_passthrough_args_version_matrix(monkeypatch):
     monkeypatch.setattr(subprocess, "run", _raise_oserr)
     assert sources.ffmpeg_passthrough_args() == ("-fps_mode", "passthrough")
     sources._ffmpeg_major_minor.cache_clear()
+
+
+def test_probe_media_info_uses_ffprobe44_compatible_flags(monkeypatch):
+    """Ubuntu 22.04 / Debian 11 `ffprobe 4.4` fails on `stream_side_data=rotation`; use `-show_format -show_streams`."""
+    import json
+    import subprocess
+    from types import SimpleNamespace
+    from aniterm.subtitles import probe_media_info
+
+    seen_cmds = []
+    seen_kwargs = []
+    payload = {
+        "format": {"duration": "90.5"},
+        "streams": [
+            {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "avg_frame_rate": "24000/1001",
+                "width": 1080,
+                "height": 1920,
+                "sample_aspect_ratio": "1:1",
+                "side_data_list": [{"side_data_type": "Display Matrix", "rotation": -90}],
+            },
+            {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "tags": {"language": "jpn", "title": "Japanese"},
+            },
+        ],
+    }
+
+    def _fake_run(cmd, **kw):
+        seen_cmds.append(list(cmd))
+        seen_kwargs.append(dict(kw))
+        return SimpleNamespace(stdout=json.dumps(payload), stderr="", returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    info = probe_media_info("clip.mp4")
+    assert len(seen_cmds) == 1
+    assert seen_kwargs[0].get("encoding") == "utf-8" and seen_kwargs[0].get("errors") == "replace"
+    cmd = seen_cmds[0]
+    assert "-show_format" in cmd and "-show_streams" in cmd and "-of" in cmd
+    assert "-show_entries" not in cmd
+    assert not any("stream_side_data" in tok for tok in cmd)
+    assert info["duration"] == pytest.approx(90.5)
+    assert info["width"] == 1920 and info["height"] == 1080
+    assert len(info["audio_tracks"]) == 1 and info["audio_tracks"][0].language == "jpn"
+
+
+def test_parse_cookies_from_browser_spec_profiles_keyrings_containers():
+    """`--cookies-from-browser` supports `BROWSER[+KEYRING][:PROFILE][::CONTAINER]` in-process."""
+    from aniterm.sources import _parse_cookies_from_browser_spec
+
+    assert _parse_cookies_from_browser_spec("chrome") == ("chrome", None, None, None)
+    assert _parse_cookies_from_browser_spec("chrome:Profile 1") == ("chrome", "Profile 1", None, None)
+    assert _parse_cookies_from_browser_spec("firefox+gnomekeyring:default::Work") == (
+        "firefox",
+        "default",
+        "GNOMEKEYRING",
+        "Work",
+    )
+    assert _parse_cookies_from_browser_spec("firefox::Personal") == ("firefox", None, None, "Personal")
+    assert _parse_cookies_from_browser_spec("Chrome:C:\\Users\\me\\Profile 1") == (
+        "chrome",
+        "C:\\Users\\me\\Profile 1",
+        None,
+        None,
+    )
+    assert _parse_cookies_from_browser_spec("chrom+bad") == ("chrom", None, "BAD", None)
+    assert _parse_cookies_from_browser_spec("") is None
+
+
+def test_setup_windows_msvc_adds_c11_atomics_flags(monkeypatch, tmp_path):
+    """MSVC `cl.exe` sdist builds must pass `/std:c11` and `/experimental:c11atomics` for `<stdatomic.h>`."""
+    import importlib.util
+    import setuptools
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    monkeypatch.setattr(setuptools, "setup", lambda **kw: None)
+    setup_path = Path(__file__).resolve().parents[1] / "setup.py"
+    spec = importlib.util.spec_from_file_location("_aniterm_setup_under_test", setup_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    cmds = []
+    monkeypatch.setattr(subprocess, "check_call", lambda cmd, **kw: cmds.append(list(cmd)))
+    monkeypatch.setattr(mod, "PKG", tmp_path)
+    monkeypatch.setattr(mod, "ROOT", tmp_path)
+
+    # 1. Pure MSVC cl.exe (no clang-cl)
+    monkeypatch.setattr(shutil, "which", lambda name: r"C:\MSVC\cl.exe" if name == "cl" else None)
+    mod._build_native_windows()
+    assert len(cmds) == 2
+    assert "/std:c11" in cmds[0]
+    assert "/std:c11" in cmds[1] and "/experimental:c11atomics" in cmds[1]
+    assert "-Wno-unused-function" not in cmds[1]
+
+    # 2. clang-cl preserves existing flags without MSVC-only /experimental:c11atomics
+    cmds.clear()
+    monkeypatch.setattr(shutil, "which", lambda name: r"C:\LLVM\clang-cl.exe" if name == "clang-cl" else None)
+    mod._build_native_windows()
+    assert len(cmds) == 2
+    assert "-Wno-unused-function" in cmds[1]
+    assert "/experimental:c11atomics" not in cmds[1]
+
 

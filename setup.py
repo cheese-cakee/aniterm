@@ -73,11 +73,16 @@ def _build_native_windows():
             "Building aniterm from source on Windows requires `clang-cl` or MSVC `cl` on PATH "
             "(or install a prebuilt wheel from PyPI)."
         )
-    is_clang = Path(cc).stem.lower() == "clang-cl"
-    core_cmd = [cc, "/O2", "/MD", "/LD", "/Fe:aniterm/_core.dll", "csrc/ansi.c", "csrc/infer_cpu.c"]
+    is_clang = os.path.splitext(os.path.basename(cc.replace("\\", "/")))[0].lower() == "clang-cl"
+    core_cmd = [cc, "/O2", "/MD", "/LD"]
     audio_cmd = [cc, "/Os", "/MD", "/LD"]
     if is_clang:
         audio_cmd.append("-Wno-unused-function")
+    else:
+        # MSVC cl.exe requires explicit C11 + experimental C11 atomics for <stdatomic.h> in csrc/audio.c.
+        core_cmd.append("/std:c11")
+        audio_cmd += ["/std:c11", "/experimental:c11atomics"]
+    core_cmd += ["/Fe:aniterm/_core.dll", "csrc/ansi.c", "csrc/infer_cpu.c"]
     audio_cmd += ["/Fe:aniterm/_audio.dll", "csrc/audio.c", "ole32.lib"]
     subprocess.check_call(core_cmd, cwd=str(ROOT))
     subprocess.check_call(audio_cmd, cwd=str(ROOT))
